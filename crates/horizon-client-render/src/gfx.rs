@@ -4384,7 +4384,9 @@ impl Renderer {
         let flat_wanted = flat::wanted(&adapter, &device);
         // Metal draws solid terrain in two passes (`split_solid`): meshes put all
         // their opaque quads first, so each pass draws its part in a run or two.
-        crate::mesher::group_parts(adapter.get_info().backend == wgpu::Backend::Metal);
+        crate::mesher::group_parts(
+            adapter.get_info().backend == wgpu::Backend::Metal || cfg!(target_os = "android"),
+        );
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
         let arena = arena::Arena::new(
             &device,
@@ -8304,6 +8306,7 @@ impl Renderer {
             && self.opaque_terrain_on
             && !gpu_frame
             && cull.is_none()
+            && visible_lods.is_empty()
             && self.native.is_none()
             && self.pack_post.is_none();
         let static_cutout_on = split_terrain
@@ -9694,7 +9697,8 @@ impl Renderer {
         // Two solid passes only where a discard costs the GPU its hidden surface
         // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
         // would double the solid draw calls and vertex work for nothing.
-        let split_solid = self.info.backend == wgpu::Backend::Metal;
+        let split_solid =
+            self.info.backend == wgpu::Backend::Metal || (split_terrain && !flat_frame);
         let translucent_pipeline = material.map_or(&self.translucent, |(m, _)| &m.translucent);
         let pack_flat = material.and_then(|(m, _)| m.flat.as_ref());
         // A material stage's translucent pass reads a copy of the depth the solid terrain
@@ -9908,10 +9912,29 @@ impl Renderer {
                     // cutout one (terrain.wgsl's `opaque_quad`), each over phase 1's
                     // lists with quads for it, and over all of phase 2's.
                     let (opaque, cutout) = (opaque_end as u32, cutout_start as u32);
+                    let (terrain_opaque, terrain_cutout) = match &self.opaque_terrain {
+                        Some((plain_opaque, plain_cutout)) if split_terrain => {
+                            let settled = settled_on
+                                .then_some(self.settled_terrain.as_ref())
+                                .flatten();
+                            match settled {
+                                Some((opaque, cutout)) => (opaque, cutout),
+                                None => (
+                                    plain_opaque,
+                                    if static_cutout_on {
+                                        self.static_cutout.as_ref().unwrap_or(plain_cutout)
+                                    } else {
+                                        plain_cutout
+                                    },
+                                ),
+                            }
+                        }
+                        _ => (&self.solid_opaque, &self.solid_cutout),
+                    };
                     let passes: &[(&wgpu::RenderPipeline, std::ops::Range<u32>)] = match material {
                         None if split_solid => &[
-                            (&self.solid_opaque, 0..opaque),
-                            (&self.solid_cutout, cutout..phase1_draws),
+                            (terrain_opaque, 0..opaque),
+                            (terrain_cutout, cutout..phase1_draws),
                         ],
                         _ => &[(solid_pipeline, 0..phase1_draws)],
                     };
