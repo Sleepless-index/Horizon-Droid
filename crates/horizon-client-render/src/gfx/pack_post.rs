@@ -4423,6 +4423,7 @@ mod tests {
             image: pack_textures::Image::Atlas,
         }];
         let interface = horizon_shaders::Interface {
+            initial_values: Vec::new(),
             uniform_size: 48,
             uniforms: Vec::new(),
             samplers: vec![horizon_shaders::Sampler {
@@ -4500,6 +4501,7 @@ mod tests {
             before: None,
         };
         let interface = horizon_shaders::Interface {
+            initial_values: Vec::new(),
             uniform_size: 48,
             uniforms: Vec::new(),
             samplers: Vec::new(),

@@ -375,6 +375,9 @@ fn frame_clear_and_retained_history_apply_before_partial_post_writes() {
 // Frame literal adapted from MIT Horizon f700231 pack_uniforms.rs test API setup.
 fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
     Frame {
+            distant_terrain: false,
+            menu_blur_cache: false,
+            pvp: crate::pvp::Frame::default(),
         eye: glam::DVec3::ZERO,
         eye_rotation: [0.0; 2],
         first_person: true,

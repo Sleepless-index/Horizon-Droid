@@ -71,6 +71,7 @@ fn one_biome_shortcut_blends_like_the_full_square() {
         ] {
             for base_y in [MIN_Y, 0, 304] {
                 for (radius, seed) in [(0, 0), (1, 42), (2, -7), (5, 1234), (7, i64::MAX)] {
+                    let custom = CustomTints::default();
                     let new = || {
                         Tints::new(
                             region,
@@ -78,6 +79,7 @@ fn one_biome_shortcut_blends_like_the_full_square() {
                             BiomeZoom::new(seed),
                             radius,
                             [cx, cz, base_y],
+                            &custom,
                         )
                     };
                     let mut fast = new();
@@ -101,7 +103,7 @@ fn one_biome_shortcut_blends_like_the_full_square() {
                                         fast.get(resolver, x, y, z),
                                         full.get(resolver, x, y, z),
                                         "{name} resolver {} r{radius} at {x} {y} {z} of y{base_y}",
-                                        resolver as usize
+                                        resolver.slot()
                                     );
                                 }
                             }

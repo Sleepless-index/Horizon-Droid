@@ -364,6 +364,8 @@ fn break_particle_flags_turn_a_states_particles_off_or_untinted() {
         lava_flow: 0,
         animated_layers: Vec::new(),
         custom: CustomTints::default(),
+        solid: Vec::new(),
+        full_faces: Vec::new(),
         lava_tint: [0xFF_FFFF; 2],
     };
     tables.info[1].break_particles = 1;

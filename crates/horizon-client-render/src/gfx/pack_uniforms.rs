@@ -1329,6 +1329,9 @@ mod initial_history_tests {
 
     fn frame(hud: &HudBatch) -> Frame<'_> {
         Frame {
+            distant_terrain: false,
+            menu_blur_cache: false,
+            pvp: crate::pvp::Frame::default(),
             eye: glam::DVec3::ZERO,
             eye_rotation: [0.0; 2],
             first_person: true,

@@ -10,7 +10,7 @@ mod sides;
 use crate::connected::{Pick, TileLayer};
 use crate::{
     assets::{Assets, RenderAssets},
-    biome::{Biomes, GrassModifier},
+    biome::{BiomeInfo, Biomes, GrassModifier},
     blocks::{BlockFacts, RenderShape},
     chunk::{Chunk, MIN_Y},
     graphics::LeafCullingMode,
@@ -20,11 +20,17 @@ use horizon_assets::model::Direction as ModelDirection;
 use horizon_core::{
     biome::BiomeZoom, geometry::Direction, position::BlockPos, random::position_seed,
 };
+use horizon_polytone::{
+    Modifiers,
+    block_modifiers::{BlockModifier, BlockOffset, BlockRenderType},
+    colormaps::{Colormaps, SampleContext},
+    tint::ColorSource,
+};
 use horizon_optifine::ctm::connect::{Axes as CtmAxes, Face as CtmFace};
 use horizon_world::{
     block_render::FaceVisibility,
     fluid::{FluidKind, FluidState},
-    registry::BlockStateId,
+    registry::{BlockRegistry, BlockStateId},
 };
 pub use sides::{Part, Sides, group_parts};
 use std::sync::Arc;
@@ -494,6 +500,170 @@ pub enum TintSource {
     Water,
     Fixed(u32),
 }
+
+#[cfg(test)]
+mod custom_tint_tests {
+    use super::*;
+
+    fn png(rgb: [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[rgb[0], rgb[1], rgb[2], 0, 0, 0])
+            .unwrap();
+        out
+    }
+
+    fn pack(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("mesher-custom-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("assets/foo/polytone/block_modifiers");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("moss.json"),
+            r#"{"colormap": {"default_color": 1, "x_axis": "TEMPERATURE", "y_axis": 0}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("moss.png"), png([200, 10, 20])).unwrap();
+        root
+    }
+
+    #[test]
+    fn redstone_wire_takes_a_packs_colour_per_power_and_vanillas_elsewhere() {
+        let root = pack("redstone");
+        std::fs::write(
+            root.join("assets/foo/polytone/colors.json"),
+            r##"{"redstone": {"15": "#00FF00", "0": "0x112233"}}"##,
+        )
+        .unwrap();
+        let mut custom = CustomTints::default();
+        let colors = horizon_polytone::colors::PackColors::read(&root);
+        custom.redstone = std::array::from_fn(|power| colors.redstone(power as u8));
+        assert_eq!(custom.redstone(15), 0x00FF00);
+        assert_eq!(custom.redstone(0), 0x112233);
+        assert_eq!(custom.redstone(7), redstone_color(7));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slot_whose_colormap_reads_the_position_changes_along_the_world() {
+        let root = pack("position");
+        let dir = root.join("assets/foo/polytone/block_modifiers");
+        std::fs::write(
+            dir.join("moss.json"),
+            r#"{"colormap": {"x_axis": "POS_X / 256", "y_axis": 0}}"#,
+        )
+        .unwrap();
+        let set = BlockModifier::read(&root);
+        let entry = set.resolve_index("foo:moss", &|_| false).unwrap();
+        let custom = CustomTints {
+            maps: Colormaps::read(&root),
+            set,
+            slots: vec![(entry, 0, Vec::new())],
+            ..Default::default()
+        };
+        let at = |x| SampleContext {
+            x,
+            ..SampleContext::default()
+        };
+        assert_eq!(custom.sample(0, &at(0.0)), 0x00_0000);
+        assert_eq!(custom.sample(0, &at(200.0)), 0xC8_0A14);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slot_whose_colormap_reads_the_biome_id_changes_with_the_biome() {
+        let root = pack("biome-id");
+        let dir = root.join("assets/foo/polytone/block_modifiers");
+        std::fs::write(
+            dir.join("moss.json"),
+            r#"{"colormap": {"x_axis": "biome_id", "y_axis": 0, "biome_id_mapper": {"plains": 0, "desert": 1, "texture_size": 2}}}"#,
+        )
+        .unwrap();
+        let set = BlockModifier::read(&root);
+        let entry = set.resolve_index("foo:moss", &|_| false).unwrap();
+        let custom = CustomTints {
+            maps: Colormaps::read(&root),
+            set,
+            slots: vec![(entry, 0, Vec::new())],
+            ..Default::default()
+        };
+        let biome = |biome| SampleContext {
+            biome,
+            ..SampleContext::default()
+        };
+        assert_ne!(
+            custom.sample(0, &biome("minecraft:plains")),
+            custom.sample(0, &biome("minecraft:desert"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slot_samples_its_colormap_by_the_biomes_temperature() {
+        let root = pack("sample");
+        let set = BlockModifier::read(&root);
+        let entry = set.resolve_index("foo:moss", &|_| false).unwrap();
+        let custom = CustomTints {
+            maps: Colormaps::read(&root),
+            set,
+            slots: vec![(entry, 0, Vec::new())],
+            ..Default::default()
+        };
+        assert_eq!(custom.len(), 1);
+        let climate = |temperature, downfall| SampleContext {
+            temperature,
+            downfall,
+            ..SampleContext::default()
+        };
+        assert_eq!(custom.sample(0, &climate(0.0, 0.5)), 0x00_0000);
+        assert_eq!(custom.sample(0, &climate(1.0, 0.5)), 0xC8_0A14);
+        assert_eq!(
+            custom.default_color(0),
+            custom.sample(0, &climate(0.8, 0.4))
+        );
+        assert_eq!(custom.sample(7, &climate(0.5, 0.5)), 0xFF_FFFF);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn property_positions_follow_each_propertys_value_order_in_the_block() {
+        let block: Vec<Vec<(&str, &str)>> = ["north", "south"]
+            .into_iter()
+            .flat_map(|facing| {
+                ["true", "false"]
+                    .into_iter()
+                    .map(move |powered| vec![("facing", facing), ("powered", powered)])
+            })
+            .collect();
+        assert_eq!(property_positions(&block, 0), [(0, 2), (0, 2)]);
+        assert_eq!(property_positions(&block, 3), [(1, 2), (1, 2)]);
+        assert_eq!(property_positions(&block, 2), [(1, 2), (0, 2)]);
+        assert!(property_positions(&block, 9).is_empty());
+    }
+
+    #[test]
+    fn resolver_slots_keep_the_built_in_five_apart_from_custom_ones() {
+        let slots: Vec<usize> = [
+            Resolver::Grass,
+            Resolver::Foliage,
+            Resolver::Dry,
+            Resolver::Water,
+            Resolver::FlowingWater,
+            Resolver::Custom(0),
+            Resolver::Custom(3),
+        ]
+        .into_iter()
+        .map(Resolver::slot)
+        .collect();
+        assert_eq!(slots, [0, 1, 2, 3, 4, 5, 8]);
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tint {
     None,
@@ -509,6 +679,7 @@ enum Tint {
     Constant(u32),
     Redstone(u8),
     Stem(u8),
+    Custom(u16),
 }
 /// Per-state data the mesher needs on every block, flattened for speed.
 #[derive(Clone, Copy)]
@@ -534,6 +705,10 @@ struct Info {
     tint_count: u8,
     /// `OffsetType` as (max horizontal, max vertical): vertical 0 for XZ.
     offset: Option<(f32, f32)>,
+    /// A Polytone block modifier's render type, over the model's own layer.
+    render_type: Option<BlockRenderType>,
+    /// A Polytone block modifier's break particles: bit 0 turns them off, bit 1 leaves them untinted.
+    break_particles: u8,
     /// `isSolid()` (legacy), for fluid corner heights.
     legacy_solid: bool,
     /// `HalfTransparentBlock`/`LeavesBlock`: water sides show the overlay sprite.
@@ -584,6 +759,110 @@ pub struct MeshTables {
     lava_still: u16,
     lava_flow: u16,
     animated_layers: Vec<bool>,
+    custom: CustomTints,
+    lava_tint: [u32; 2],
+}
+#[derive(Default)]
+struct CustomTints {
+    maps: Colormaps,
+    set: Modifiers<BlockModifier>,
+    slots: Vec<(usize, i32, Vec<(u32, u32)>)>,
+    redstone: [Option<u32>; 16],
+}
+fn property_positions(block: &[Vec<(&str, &str)>], own: usize) -> Vec<(u32, u32)> {
+    let Some(state) = block.get(own) else {
+        return Vec::new();
+    };
+    state
+        .iter()
+        .map(|(name, value)| {
+            let mut seen: Vec<&str> = Vec::new();
+            for other in block {
+                if let Some((_, v)) = other.iter().find(|(n, _)| n == name) {
+                    if !seen.contains(v) {
+                        seen.push(v);
+                    }
+                }
+            }
+            let position = seen.iter().position(|v| v == value).unwrap_or(0);
+            (position as u32, seen.len() as u32)
+        })
+        .collect()
+}
+
+fn state_property_positions(registry: &BlockRegistry, id: BlockStateId) -> Vec<(u32, u32)> {
+    let Some(state) = registry.state(id) else {
+        return Vec::new();
+    };
+    let same = |at: u32| registry.state(BlockStateId(at)).is_some_and(|s| s.name == state.name);
+    let mut first = id.0;
+    while first > 0 && same(first - 1) {
+        first -= 1;
+    }
+    let mut last = id.0;
+    while same(last + 1) {
+        last += 1;
+    }
+    let block: Vec<Vec<(&str, &str)>> = (first..=last)
+        .filter_map(|at| registry.state(BlockStateId(at)))
+        .map(|s| {
+            s.properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect()
+        })
+        .collect();
+    property_positions(&block, (id.0 - first) as usize)
+}
+
+impl CustomTints {
+    fn redstone(&self, power: u8) -> u32 {
+        self.redstone
+            .get(usize::from(power))
+            .copied()
+            .flatten()
+            .map_or_else(|| redstone_color(power), |color| color & 0xFF_FFFF)
+    }
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+    fn sample(&self, slot: u16, at: &SampleContext) -> u32 {
+        let Some((entry, index, state)) = self.slots.get(usize::from(slot)) else {
+            return 0xFF_FFFF;
+        };
+        let at = SampleContext { state, ..*at };
+        self.set
+            .get(*entry)
+            .and_then(|modifier| modifier.tint.as_ref())
+            .and_then(|tint| tint.color(*index, &self.maps, &at))
+            .map_or(0xFF_FFFF, |color| color & 0xFF_FFFF)
+    }
+    fn color(&self, slot: u16, biome: &BiomeInfo, index: u16, [x, y, z]: [i32; 3]) -> u32 {
+        self.sample(
+            slot,
+            &SampleContext {
+                x: f64::from(x),
+                y: f64::from(y),
+                z: f64::from(z),
+                temperature: f64::from(biome.temperature),
+                downfall: f64::from(biome.downfall),
+                biome: &biome.name,
+                biome_index: u32::from(index),
+                item_damage: 0.0,
+                state: &[],
+            },
+        )
+    }
+    fn default_color(&self, slot: u16) -> u32 {
+        self.sample(
+            slot,
+            &SampleContext {
+                temperature: 0.8,
+                downfall: 0.4,
+                ..SampleContext::default()
+            },
+        )
+    }
 }
 fn stem_color(age: u8) -> u32 {
     let a = u32::from(age);
@@ -598,6 +877,141 @@ fn redstone_color(power: u8) -> u32 {
     ((r * 255.0) as u32) << 16 | ((g * 255.0) as u32) << 8 | (b * 255.0) as u32
 }
 impl MeshTables {
+    /// Whether `state`'s terrain particles spawn (`spawn_particles_on_break`) and take its tint
+    /// (`tinted_breaking_particles`), as a Polytone block modifier set them.
+    pub fn break_particles(&self, state: BlockStateId) -> (bool, bool) {
+        let flags = self
+            .info
+            .get(state.0 as usize)
+            .map_or(0, |info| info.break_particles);
+        (flags & 1 == 0, flags & 2 == 0)
+    }
+    pub fn apply_polytone_colors(&mut self, root: &std::path::Path) {
+        let colors = horizon_polytone::colors::PackColors::read(root);
+        self.custom.redstone = std::array::from_fn(|power| colors.redstone(power as u8));
+    }
+    pub fn apply_polytone_fluid_tints(&mut self, root: &std::path::Path) {
+        let [still, flowing] = horizon_polytone::fluid_modifiers::lava_colors(root);
+        self.lava_tint = [still.unwrap_or(0xFF_FFFF), flowing.unwrap_or(0xFF_FFFF)];
+    }
+    pub fn lava_tint(&self, kind: FluidKind) -> u32 {
+        match kind {
+            FluidKind::Lava => self.lava_tint[0],
+            FluidKind::FlowingLava => self.lava_tint[1],
+            _ => 0xFF_FFFF,
+        }
+    }
+    pub fn apply_polytone_block_tints(
+        &mut self,
+        facts: &BlockFacts,
+        root: &std::path::Path,
+        registry: &BlockRegistry,
+        block_in_tag: &dyn Fn(&str, &str) -> bool,
+    ) {
+        horizon_client_core::pack_colors::set_map_colors(Default::default());
+        let set = BlockModifier::read(root);
+        if set.is_empty() {
+            return;
+        }
+        let maps = Colormaps::read(root);
+        let mut map_colors = std::collections::HashMap::new();
+        let mut slots: Vec<(usize, i32, Vec<(u32, u32)>)> = Vec::new();
+        let mut warned = std::collections::HashSet::new();
+        for (id, state) in facts.states.iter().enumerate() {
+            let name = if state.name.contains(':') {
+                state.name.to_string()
+            } else {
+                format!("minecraft:{}", state.name)
+            };
+            let Some(entry) = set.resolve_index(&name, &|tag| block_in_tag(tag, &name)) else {
+                continue;
+            };
+            let Some(modifier) = set.get(entry) else {
+                continue;
+            };
+            if let Some(color) = modifier
+                .map_color
+                .as_deref()
+                .and_then(horizon_client_core::pack_colors::map_color_id)
+            {
+                map_colors.insert(id as u32, color);
+            }
+            let Some(info) = self.info.get_mut(id) else {
+                continue;
+            };
+            if let Some(can_occlude) = modifier.can_occlude {
+                let state_id = BlockStateId(id as u32);
+                if self.visibility.set_can_occlude(state_id, can_occlude) {
+                    info.solid = self.visibility.is_solid_render(state_id);
+                    info.permeable = !info.solid || state.dampening == 0;
+                    for d in Direction::ALL {
+                        if let Some((face_id, shape)) = self.visibility.occlusion_face(state_id, d)
+                        {
+                            info.face[d as usize] = face_id.min(2) as u8;
+                            info.cover[d as usize] = fluid::coverage(shape, d);
+                        }
+                    }
+                }
+            }
+            if modifier.spawn_particles_on_break == Some(false) {
+                info.break_particles |= 1;
+            }
+            if modifier.tinted_breaking_particles == Some(false) {
+                info.break_particles |= 2;
+            }
+            if let Some(render_type) = modifier.render_type {
+                info.render_type = Some(render_type);
+            }
+            if let Some(offset) = modifier.offset {
+                info.offset = offset_limits(offset);
+            }
+            let Some(tint) = modifier.tint.as_ref() else {
+                continue;
+            };
+            for index in 0..2i32 {
+                let replacement = match tint.source(index) {
+                    None => continue,
+                    Some(ColorSource::Flat(color)) => Tint::Constant(color & 0xFF_FFFF),
+                    Some(source) if source.resolves(&maps) => {
+                        let state_props = if source.uses_state(&maps) {
+                            state_property_positions(registry, BlockStateId(id as u32))
+                        } else {
+                            Vec::new()
+                        };
+                        let key = (entry, index, state_props);
+                        let slot = match slots.iter().position(|s| *s == key) {
+                            Some(slot) => slot,
+                            None => {
+                                slots.push(key);
+                                slots.len() - 1
+                            }
+                        };
+                        let Ok(slot) = u16::try_from(slot) else {
+                            continue;
+                        };
+                        Tint::Custom(slot)
+                    }
+                    Some(_) => {
+                        if warned.insert(name.clone()) {
+                            log::warn!(
+                                "block_modifiers: the colormap of {name} is missing, so its tint isn't applied"
+                            );
+                        }
+                        continue;
+                    }
+                };
+                info.tints[index as usize] = replacement;
+                info.tint_count = info.tint_count.max(index as u8 + 1);
+            }
+        }
+        horizon_client_core::pack_colors::set_map_colors(map_colors);
+        self.custom = CustomTints {
+            maps,
+            set,
+            slots,
+            redstone: self.custom.redstone,
+        };
+    }
     pub fn new(
         assets: &Assets,
         render: &RenderAssets,
@@ -727,6 +1141,8 @@ impl MeshTables {
                 tints,
                 tint_count,
                 offset,
+                render_type: None,
+                break_particles: 0,
                 legacy_solid: s.legacy_solid,
                 overlay: s.has_class("HalfTransparentBlock") || s.has_class("LeavesBlock"),
                 leaves: s.has_class("LeavesBlock"),
@@ -758,6 +1174,8 @@ impl MeshTables {
             lava_still: layer("minecraft:block/lava_still")?,
             lava_flow: layer("minecraft:block/lava_flow")?,
             animated_layers,
+            custom: CustomTints::default(),
+            lava_tint: [0xFF_FFFF; 2],
         })
     }
     /// Whether a terrain sprite layer has an animated clip.
@@ -808,8 +1226,9 @@ impl MeshTables {
             Tint::DryFoliage => 0x5C_3C32,
             Tint::LilyPad => 0x71_C35C,
             Tint::Constant(c) => c,
-            Tint::Redstone(p) => redstone_color(p),
+            Tint::Redstone(p) => self.custom.redstone(p),
             Tint::Stem(age) => stem_color(age),
+            Tint::Custom(slot) => self.custom.default_color(slot),
         })
     }
     /// What tint source `index` (a face's `tintindex`) of `state` colours a face with in the
@@ -833,6 +1252,7 @@ impl MeshTables {
             Tint::Constant(c) => TintSource::Fixed(c),
             Tint::Redstone(p) => TintSource::Fixed(redstone_color(p)),
             Tint::Stem(age) => TintSource::Fixed(stem_color(age)),
+            Tint::Custom(slot) => TintSource::Fixed(self.custom.default_color(slot)),
         })
     }
     /// `TerrainParticle`'s colour: tint source 0's `colorAsTerrainParticle`,
@@ -854,7 +1274,7 @@ impl MeshTables {
         }
         let [x, y, z] = pos;
         let origin = [x >> 4, z >> 4, y & !15];
-        let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin);
+        let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin, &self.custom);
         Mesher::tint(info, 0, &mut tints, [x & 15, y & 15, z & 15])
     }
     /// `BlockColors` for each of the state's tint indices at `pos`, as the
@@ -872,7 +1292,7 @@ impl MeshTables {
         let sources = self.info.get(state.0 as usize).map(|info| {
             let [x, y, z] = pos;
             let origin = [x >> 4, z >> 4, y & !15];
-            let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin);
+            let mut tints = Tints::new(region, biomes, zoom, blend_radius, origin, &self.custom);
             let local = [x & 15, y & 15, z & 15];
             let colors = [0, 1].map(|i| Mesher::tint(info, i, &mut tints, local));
             (colors, i32::from(info.tint_count))
@@ -910,6 +1330,53 @@ impl MeshTables {
     /// `BlockState.getOffset` for blocks with a random model offset.
     pub fn offset(&self, state: BlockStateId, x: i32, z: i32) -> Option<[f64; 3]> {
         offset(self.info.get(state.0 as usize)?, x, z)
+    }
+}
+fn offset_limits(offset: BlockOffset) -> Option<(f32, f32)> {
+    match offset {
+        BlockOffset::None => None,
+        BlockOffset::Xz => Some((0.25, 0.0)),
+        BlockOffset::Xyz => Some((0.25, 0.2)),
+    }
+}
+fn render_layer(
+    render_type: Option<BlockRenderType>,
+    model: (bool, bool, bool),
+) -> (bool, bool, bool) {
+    match render_type {
+        None => model,
+        Some(BlockRenderType::Solid) => (false, true, true),
+        Some(BlockRenderType::Cutout) => (false, false, false),
+        Some(BlockRenderType::Translucent) => (true, false, false),
+    }
+}
+#[cfg(test)]
+mod block_field_tests {
+    use super::*;
+
+    #[test]
+    fn offset_types_set_the_most_a_block_moves() {
+        assert_eq!(offset_limits(BlockOffset::None), None);
+        assert_eq!(offset_limits(BlockOffset::Xz), Some((0.25, 0.0)));
+        assert_eq!(offset_limits(BlockOffset::Xyz), Some((0.25, 0.2)));
+    }
+
+    #[test]
+    fn a_render_type_overrides_the_models_layer_and_none_keeps_it() {
+        let model = (true, false, false);
+        assert_eq!(render_layer(None, model), model);
+        assert_eq!(
+            render_layer(Some(BlockRenderType::Solid), model),
+            (false, true, true)
+        );
+        assert_eq!(
+            render_layer(Some(BlockRenderType::Cutout), (false, true, false)),
+            (false, false, false)
+        );
+        assert_eq!(
+            render_layer(Some(BlockRenderType::Translucent), (false, true, false)),
+            (true, false, false)
+        );
     }
 }
 /// `OffsetType.XZ`/`XYZ`: a per-column jitter from `Mth.getSeed(x, 0, z)`.
@@ -1081,9 +1548,9 @@ mod tint_tests;
 pub const OPAQUE_LAYER: u16 = 1 << 15;
 /// The bits of `TerrainVertex::color`'s alpha byte that hold how brightly its face shines
 /// in HDR output (`gfx/hdr.rs`): 15 minus the tier, plus 4 for one that shines all over
-/// (`WHOLE`), so the usual 0xFF means none. The byte's high nibble carries the fluid face
-/// flags (`fluid_face`); the shaders ignore the vertex alpha, so both travel to the
-/// material stage untouched.
+/// (`WHOLE`), so the usual 0xFF means none. The byte's high nibble carries the quad's face
+/// (`fluid_face` adds the fluid marker); the shaders ignore the vertex alpha, so both
+/// travel to the material stage untouched.
 pub const EMISSION_BITS: u32 = 0x0F00_0000;
 /// HDR tiers, by the kind of light rather than its level: a candle's flame is as bright as
 /// a torch's, it only lights less around it. 0 stays as in SDR.
@@ -1105,11 +1572,12 @@ pub fn emitting(color: u32, tier: u8) -> u32 {
     };
     color & !EMISSION_BITS | u32::from(15 - code) << 24
 }
-/// The high nibble of `TerrainVertex::color`'s alpha byte: 8 plus the face (`Direction`
-/// as usize) on a fluid quad, 0xF on every other. `terrain.wgsl` reads only the low nibble
-/// (the emission), so only the material stage of Horizon's own packs reads it
-/// (`gfx/native_material.rs`); whether the fluid is water or lava follows from the pass
-/// that draws it.
+/// The high nibble of `TerrainVertex::color`'s alpha byte: the quad's face (`Direction`
+/// as usize, 0 to 5), with 0x8 added on a fluid quad. `terrain.wgsl` reads only the low
+/// nibble (the emission); the material stage of Horizon's own packs reads the high nibble
+/// (`gfx/native_material.rs`) and the non-flat atlas decode reads the face
+/// (`gfx/pack_atlas.rs`); whether the fluid is water or lava follows from the pass that
+/// draws it.
 pub const FLUID_FACE_BITS: u32 = 0xF000_0000;
 /// `color` marked as a fluid quad of face `face` (`Direction` as usize, 0 to 5).
 pub fn fluid_face(color: u32, face: usize) -> u32 {
@@ -1163,18 +1631,28 @@ enum Resolver {
     Foliage,
     Dry,
     Water,
+    FlowingWater,
+    Custom(u16),
+}
+impl Resolver {
+    fn slot(self) -> usize {
+        match self {
+            Resolver::Grass => 0,
+            Resolver::Foliage => 1,
+            Resolver::Dry => 2,
+            Resolver::Water => 3,
+            Resolver::FlowingWater => 4,
+            Resolver::Custom(slot) => 5 + usize::from(slot),
+        }
+    }
 }
 /// Biome tints of one block layer: the zoomed biome of every block of the
 /// layer plus the blend radius around it, and the blended colours per column.
 struct Layer {
     zoomed: Vec<u16>,
-    /// Each resolver's colour of every cell of `zoomed`, filled on first use:
-    /// a cell is in the blend square of up to `(2r+1)^2` columns.
-    cells: [Vec<u32>; 4],
-    /// `BiomeZoom::corner_jitter` of the quart cells `zoomed` reaches, by
-    /// their offset from the first: each is shared by up to 16 cells of the layer.
+    cells: Vec<Vec<u32>>,
     jitter: Vec<Option<[[f64; 3]; 8]>>,
-    colors: [[u32; 256]; 4],
+    colors: Vec<[u32; 256]>,
 }
 /// `ClientLevel.calculateBlockTint` behind a per-layer `BlockTintCache`: each
 /// block averages the colours of the biomes `BiomeManager.getBiome` picks (the
@@ -1186,6 +1664,7 @@ struct Tints<'a> {
     zoom: BiomeZoom,
     radius: i32,
     plains: u16,
+    custom: &'a CustomTints,
     /// Chunk x, chunk z and the section's lowest block y.
     origin: [i32; 3],
     layers: [Option<Box<Layer>>; 16],
@@ -1199,6 +1678,7 @@ impl<'a> Tints<'a> {
         zoom: BiomeZoom,
         radius: i32,
         origin: [i32; 3],
+        custom: &'a CustomTints,
     ) -> Self {
         Self {
             region,
@@ -1206,6 +1686,7 @@ impl<'a> Tints<'a> {
             zoom,
             radius: radius.clamp(0, 7),
             plains: biomes.id("minecraft:plains"),
+            custom,
             origin,
             layers: Default::default(),
             uniform: None,
@@ -1291,6 +1772,8 @@ impl<'a> Tints<'a> {
                 Resolver::Foliage => return info.foliage & 0xFF_FFFF,
                 Resolver::Dry => return info.dry_foliage & 0xFF_FFFF,
                 Resolver::Water => return info.water & 0xFF_FFFF,
+                Resolver::FlowingWater => return info.flowing_water & 0xFF_FFFF,
+                Resolver::Custom(_) => {}
             }
         }
         let r = self.radius;
@@ -1298,20 +1781,20 @@ impl<'a> Tints<'a> {
         let layer = self.layers[y as usize].get_or_insert_with(|| {
             Box::new(Layer {
                 zoomed: vec![NO_BIOME; dim * dim],
-                cells: Default::default(),
+                cells: vec![Vec::new(); 5 + self.custom.len()],
                 jitter: Vec::new(),
-                colors: [[UNSET; 256]; 4],
+                colors: vec![[UNSET; 256]; 5 + self.custom.len()],
             })
         });
         let slot = (z * 16 + x) as usize;
-        let cached = layer.colors[resolver as usize][slot];
+        let cached = layer.colors[resolver.slot()][slot];
         if cached != UNSET {
             return cached;
         }
         let [cx, cz, base_y] = self.origin;
         let (bx, by, bz) = (cx * 16, base_y + y, cz * 16);
         let (mut red, mut green, mut blue) = (0, 0, 0);
-        let cells = &mut layer.cells[resolver as usize];
+        let cells = &mut layer.cells[resolver.slot()];
         if cells.is_empty() {
             cells.resize(dim * dim, UNSET);
         }
@@ -1357,6 +1840,13 @@ impl<'a> Tints<'a> {
                     Resolver::Foliage => self.biomes.get(biome).foliage,
                     Resolver::Dry => self.biomes.get(biome).dry_foliage,
                     Resolver::Water => self.biomes.get(biome).water,
+                    Resolver::FlowingWater => self.biomes.get(biome).flowing_water,
+                    Resolver::Custom(slot) => self.custom.color(
+                        slot,
+                        self.biomes.get(biome),
+                        biome,
+                        [bx + x + dx, by, bz + z + dz],
+                    ),
                 };
                 cells[cell] = c;
                 red += c >> 16 & 255;
@@ -1366,7 +1856,7 @@ impl<'a> Tints<'a> {
         }
         let n = ((2 * r + 1) * (2 * r + 1)) as u32;
         let color = (red / n) << 16 | (green / n) << 8 | (blue / n);
-        layer.colors[resolver as usize][slot] = color;
+        layer.colors[resolver.slot()][slot] = color;
         color
     }
 }
@@ -1447,6 +1937,7 @@ impl Mesher<'_> {
             self.zoom,
             self.blend_radius,
             [center.x, center.z, base_y],
+            &self.tables.custom,
         );
         let info = &self.tables.info;
         let full_faces = &self.tables.full_faces;
@@ -1471,8 +1962,23 @@ impl Mesher<'_> {
                     if hidden(opaque, x, y, z) {
                         continue;
                     }
+                    if self.cutout_leaves
+                        && state.leaves
+                        && Direction::ALL.iter().all(|d| {
+                            let [dx, dy, dz] = d.normal();
+                            let ni = &info[pad.blocks[pi(x + dx, y + dy, z + dz)] as usize];
+                            ni.solid || ni.leaves
+                        })
+                    {
+                        continue;
+                    }
                     if state.fluid.kind() != FluidKind::Empty {
-                        let water = tints.get(Resolver::Water, x, y, z);
+                        let resolver = if state.fluid.kind() == FluidKind::FlowingWater {
+                            Resolver::FlowingWater
+                        } else {
+                            Resolver::Water
+                        };
+                        let water = tints.get(resolver, x, y, z);
                         let shade = (
                             self.nether_shading,
                             self.shader_pack_lighting,
@@ -1505,6 +2011,7 @@ impl Mesher<'_> {
                         None => [x as f32, y as f32, z as f32],
                     };
                     let mut visible = [false; 6];
+                    let mut force_opaque_face = [false; 6];
                     let interior_leaf = state.leaves
                         && self.leaf_culling.is_interior()
                         && scratch.leaf.interior(self.leaf_culling, x, y, z);
@@ -1517,23 +2024,40 @@ impl Mesher<'_> {
                             continue;
                         }
                         let other = &info[neighbor as usize];
-                        // LeavesBlock.skipRendering with opaque leaves.
-                        let opaque_leaves = !self.cutout_leaves && state.leaves && other.leaves;
-                        let hollow_leaf = self.leaf_culling == LeafCullingMode::Hollow
-                            && state.leaves
-                            && other.leaves
-                            && leaf_culling::in_section(x + dx, y + dy, z + dz);
-                        visible[d as usize] = !opaque_leaves
-                            && !hollow_leaf
-                            && self
-                                .visibility
-                                .should_render_face(
-                                    BlockStateId(id),
-                                    BlockStateId(neighbor),
-                                    d,
-                                    true,
-                                )
-                                .unwrap_or(true);
+                        if state.leaves && other.leaves {
+                            if !self.cutout_leaves {
+                                visible[d as usize] = false;
+                                continue;
+                            }
+                            if self.leaf_culling == LeafCullingMode::Hollow
+                                && leaf_culling::in_section(x + dx, y + dy, z + dz)
+                            {
+                                visible[d as usize] = false;
+                                continue;
+                            }
+                            let other_surrounded = Direction::ALL.iter().all(|nd| {
+                                let [nx, ny, nz] = nd.normal();
+                                let ni = &info[pad.blocks[pi(x + dx + nx, y + dy + ny, z + dz + nz)]
+                                    as usize];
+                                ni.solid || ni.leaves
+                            });
+                            if other_surrounded {
+                                // Boundary between the outer cutout leaf shell and the buried
+                                // canopy core: render as opaque so looking through outer leaf
+                                // holes shows tinted foliage while Early-Z/FPK kills overdraw.
+                                visible[d as usize] = true;
+                                force_opaque_face[d as usize] = true;
+                            } else {
+                                // Shared seam between two outer-shell leaf blocks: cull internal
+                                // double-faces while keeping all outer air-facing sides cutout.
+                                visible[d as usize] = false;
+                            }
+                            continue;
+                        }
+                        visible[d as usize] = self
+                            .visibility
+                            .should_render_face(BlockStateId(id), BlockStateId(neighbor), d, true)
+                            .unwrap_or(true);
                     }
                     let connected = &self.render.connected;
                     for model in &models {
@@ -1597,8 +2121,9 @@ impl Mesher<'_> {
             Tint::Water => tints.get(Resolver::Water, x, y, z),
             Tint::Constant(c) => c,
             Tint::LilyPad => 0x20_8030,
-            Tint::Redstone(p) => redstone_color(p),
+            Tint::Redstone(p) => tints.custom.redstone(p),
             Tint::Stem(age) => stem_color(age),
+            Tint::Custom(slot) => tints.get(Resolver::Custom(slot), x, y, z),
         })
     }
     #[allow(clippy::too_many_arguments)]

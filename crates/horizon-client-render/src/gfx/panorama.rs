@@ -18,6 +18,7 @@ const BACKGROUND: &str = "assets/minecraft/textures/gui/title/background";
 #[derive(Debug)]
 pub struct Faces {
     pub size: u32,
+    source: u32,
     /// The faces' PNG files in cube order; none for a one-colour cube.
     files: Vec<Vec<u8>>,
     /// The texel of a one-colour cube.
@@ -51,35 +52,9 @@ impl Faces {
         faces
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     fn reduced(mut self, maximum: u32) -> Self {
-        let side = self.size.min(maximum.max(1));
-        if side == self.size {
-            return self;
-        }
-        let face_bytes = (self.size * self.size * 4) as usize;
-        let mut pixels = Vec::with_capacity((side * side * 4 * 6) as usize);
-        for face in self.pixels.chunks_exact(face_bytes) {
-            for y in 0..side {
-                let (y0, y1) = (y * self.size / side, (y + 1) * self.size / side);
-                for x in 0..side {
-                    let (x0, x1) = (x * self.size / side, (x + 1) * self.size / side);
-                    let mut sum = [0u64; 4];
-                    for sy in y0..y1 {
-                        for sx in x0..x1 {
-                            let at = ((sy * self.size + sx) * 4) as usize;
-                            for channel in 0..4 {
-                                sum[channel] += u64::from(face[at + channel]);
-                            }
-                        }
-                    }
-                    let count = u64::from((x1 - x0) * (y1 - y0));
-                    pixels.extend(sum.map(|value| ((value + count / 2) / count) as u8));
-                }
-            }
-        }
-        self.size = side;
-        self.pixels = pixels;
+        self.size = self.source.min(maximum.max(1));
         self
     }
 
@@ -87,6 +62,7 @@ impl Faces {
     pub fn colour(colour: [u8; 4]) -> Self {
         Self {
             size: 1,
+            source: 1,
             files: Vec::new(),
             colour,
             decoded: Mutex::new(None),
@@ -116,6 +92,7 @@ impl Faces {
         // Decoded once here to check them, and kept for the first cube.
         Ok(Self {
             size,
+            source: size,
             files,
             colour: [0; 4],
             decoded: Mutex::new(Some(texels)),
@@ -132,10 +109,39 @@ impl Faces {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        loaded
+        let full = loaded
             .or_else(|| decode_faces(&self.files).ok().map(|(_, texels)| texels))
-            .unwrap_or_else(|| vec![0; (self.size * self.size * 4 * 6) as usize])
+            .unwrap_or_else(|| vec![0; (self.source * self.source * 4 * 6) as usize]);
+        reduce_texels(self.source, full, self.size)
     }
+}
+
+fn reduce_texels(source: u32, texels: Vec<u8>, side: u32) -> Vec<u8> {
+    if side >= source {
+        return texels;
+    }
+    let face_bytes = (source * source * 4) as usize;
+    let mut out = Vec::with_capacity((side * side * 4 * 6) as usize);
+    for face in texels.chunks_exact(face_bytes) {
+        for y in 0..side {
+            let (y0, y1) = (y * source / side, (y + 1) * source / side);
+            for x in 0..side {
+                let (x0, x1) = (x * source / side, (x + 1) * source / side);
+                let mut sum = [0u64; 4];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let at = ((sy * source + sx) * 4) as usize;
+                        for channel in 0..4 {
+                            sum[channel] += u64::from(face[at + channel]);
+                        }
+                    }
+                }
+                let count = u64::from((x1 - x0) * (y1 - y0));
+                out.extend(sum.map(|value| ((value + count / 2) / count) as u8));
+            }
+        }
+    }
+    out
 }
 
 /// The faces' files decoded, side by side, into one array of six layers of
@@ -545,16 +551,12 @@ mod tests {
 
     #[test]
     fn reduced_panorama_preserves_face_order_and_colours() {
-        let faces = Faces {
-            size: 4,
-            pixels: (0..6u8)
-                .flat_map(|face| [face, face + 10, face + 20, 255].repeat(16))
-                .collect(),
-        }
-        .reduced(2);
-        assert_eq!(faces.size, 2);
-        assert_eq!(faces.pixels.len(), 6 * 2 * 2 * 4);
-        for (face, pixels) in faces.pixels.chunks_exact(16).enumerate() {
+        let source: Vec<u8> = (0..6u8)
+            .flat_map(|face| [face, face + 10, face + 20, 255].repeat(16))
+            .collect();
+        let reduced = reduce_texels(4, source, 2);
+        assert_eq!(reduced.len(), 6 * 2 * 2 * 4);
+        for (face, pixels) in reduced.chunks_exact(16).enumerate() {
             assert!(
                 pixels
                     .chunks_exact(4)
