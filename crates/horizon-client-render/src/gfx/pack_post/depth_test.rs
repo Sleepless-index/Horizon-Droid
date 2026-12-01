@@ -150,6 +150,7 @@ impl Gpu {
             SIZE,
             SIZE,
             &[],
+            None,
             terrain,
         );
         encoder.copy_texture_to_buffer(

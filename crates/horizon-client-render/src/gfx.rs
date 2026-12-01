@@ -10602,7 +10602,7 @@ impl Renderer {
                 |rp: &mut wgpu::RenderPass<'_>,
                  list: pack_post::TerrainList,
                  page: &dyn Fn(&mut wgpu::RenderPass<'_>, u32),
-                 geometry: Option<(u32, &wgpu::BindGroupLayout)>| {
+                 geometry: Option<(u32, u32, &wgpu::BindGroupLayout)>| {
                     use pack_post::TerrainList as L;
                     let shadow = matches!(list, L::ShadowSolid | L::ShadowTranslucent);
                     if !(if shadow {
@@ -10622,9 +10622,8 @@ impl Renderer {
                                 L::ShadowTranslucent => &flat.calls[shadow_translucent..],
                             };
                             match geometry {
-                                Some((instances, layout)) => {
-                                    let group_slot = 5;
-                                    {
+                                Some((instances, group_slot, layout)) => {
+                                    if group_slot != 3 {
                                         let indices = self.device.create_bind_group(
                                             &wgpu::BindGroupDescriptor {
                                                 label: Some("Shader pack geometry indices"),
@@ -10689,6 +10688,7 @@ impl Renderer {
                 size,
                 [self.config.width, self.config.height],
                 &pages,
+                flat.map(|f| &f.indices),
                 &mut terrain,
             );
             self.pack_post = Some((dimension, Some(post)));

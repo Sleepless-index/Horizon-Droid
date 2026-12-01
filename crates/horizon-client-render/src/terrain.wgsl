@@ -469,7 +469,9 @@ fn hdr_mark(tier: u32, y: f32) -> f32 {
     hdr_normal = normalize(cross(dpdy(in.local), dpdx(in.local)));
     let texel = sprite(in.uv, in.layer & 0x7fffu);
     var color = texel * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if !TERRAIN_FULLY_VISIBLE {
+        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    }
     return solid_finish(in, texel, color);
 }
 // The water mirror (gfx.rs's reflection pass): what lies below the water plane
@@ -500,15 +502,6 @@ fn solid_color(in: TerrainOut) -> vec4<f32> {
     var color = texel * in.color;
     // terrain.fsh: the fade-in mixes toward the fog colour.
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
-    return solid_finish(in, texel, color);
-}
-// `fs_solid` for the opaque pass (`opaque_quad`): no fade, no cutout, no discard.
-@fragment fn fs_opaque(in: TerrainOut) -> @location(0) vec4<f32> {
-    let texel = sprite(in.uv, in.layer & 0x7fffu);
-    var color = texel * in.color;
-    if !TERRAIN_FULLY_VISIBLE {
-        color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
-    }
     return solid_finish(in, texel, color);
 }
 // The rest of a solid pixel's colour once it is kept: emission and fog.

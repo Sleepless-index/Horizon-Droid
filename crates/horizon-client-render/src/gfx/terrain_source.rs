@@ -87,7 +87,7 @@ fn gles_source(source: &str) -> String {
 // sentinel; constant-index branches also keep robust access enabled.
 fn unroll_emissive_lookup(mut source: String) -> String {
     let start = source
-        .find("    for (var i = 0u; i < min(globals.emissive_count.x, 32u); i++) {")
+        .find("    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {")
         .expect("terrain emissive lookup");
     let body = source[start..].find('{').unwrap() + start;
     let mut depth = 1;
@@ -101,10 +101,9 @@ fn unroll_emissive_lookup(mut source: String) -> String {
         end += 1;
     }
     let mut branches = String::new();
-    for i in 0..32 {
-        let branch = if i == 0 { "if" } else { "else if" };
+    for i in (0..128).rev() {
         branches.push_str(&format!(
-            "    {branch} globals.emissive_count.x > {i}u && globals.emissive_layers[{i}].x == (layer & 0x7fffu) {{\n        out.emissive_layer = globals.emissive_layers[{i}].y;\n    }}\n"
+            "    if globals.emissive_count.x > {i}u && globals.emissive_layers[{i}].x == (layer & 0x7fffu) {{\n        out.emissive_layer = globals.emissive_layers[{i}].y;\n    }}\n"
         ));
     }
     source.replace_range(start..end, &branches);
@@ -118,6 +117,7 @@ const PACKED_INTERFACE: &str = "struct TerrainOut {
     @location(2) color: vec4<f32>,
     @location(3) distances: vec4<f32>,
     @location(4) local: vec3<f32>,
+    @location(5) scene: vec2<f32>,
 }
 ";
 
@@ -172,7 +172,7 @@ mod tests {
                 .iter()
                 .filter(|m| matches!(m.binding, Some(naga::Binding::Location { .. })))
                 .count(),
-            5
+            6
         );
     }
 

@@ -61,7 +61,9 @@ fn render_specialized(
             &[20.0, 50.0, 25.0, 60.0]
         },
     );
-    write("filtering", &[0.0, 16.0, 0.0, 0.0]);
+    let edge = if variant == 36 { 16.0 } else { 1.0 };
+    write("filtering", &[0.0, edge, 1.0 / edge, 0.0]);
+    write("hdr_windows", &[0.0; 4].into_iter().chain([1e-4; 4]).collect::<Vec<f32>>());
     if variant == 3 {
         write(
             "colored_lights",
@@ -84,7 +86,7 @@ fn render_specialized(
                 .offset as usize
         };
         let table = offset("emissive_layers");
-        for entry in 0..32usize {
+        for entry in 0..128usize {
             let key = if entry == usize::from(variant - 4) {
                 0u32
             } else {
@@ -93,7 +95,7 @@ fn render_specialized(
             bytes[table + entry * 16..table + entry * 16 + 4].copy_from_slice(&key.to_le_bytes());
         }
         let count = offset("emissive_count");
-        bytes[count..count + 4].copy_from_slice(&32u32.to_le_bytes());
+        bytes[count..count + 4].copy_from_slice(&128u32.to_le_bytes());
     }
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
@@ -145,6 +147,26 @@ fn render_specialized(
         ..Default::default()
     });
     let light = white.create_view(&Default::default());
+    let thresholds = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &[0, 0, 0, 255],
+    );
+    let thresholds = thresholds.create_view(&Default::default());
     let sampler = device.create_sampler(&Default::default());
     let entries: Vec<_> = (0..13)
         .map(|binding| wgpu::BindGroupLayoutEntry {
@@ -180,7 +202,8 @@ fn render_specialized(
             resource: match binding {
                 0 => uniform.as_entire_binding(),
                 2 | 4 => wgpu::BindingResource::Sampler(&sampler),
-                3 | 12 => wgpu::BindingResource::TextureView(&light),
+                3 => wgpu::BindingResource::TextureView(&light),
+                12 => wgpu::BindingResource::TextureView(&thresholds),
                 _ => wgpu::BindingResource::TextureView(&array),
             },
         })
@@ -437,14 +460,31 @@ fn packed_interface_preserves_rgb_fog_fade_and_all_hdr_tiers_on_gpu() {
         if variant < 2 {
             for emission in 0..16usize {
                 let p = 4 * (2 * emission + 1);
+                if emission == 0 {
+                    let alpha = packed[p + 3];
+                    if variant == 0 {
+                        assert_eq!(alpha, 194, "lit surface alpha lost");
+                    } else {
+                        assert!((194..=255).contains(&alpha), "fogged alpha {alpha}");
+                    }
+                    continue;
+                }
                 let alpha = match emission {
-                    0 => 255,
                     1 | 5 => 134,
                     2 | 6 => 89,
                     3 | 7 => 45,
                     _ => 0,
                 };
-                assert_eq!(packed[p + 3], alpha, "HDR tier {emission} lost");
+                if variant == 0 {
+                    assert_eq!(packed[p + 3], alpha, "HDR tier {emission} lost");
+                } else {
+                    let top = alpha + (0.165f32 * 255.0).round() as u8;
+                    assert!(
+                        (alpha..=top).contains(&packed[p + 3]),
+                        "fogged HDR tier {emission}: {}",
+                        packed[p + 3]
+                    );
+                }
                 if variant == 0 {
                     assert_eq!(&packed[p..p + 3], &[64, 128, 192]);
                 }

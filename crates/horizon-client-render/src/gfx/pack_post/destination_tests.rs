@@ -251,6 +251,7 @@ impl Fixture {
             size,
             size,
             &[],
+            None,
             &mut |_, _, _, _| {},
         );
         encoder.copy_texture_to_buffer(
