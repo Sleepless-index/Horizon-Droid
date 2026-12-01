@@ -25,6 +25,17 @@ extern crate self as horizon_client;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[path = "../../../../crates/horizon-client/src/control.rs"] pub mod control;
 #[path = "../../../../crates/horizon-client-render/src/spans.rs"] pub mod spans;
+pub mod block_entity_render {
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct StaticCacheFrameStats {
+        pub snapshot_rebuilds: u64,
+        pub snapshot_bytes_built: u64,
+        pub snapshot_revision: u64,
+        pub static_bytes_uploaded: u64,
+        pub static_entities_drawn: u64,
+        pub dynamic_entities_drawn: u64,
+    }
+}
 mod backend { pub const VERSION: &str = "0.7.2-test"; }
 mod platform {
     pub fn open_documents(_: &str) -> bool { true }
