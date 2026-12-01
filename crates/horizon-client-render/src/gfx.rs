@@ -11002,7 +11002,7 @@ impl Renderer {
                 startup_step(format_args!("presenting the first frame"));
             }
             #[cfg(target_os = "android")]
-            self.in_flight.push_back(submission);
+            self.in_flight.push_back(submission.clone());
             self.queue.present(surface_frame);
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
