@@ -1,0 +1,30 @@
+# Android work to port onto this base
+
+Base: Starling `ff303502` (imported as one commit). Source of the work: `android` of Sleepless-index/Horizon-Droid.
+Found by comparing file names and identifiers between the two trees. Nothing here is verified on a device.
+
+## Already the same or close
+`device_gyro`, `device_math`, `device_preferences`, `launcher_gesture`, `search_queue`, `gallery` are identical or within a few
+lines of the Android branch. `static_cutout`, `settled_terrain`, `android_runtime`, `compatibility`, Mali handling and the
+opaque-quad path exist here in their own form.
+
+## Missing here (confirmed by name search)
+Renderer:
+- Frame scale, scaled presentation and surface extent (render-resolution scaling on the surface).
+- Shader-pack GLES machinery in `pack_post.rs`: `remap_bind_group`, `trim_fragment_outputs`, `strip_vertex_storage`, bind group layouts
+  for GLES, `depth_linear`, mip validity checks.
+- The `opaque_terrain` pipeline used by the opaque/cutout split passes.
+
+Android layer (`crates/horizon-client/src/ha_launcher/` here, `crates/horizon-client/src/android/` there):
+- `secure_store`, `updater`, `dns`, `game_launch`.
+- `document_bridge` (586 lines there, 63 here), `native_ime` (923 there, 125 here), `documents` and `catalog` are much larger there.
+- Diverged by 100 to 5000 lines: `launcher_pages`, `login`, `wardrobe`, `launcher`, `document_store`, `display`, `chooser`, `platform`,
+  `shader_catalog`.
+
+## Order
+1. Confirm the base builds on GitHub (`android` workflow, all four ABIs).
+2. Renderer items, one commit each, built by the same workflow.
+3. Android layer files that are missing, then the diverged ones, one commit each.
+
+## Rules for each step
+Starling's version stays wherever it has an equivalent. Every difference from it is marked in the commit message.
