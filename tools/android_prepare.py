@@ -52,6 +52,35 @@ def parallel_download(files):
             pass
 
 
+def pinned_manifest_data(version, pins):
+    """The engine-pinned version JSON seeded for horizon-prepare, or None when it isn't there.
+
+    horizon-prepare falls back to this file when the catalog's copy is one Mojang republished,
+    so its library list can differ from the catalog manifest the downloads are driven by."""
+    pinned = pins.get('manifest_sha1')
+    path = ROOT / '.local/minecraft' / version / 'manifest.json'
+    if not pinned or not path.is_file():
+        return None
+    with path.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha1').hexdigest() != pinned:
+            return None
+    return json.loads(path.read_text())
+
+
+def library_files(libraries, manifests):
+    """Download entries for the client libraries of every manifest, each path once.
+
+    Hashes are checked by lab.download, so a library two manifests share is fetched once and
+    a library only the pinned copy names is still there when horizon-prepare asks for it."""
+    files = {}
+    for manifest in manifests:
+        for artifact in lab.client_library_artifacts(manifest):
+            path = relative(libraries, artifact['path'])
+            if files.setdefault(path, (artifact['url'], path, artifact['sha1']))[2] != artifact['sha1']:
+                raise ValueError(f"Manifests disagree on the checksum of {artifact['path']}")
+    return list(files.values())
+
+
 def download_game(version, directory):
     pins = json.loads((ROOT / 'research-lock.json').read_text())['minecraft']
     if version != pins['version']:
@@ -86,8 +115,11 @@ def download_game(version, directory):
         if artifact['sha1'] != pins[f'{side}_sha1']:
             raise ValueError(f'{side} jar differs from the engine pin')
         files.append((artifact['url'], versions / f'{version}{"-server" if side == "server" else ""}.jar', artifact['sha1']))
-    for artifact in lab.client_library_artifacts(manifest):
-        files.append((artifact['url'], relative(directory / 'libraries', artifact['path']), artifact['sha1']))
+    manifests = [manifest]
+    pinned = pinned_manifest_data(version, pins)
+    if pinned is not None:
+        manifests.append(pinned)
+    files.extend(library_files(directory / 'libraries', manifests))
     index = manifest['assetIndex']
     index_path = relative(directory / 'assets/indexes', f"{index['id']}.json")
     lab.download(index['url'], index_path, index['sha1'])
