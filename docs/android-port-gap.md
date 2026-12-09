@@ -32,3 +32,13 @@ Starling's version stays wherever it has an equivalent. Every difference from it
 ## Sizes on v0.9.1
 `launcher_pages` 7140, `catalog` 2429, `wardrobe` 1236, `login` 961, `documents` 752 lines. `game.rs` exists in `ha_launcher`; whether it covers `game_launch` is not yet checked.
 The Horizon-Droid launcher UI lives in `android/launcher*.rs` and `launcher_pages.rs` on the `android` branch; swapping it in means replacing `ha_launcher/launcher_pages.rs` and its page modules.
+
+## Launcher UI port plan (page by page)
+`launcher.rs` stays Starling's: its differences from ours are logic (account prewarm, `restore_launcher`, branding paths), and Starling's has newer code (`gui_loader`, `setup_destination_open`, `app_version`).
+The visual work lives in `launcher_pages.rs`. Functions only in ours: `draw_compiler_page`, `draw_delete_dialog`, `draw_fm_add_menu`, `draw_pack_filters`, `draw_update_fullscreen_ui`, `fm_icon_button`, `page_label`, `step_switch`, `wrap_chips`, `wrap_text_lines_limited`, `custom_background_file_exists`, `custom_background_poll`, `decode_custom_gif`. Only in Starling: `button_rounded`.
+Missing modules those need: `updater`, `device_runtime`, `touch_ui`, `official_install` (Starling's launcher does not use the last two).
+Batches, one commit and one `android.yml` run each:
+1. Self-contained draw helpers (`wrap_chips`, `wrap_text_lines_limited`, `page_label`, `step_switch`, `fm_icon_button`) and `draw_delete_dialog`, `draw_fm_add_menu`, `draw_pack_filters`.
+2. Per-page bodies, Play and Settings first, then mods, packs, shaders, installed.
+3. Compiler page, custom background, update screen (these need `updater`, so after the Android layer items).
+4. `login.rs` and `wardrobe.rs` visuals over Starling's account and skin code.
