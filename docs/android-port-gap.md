@@ -1,6 +1,6 @@
 # Android work to port onto this base
 
-Base: Starling `ff303502` (imported as one commit). Source of the work: `android` of Sleepless-index/Horizon-Droid.
+Base: Starling `v0.9.1` (`8eb271b`, imported as one commit). Crates are named `sunrise-*` here; the Android layer is `crates/sunrise-client/src/ha_launcher/` and the cdylib crate is `crates/sunrise-android`. Source of the work: `android` of Sleepless-index/Horizon-Droid.
 Found by comparing file names and identifiers between the two trees. Nothing here is verified on a device.
 
 ## Already the same or close
@@ -8,16 +8,16 @@ Found by comparing file names and identifiers between the two trees. Nothing her
 lines of the Android branch. `static_cutout`, `settled_terrain`, `android_runtime`, `compatibility`, Mali handling and the
 opaque-quad path exist here in their own form.
 
-## Missing here (confirmed by name search)
+## Missing here (rechecked against v0.9.1 by name search)
 Renderer:
 - Frame scale, scaled presentation and surface extent (render-resolution scaling on the surface).
 - Shader-pack GLES machinery in `pack_post.rs`: `remap_bind_group`, `trim_fragment_outputs`, `strip_vertex_storage`, bind group layouts
   for GLES, `depth_linear`, mip validity checks.
 - The `opaque_terrain` pipeline used by the opaque/cutout split passes.
 
-Android layer (`crates/horizon-client/src/ha_launcher/` here, `crates/horizon-client/src/android/` there):
+Android layer (`crates/sunrise-client/src/ha_launcher/` here, `crates/horizon-client/src/android/` there):
 - `secure_store`, `updater`, `dns`, `game_launch`.
-- `document_bridge` (586 lines there, 63 here), `native_ime` (923 there, 125 here), `documents` and `catalog` are much larger there.
+- `document_bridge` (586 lines there, 63 here), `native_ime` (923 there, 121 here), `documents` and `catalog` are much larger there.
 - Diverged by 100 to 5000 lines: `launcher_pages`, `login`, `wardrobe`, `launcher`, `document_store`, `display`, `chooser`, `platform`,
   `shader_catalog`.
 
@@ -28,3 +28,7 @@ Android layer (`crates/horizon-client/src/ha_launcher/` here, `crates/horizon-cl
 
 ## Rules for each step
 Starling's version stays wherever it has an equivalent. Every difference from it is marked in the commit message.
+
+## Sizes on v0.9.1
+`launcher_pages` 7140, `catalog` 2429, `wardrobe` 1236, `login` 961, `documents` 752 lines. `game.rs` exists in `ha_launcher`; whether it covers `game_launch` is not yet checked.
+The Horizon-Droid launcher UI lives in `android/launcher*.rs` and `launcher_pages.rs` on the `android` branch; swapping it in means replacing `ha_launcher/launcher_pages.rs` and its page modules.
