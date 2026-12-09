@@ -2,7 +2,7 @@
 //! manifest gives, as the official launcher does. Starling pins the version JSON itself (`research-lock.json`), so the
 //! chain of hashes starts from Starling's own files. Nothing of the game ships with Starling:
 //! the files land on the player's device, in the official launcher's layout
-//! (`versions/<v>/<v>.jar`, `libraries/…`, `assets/indexes|objects`) that horizon-prepare reads.
+//! (`versions/<v>/<v>.jar`, `libraries/…`, `assets/indexes|objects`) that sunrise-prepare reads.
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
@@ -90,6 +90,9 @@ pub struct Installed {
     pub root: PathBuf,
     pub client_jar: PathBuf,
     pub server_jar: Option<PathBuf>,
+    /// Asset objects taken from an earlier preparation instead of downloaded: how many, and
+    /// their bytes ([`download_reusing`]).
+    pub reused_assets: (usize, u64),
 }
 
 /// One file to fetch: where from, where to, and what it must hash to.
@@ -117,6 +120,38 @@ pub(crate) fn agent() -> ureq::Agent {
                 .build()
         })
         .clone()
+}
+
+/// The asset `name` of an earlier preparation's resources `from`, moved to the object store's
+/// `path` when it is there with the index's `size` and `sha1`. A name that could leave `from`
+/// (`..`, a root) is never followed. True when it was moved.
+fn take_asset(from: &Path, name: &str, path: &Path, sha1: &str, size: u64) -> bool {
+    if path.exists()
+        || name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    let source = from.join("assets").join(name);
+    let fits = std::fs::metadata(&source).is_ok_and(|m| m.is_file() && m.len() == size)
+        && sha1_file(&source).as_deref() == Some(sha1);
+    if !fits {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    // Moved, not copied: the earlier resources are set aside and replaced by the new
+    // preparation, which copies these back from the store; a copy would take the space twice.
+    std::fs::rename(&source, path).is_ok()
+        || (std::fs::copy(&source, path).is_ok_and(|n| n == size)
+            && sha1_file(path).as_deref() == Some(sha1))
 }
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
@@ -211,6 +246,15 @@ fn fetch_checked(url: &str, sha1: &str, name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Whether the version file under `root` is one `pins` accept: files an earlier download left
+/// with another (Mojang re-issued 26.3.json on 25 Nov 2026 with other libraries) are fetched
+/// again, as the preparation refuses that file.
+pub fn version_file_pinned(pins: &Pins, root: &Path) -> bool {
+    let v = &pins.version;
+    std::fs::read(root.join("versions").join(v).join(format!("{v}.json")))
+        .is_ok_and(|data| pins.manifests.contains(&sha1_hex(&data)))
+}
+
 /// Write through a `.part` file, so a cut-off write never looks finished.
 fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
@@ -228,7 +272,7 @@ fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 /// A library applies on the device: Mojang's rules for the OS (a phone counts as Linux, as
-/// horizon-prepare reads it), and no natives classifiers (artifacts only).
+/// sunrise-prepare reads it), and no natives classifiers (artifacts only).
 fn library_applies(library: &Value) -> bool {
     let Some(rules) = library["rules"].as_array() else {
         return true;
@@ -256,6 +300,24 @@ pub fn download(
     progress: &(dyn Fn(Progress) + Sync),
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Installed, String> {
+    download_reusing(sources, pins, root, wanted, None, progress, cancelled)
+}
+
+/// [`download`], taking the asset objects it can from `reuse` first: an earlier preparation's
+/// resources, which hold the assets the preparer copied (sounds, languages, fonts, the
+/// panorama, the built-in packs) under `assets/<name>`. A file there whose size and sha1 are
+/// the index's is moved into the object store instead of downloaded again (some 500 MB at each
+/// update that prepares the game again); the rest is fetched.
+pub fn download_reusing(
+    sources: &Sources,
+    pins: &Pins,
+    root: &Path,
+    wanted: Wanted,
+    reuse: Option<&Path>,
+    progress: &(dyn Fn(Progress) + Sync),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Installed, String> {
+    let mut reused: (usize, u64) = (0, 0);
     let v = &pins.version;
     let version_dir = root.join("versions").join(v);
     let manifest_path = version_dir.join(format!("{v}.json"));
@@ -340,10 +402,10 @@ pub fn download(
         };
         let objects: Value =
             serde_json::from_slice(&data).map_err(|_| "The asset index is not valid JSON.")?;
-        for object in objects["objects"]
+        for (name, object) in objects["objects"]
             .as_object()
             .into_iter()
-            .flat_map(|o| o.values())
+            .flat_map(|o| o.iter())
         {
             let Some(hash) = object["hash"]
                 .as_str()
@@ -351,11 +413,19 @@ pub fn download(
             else {
                 continue;
             };
+            let path = root.join("assets/objects").join(&hash[..2]).join(hash);
+            let size = object["size"].as_u64().unwrap_or(0);
+            if let Some(from) = reuse
+                && take_asset(from, name, &path, hash, size)
+            {
+                reused.0 += 1;
+                reused.1 += size;
+            }
             items.push(Item {
                 url: format!("{}/{}/{hash}", sources.resources, &hash[..2]),
-                path: root.join("assets/objects").join(&hash[..2]).join(hash),
+                path,
                 sha1: hash.into(),
-                size: object["size"].as_u64().unwrap_or(0),
+                size,
             });
         }
         items.sort_by(|a, b| a.path.cmp(&b.path));
@@ -366,6 +436,7 @@ pub fn download(
         root: root.to_path_buf(),
         client_jar,
         server_jar,
+        reused_assets: reused,
     })
 }
 
