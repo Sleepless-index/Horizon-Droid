@@ -1184,14 +1184,7 @@ impl<'a> Ui<'a> {
         // Active left track segment
         let active_w = (handle_x - bar_x - gap).max(0.0);
         if active_w > 1.5 {
-            self.rounded(
-                bar_x,
-                bar_y,
-                active_w,
-                bar_h,
-                bar_h * 0.5,
-                theme.accent,
-            );
+            self.rounded(bar_x, bar_y, active_w, bar_h, bar_h * 0.5, theme.accent);
         }
 
         // Inactive right track segment + M3 terminal stop dot
@@ -1236,7 +1229,11 @@ impl<'a> Ui<'a> {
             handle_w,
             handle_h,
             handle_w * 0.45,
-            if dragging { theme.accent } else { theme.text_primary },
+            if dragging {
+                theme.accent
+            } else {
+                theme.text_primary
+            },
         );
     }
 
@@ -1258,11 +1255,7 @@ impl<'a> Ui<'a> {
         } else {
             theme.surface_dim
         };
-        let border_col = if selected {
-            theme.accent
-        } else {
-            theme.border
-        };
+        let border_col = if selected { theme.accent } else { theme.border };
         self.rounded(x, y, w, h, rad, bg);
         self.border(x, y, w, h, rad, border_col);
 
@@ -1416,13 +1409,25 @@ impl<'a> Ui<'a> {
             bg_lead,
         );
         if !accent {
-            self.border(lead_r[0], lead_r[1], lead_r[2], lead_r[3], 9.0, theme.border);
+            self.border(
+                lead_r[0],
+                lead_r[1],
+                lead_r[2],
+                lead_r[3],
+                9.0,
+                theme.border,
+            );
         }
 
         let font = if h <= 36.0 { 13.5 } else { 14.5 };
         if let Some(ic) = lead_icon {
             let ic_s = (h * 0.40).clamp(15.0, 19.0);
-            let fitted = self.fit_text(Face::SemiBold, font, lead_label, (lead_w - ic_s - 28.0).max(32.0));
+            let fitted = self.fit_text(
+                Face::SemiBold,
+                font,
+                lead_label,
+                (lead_w - ic_s - 28.0).max(32.0),
+            );
             let tw = self.measure(Face::SemiBold, font, &fitted);
             let group_w = ic_s + 8.0 + tw;
             let gx = lead_r[0] + ((lead_w - group_w) * 0.5).max(10.0);
@@ -1451,7 +1456,9 @@ impl<'a> Ui<'a> {
         } else {
             theme.surface
         };
-        self.rounded(trail_r[0], trail_r[1], trail_r[2], trail_r[3], 9.0, bg_trail);
+        self.rounded(
+            trail_r[0], trail_r[1], trail_r[2], trail_r[3], 9.0, bg_trail,
+        );
         self.rounded(trail_r[0], trail_r[1], 10.0, trail_r[3], 4.0, bg_trail);
         self.border(
             trail_r[0],
@@ -1462,13 +1469,22 @@ impl<'a> Ui<'a> {
             if accent { theme.accent } else { theme.border },
         );
         let clean_trail = trail_label.trim_end_matches(" v").trim();
-        let fit_tr = self.fit_text(Face::SemiBold, 12.5, clean_trail, (trail_w - 28.0).max(24.0));
+        let fit_tr = self.fit_text(
+            Face::SemiBold,
+            12.5,
+            clean_trail,
+            (trail_w - 28.0).max(24.0),
+        );
         self.text(
             Face::SemiBold,
             12.5,
             trail_r[0] + 10.0,
             trail_r[1] + ((h - 12.5 * 1.45) * 0.5).max(2.0),
-            if accent { theme.accent } else { theme.text_primary },
+            if accent {
+                theme.accent
+            } else {
+                theme.text_primary
+            },
             &fit_tr,
         );
         self.icon(
@@ -1476,7 +1492,11 @@ impl<'a> Ui<'a> {
             trail_r[0] + trail_w - 20.0,
             trail_r[1] + (h - 12.0) * 0.5,
             12.0,
-            if accent { theme.accent } else { theme.text_muted },
+            if accent {
+                theme.accent
+            } else {
+                theme.text_muted
+            },
         );
 
         (lead_r, trail_r)
@@ -1643,6 +1663,11 @@ impl<'a> Ui<'a> {
                 );
             }
         }
+    }
+
+    #[inline]
+    fn measure_or_estimate(ui: &Self, face: Face, size: f32, text: &str) -> f32 {
+        ui.measure(face, size, text)
     }
 
     pub fn m3_switch(&mut self, x: f32, y: f32, on: bool) {
