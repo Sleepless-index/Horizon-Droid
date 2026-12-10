@@ -72,5 +72,34 @@
     "conflict_files": 39,
     "decisions": "Kept the Android Vulkan opaque/cutout terrain split (upstream split_solid pair stays Metal-only); Discord Rich Presence dropped, Splitscreen, UI sound option, chat animation and hide-block-particles kept; WASM mod path and statically bundled Android mods kept over upstream native-hook stubs (engine types adapted to mod_api at the hook boundary).",
     "verification": "x86_64 Linux, stable Rust 1.97: cargo check horizon-client --no-default-features, also with --features mods; horizon-client lib 1275 passed; bin 535 passed with catalog_matches_hook_points failing as before; horizon-client-render 1077+ passed, remaining failures are GPU-adapter tests plus 5 that fail identically on the pre-merge android branch (two native_material, LOD slider, two touch). No Android build or device test was run."
+  },
+  "gitlab_cherry_pick": {
+    "date": "2026-12-10",
+    "source": "upstream's new GitLab history, selected from a list of fix commits; moving main not merged",
+    "baseline_unchanged": true,
+    "applied": [
+      "scoreboard division and remainder overflow",
+      "dialog columns below 1 fail the dialog",
+      "command-tree parse recursion cap",
+      "async chunk save backlog bound (adapted to pending_writes)",
+      "short list scroller clamp (pack list and generic scroll area)",
+      "level.dat LastPlayed past year 9999 (game and launcher)",
+      "block states past the registry read as air"
+    ],
+    "already_present": [
+      "biome id past the table names plains"
+    ],
+    "not_applicable": [
+      "LAN grindstone/smithing click, crafting-result right-click: the code they fix is not on this branch"
+    ],
+    "not_ported": [
+      "lost GPU device handling in Renderer::new and quad index buffers: needs a device test",
+      "server tick panic handling and crash reports (integrated server): depends on upstream's restructured game.rs",
+      "deeply fallen boat and dedicated void",
+      "bitmap font validation",
+      "pack screen scrolling labels",
+      "native biome resolver panic containment: its files are not on this branch"
+    ],
+    "verification": "x86_64 Linux, stable Rust 1.97, --no-default-features: cargo check and the touched tests for horizon-client, horizon-client-render, horizon-command and horizon-items passed; rustfmt clean. The launcher change was not compiled. No Android build, ARM64 Clippy or device test was run."
   }
 }
