@@ -277,6 +277,12 @@ impl List {
     fn scroller_height(&self) -> i32 {
         ((self.height * self.height) as f32 / self.content_height() as f32) as i32
     }
+    /// `AbstractScrollArea.scrollerHeight` clamped the Java way: `Mth.clamp`
+    /// applies the minimum first and then the maximum, so a list shorter than
+    /// 40 px keeps its last 8 px instead of panicking on crossed bounds.
+    fn scroller_thumb(&self) -> i32 {
+        self.scroller_height().max(32).min(self.height - 8)
+    }
     /// `AbstractScrollArea.mouseDragged` while the scrollbar is held.
     fn drag(&mut self, y: f64) {
         let Some(last) = self.held else { return };
@@ -286,7 +292,7 @@ impl List {
             self.set_scroll(self.max_scroll() as f64);
         } else {
             let max = self.max_scroll().max(1) as f64;
-            let bar = self.scroller_height().clamp(32, self.height - 8);
+            let bar = self.scroller_thumb();
             let scale = (max / (self.height - bar) as f64).max(1.0);
             self.set_scroll(self.scroll + (y - last) * scale);
         }
@@ -1720,7 +1726,7 @@ impl PackScreen {
             [32, 2],
         );
         if l.scrollable() {
-            let sh = l.scroller_height().clamp(32, l.height - 8);
+            let sh = l.scroller_thumb();
             let sy = (l.scroll as i32 * (l.height - sh) / l.max_scroll() + l.y).max(l.y);
             d::sprite(
                 out,

@@ -500,7 +500,11 @@ pub fn list_worlds(saves: &Path) -> Vec<WorldEntry> {
             };
             let data = root.get("Data")?;
             let modified = match data.get("LastPlayed") {
-                Some(horizon_world::nbt::Tag::Long(millis)) if *millis >= 0 => std::time::UNIX_EPOCH + std::time::Duration::from_millis(*millis as u64),
+                // Past the year 9999 it can't be a time an edited or corrupt level.dat meant, and a huge
+                // value overflows `SystemTime` on Windows: the file's time stands in, as for a negative one.
+                Some(horizon_world::nbt::Tag::Long(millis @ 0..=253_402_300_799_999)) => {
+                    std::time::UNIX_EPOCH + std::time::Duration::from_millis(*millis as u64)
+                }
                 _ => modified,
             };
             Some(WorldEntry {
