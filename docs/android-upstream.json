@@ -98,8 +98,15 @@
       "deeply fallen boat and dedicated void",
       "bitmap font validation",
       "pack screen scrolling labels",
-      "native biome resolver panic containment: its files are not on this branch"
+      "native biome resolver panic containment: its files are not on this branch",
+      "chunk compression worker pool: this branch already shares compression across scoped helper threads, the writer loop it builds on is not here, and a persistent pool needs on-device thread measurement"
     ],
-    "verification": "x86_64 Linux, stable Rust 1.97, --no-default-features: cargo check and the touched tests for horizon-client, horizon-client-render, horizon-command and horizon-items passed; rustfmt clean. The launcher change was not compiled. No Android build, ARM64 Clippy or device test was run."
+    "verification": "x86_64 Linux, stable Rust 1.97, --no-default-features: cargo check and the touched tests for horizon-client, horizon-client-render, horizon-command, horizon-core and horizon-world (storage, biome, region) passed; the hot-tag cache test needs prepared game data and was skipped; rustfmt clean. The launcher change was not compiled. No Android build, ARM64 Clippy or device test was run.",
+    "applied_performance": [
+      "packed storage fixed-width unpacking",
+      "biome zoom corner jitter prefix sharing",
+      "hot block tags resolved once at behavior load",
+      "region file header and record prefix batching"
+    ]
   }
 }
