@@ -89,6 +89,7 @@ fn info(solid: bool) -> Info {
         break_particles: 0,
         legacy_solid: false,
         overlay: false,
+        pane: false,
         leaves: false,
         opaque_cube: solid,
         blocks_flow: false,
