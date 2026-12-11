@@ -20430,9 +20430,11 @@ fn load_world_rest(
             .map(|(k, v)| (k, Arc::new(v)))
             .collect();
         let mut mob_data = horizon_client::mobs::MobData::load(root, facts);
-        mob_data.cem = std::sync::RwLock::new(Arc::new(
-            horizon_client::mobs::cem::CemModels::load(root, &mob_types),
-        ));
+        mob_data.cem =
+            std::sync::RwLock::new(Arc::new(horizon_client::mobs::cem::CemModels::load(
+                &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
+                &mob_types,
+            )));
         horizon_client::mobs::trial_spawner::load_registry(root);
         Ok((mob_types, mob_data))
     };

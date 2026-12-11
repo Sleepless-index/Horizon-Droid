@@ -1137,6 +1137,8 @@ pub struct Mob {
     pub ai: Box<ai::Ai>,
     pub extra: Extra,
     pub fluids: living::Fluids,
+    /// The block under the feet, for the packs' random-model rules (`Entity.getBlockStateOn`).
+    pub standing_on: Option<String>,
     /// Entity.wasEyeInWater: the eyes were in water before this tick's fluid
     /// update (`isUnderWater` reads it).
     pub was_eye_in_water: bool,
@@ -2455,6 +2457,7 @@ impl Mob {
             ai: Box::default(),
             extra: Extra::default(),
             fluids: living::Fluids::default(),
+            standing_on: None,
             was_eye_in_water: false,
             first_tick: true,
             no_gravity: false,

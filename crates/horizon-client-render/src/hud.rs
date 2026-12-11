@@ -820,7 +820,9 @@ impl HudAtlas {
         // OptiFine random entity variants, under the names their scan gives them (those
         // outside `textures/` are `<ns>:optifine/random/...`).
         let random_textures = if folders.contains(&"entity") {
-            horizon_optifine::random_textures::RandomTextures::scan(root)
+            horizon_optifine::random_textures::RandomTextures::scan(
+                &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
+            )
         } else {
             Default::default()
         };

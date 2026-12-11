@@ -97,7 +97,9 @@ impl ConnectedTextures {
         sprites: &mut Sprites,
         mut face_layer: impl FnMut(BlockStateId, Face) -> Option<u32>,
     ) -> Self {
-        let mut rules = ctm::load(root);
+        let mut rules = ctm::load(&horizon_optifine::source::ResourceSource::directory(
+            root.to_path_buf(),
+        ));
         // Rules no face can use load no tiles: overlays (not drawn yet), and custom names (section
         // meshes see no block entity).
         rules.retain(|r| !r.method.is_overlay() && r.name.is_none());

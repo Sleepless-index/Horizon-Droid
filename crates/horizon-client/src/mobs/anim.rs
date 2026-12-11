@@ -171,6 +171,12 @@ impl Poses {
     pub fn is_hidden(&self, part: &Part) -> bool {
         self.hidden.contains(&part.name)
     }
+    pub fn is_hidden_named(&self, name: &str) -> bool {
+        !self.hidden.is_empty() && self.hidden.contains(name)
+    }
+    pub fn skips_named(&self, name: &str) -> bool {
+        !self.skipped.is_empty() && self.skipped.contains(name)
+    }
 }
 /// The LivingEntityRenderState values setupAnim reads.
 #[derive(Clone, Copy, Debug)]

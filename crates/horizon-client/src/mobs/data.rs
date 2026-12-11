@@ -88,9 +88,10 @@ impl MobData {
             crate::items::load_tags(root, "entity_type", &horizon_world::loot::PackOverlay::NONE)
                 .unwrap_or_default();
         data.villager_hats = std::sync::RwLock::new(super::villager_hats::VillagerHats::load(root));
-        data.random_textures = std::sync::RwLock::new(
-            horizon_optifine::random_textures::RandomTextures::scan(root),
-        );
+        data.random_textures =
+            std::sync::RwLock::new(horizon_optifine::random_textures::RandomTextures::scan(
+                &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
+            ));
         data
     }
     /// Only the keyframe animation definitions of `mob-data.json`.

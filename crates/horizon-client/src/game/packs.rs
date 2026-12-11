@@ -555,7 +555,7 @@ pub(super) fn stage_pack(
     )?;
     let textures = prepare_renderer_textures(&pack);
     let cem = Arc::new(horizon_client::mobs::cem::CemModels::load(
-        &root,
+        &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
         res.mob_types(),
     ));
     progress.set(3);

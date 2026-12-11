@@ -225,7 +225,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
-        let textures = RandomTextures::scan(&root);
+        let textures = RandomTextures::scan(&horizon_optifine::source::ResourceSource::directory(
+            root.clone(),
+        ));
         let _ = std::fs::remove_dir_all(&root);
         textures
     }

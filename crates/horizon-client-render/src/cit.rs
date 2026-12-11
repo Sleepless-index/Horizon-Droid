@@ -9,6 +9,7 @@ use horizon_client_core::scoreboard::comp_text;
 use horizon_items::item_data::{canon_tag, encode_components};
 use horizon_items::items::ItemStack;
 use horizon_optifine::cit::{ComponentTest, Source, ValueTest};
+use horizon_optifine::source::ResourceSource;
 use horizon_optifine::{Properties, properties_files_in};
 use horizon_world::nbt::{JavaString, Tag, parse_snbt};
 use std::borrow::Cow;
@@ -23,23 +24,24 @@ use std::sync::Mutex;
 /// The pack's global `cit.properties` is not a rule.
 pub fn load_rules(root: &Path) -> Vec<Rule> {
     let tops = ["optifine", "mcpatcher", "citresewn"];
-    let mut rules: Vec<Rule> = properties_files_in(root, &tops, "cit")
-        .into_iter()
-        .filter(|path| !path.ends_with("/cit.properties"))
-        .filter_map(|path| {
-            // Java reads `.properties` as Latin-1: a pack saved that way still loads.
-            let bytes = fs::read(root.join(&path)).ok()?;
-            let text = String::from_utf8(bytes)
-                .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| char::from(b)).collect());
-            let rule = Rule::parse(&path, &Properties::parse_equals_first(&text), |p| {
-                root.join(p).is_file()
-            });
-            if rule.is_none() {
-                log::warn!("custom item textures: {path} is not a rule Horizon can read");
-            }
-            rule
-        })
-        .collect();
+    let mut rules: Vec<Rule> =
+        properties_files_in(&ResourceSource::directory(root.to_path_buf()), &tops, "cit")
+            .into_iter()
+            .filter(|path| !path.ends_with("/cit.properties"))
+            .filter_map(|path| {
+                // Java reads `.properties` as Latin-1: a pack saved that way still loads.
+                let bytes = fs::read(root.join(&path)).ok()?;
+                let text = String::from_utf8(bytes)
+                    .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| char::from(b)).collect());
+                let rule = Rule::parse(&path, &Properties::parse_equals_first(&text), |p| {
+                    root.join(p).is_file()
+                });
+                if rule.is_none() {
+                    log::warn!("custom item textures: {path} is not a rule Horizon can read");
+                }
+                rule
+            })
+            .collect();
     rules.sort_by(Rule::priority);
     rules
 }
