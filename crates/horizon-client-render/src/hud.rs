@@ -239,6 +239,7 @@ fn cit_sprites(
         let source = horizon_optifine::source::ResourceSource::directory(root.to_path_buf());
         let models = crate::cit_assets::load_models(&source, &rules);
         ids.extend(crate::cit_assets::model_sprites(&models));
+        ids.extend(crate::cit_armor::armor_sprites(&rules));
     }
     let side = u64::from(MAX_ATLAS_SIZE);
     let used: u64 = packed

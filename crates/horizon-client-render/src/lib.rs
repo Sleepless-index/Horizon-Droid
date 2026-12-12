@@ -22,6 +22,7 @@ pub mod chat;
 pub mod chunk;
 pub mod chunk_map;
 pub mod cit;
+pub mod cit_armor;
 pub mod cit_assets;
 pub mod clouds;
 pub mod collisions;
