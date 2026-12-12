@@ -12,6 +12,7 @@ pub mod bidi;
 pub mod biome;
 pub mod block_entities;
 pub mod block_entity_anim;
+pub mod block_entity_cem;
 pub mod block_entity_render;
 pub mod border_render;
 pub mod breaking;

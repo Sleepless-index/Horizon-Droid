@@ -1419,6 +1419,7 @@ mod preview_tests {
             villager_hats: Default::default(),
             cem: Default::default(),
             random_textures: Default::default(),
+            emissive: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };

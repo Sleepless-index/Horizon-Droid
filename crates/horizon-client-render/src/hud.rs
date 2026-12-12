@@ -95,6 +95,7 @@ pub struct HudAtlas {
     pub text_shader: Option<std::sync::Arc<horizon_shaders::CoreProgram>>,
     /// The packs' OptiFine random entity textures, whose variants this atlas packs.
     pub random_textures: horizon_optifine::random_textures::RandomTextures,
+    pub emissive: std::sync::Arc<horizon_optifine::emissive::Emissive>,
     white: Rect,
 }
 /// Atlas rows reserved for glyphs rasterized at run time.
@@ -585,6 +586,7 @@ impl HudAtlas {
             white,
             text_shader: None,
             random_textures: Default::default(),
+            emissive: Default::default(),
         }
     }
     /// Shelf placements of `images` (tallest first) in the narrowest atlas
@@ -819,15 +821,16 @@ impl HudAtlas {
         });
         // OptiFine random entity variants, under the names their scan gives them (those
         // outside `textures/` are `<ns>:optifine/random/...`).
-        let random_textures = if folders.contains(&"entity") {
-            horizon_optifine::random_textures::RandomTextures::scan(
-                &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
-            )
+        let (random_textures, emissive) = if folders.contains(&"entity") {
+            let source = horizon_optifine::source::ResourceSource::directory(root.to_path_buf());
+            let random = horizon_optifine::random_textures::RandomTextures::scan(&source);
+            let emissive = horizon_optifine::emissive::Emissive::scan(&source, &random);
+            (random, emissive)
         } else {
             Default::default()
         };
         let mut named: HashMap<PathBuf, String> = HashMap::new();
-        for (file, name) in random_textures.files() {
+        for (file, name) in random_textures.files().chain(emissive.files()) {
             named.insert(root.join(file), name.to_owned());
         }
         if !named.is_empty() {
@@ -1065,6 +1068,7 @@ impl HudAtlas {
             glint_armor,
             text_shader: None,
             random_textures,
+            emissive: std::sync::Arc::new(emissive),
             font,
             white,
         })

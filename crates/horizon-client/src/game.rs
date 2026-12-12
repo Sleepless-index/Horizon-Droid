@@ -10879,6 +10879,7 @@ impl Game<'_> {
                 max_y: self.world.shape.max_y() - 1,
                 world: &self.world,
                 sprites: &self.gui.atlas.sprites,
+                emissive: &self.gui.atlas.emissive,
                 nether: self.dim == Dim::Nether,
                 lid: &lid,
                 sign: &|p| match self.world.block_entities.get(&(p[0], p[1], p[2])) {
@@ -15299,11 +15300,12 @@ impl Game<'_> {
         let emissive_layers = if self.title.is_none() {
             let mut requests = Vec::new();
             self.native_emissive(&mut requests);
-            horizon_client::native_emissive::mappings(
+            horizon_client::native_emissive::table(
                 &self.pack.render.sprite_layers,
                 requests
                     .into_iter()
                     .take(horizon_client::native_emissive::MAX),
+                &self.pack.render.emissive,
             )
         } else {
             Vec::new()
@@ -20413,6 +20415,7 @@ fn load_world_rest(
                 root, registry, visibility,
             )?;
         renderer.add_mod_signs(facts, registry);
+        renderer.set_shapes(renderer.shapes_for(root));
         Ok(renderer)
     };
     let load_animate = || -> Result<_> {

@@ -103,6 +103,7 @@ pub struct RenderAssets {
     pub pbr_size: u32,
     /// OptiFine connected textures (empty without `optifine/ctm` files).
     pub connected: crate::connected::ConnectedTextures,
+    pub emissive: Vec<(String, String)>,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -283,6 +284,11 @@ impl RenderAssets {
         } else {
             Default::default()
         };
+        let emissive = if draws {
+            crate::native_emissive::load_optifine(root, &mut sprites)
+        } else {
+            Vec::new()
+        };
         sprites.save_disk_cache();
         if draws {
             sprites.finish();
@@ -308,6 +314,7 @@ impl RenderAssets {
             pbr_specular: sprites.specular,
             pbr_size: sprites.pbr_size,
             connected,
+            emissive,
         })
     }
 }

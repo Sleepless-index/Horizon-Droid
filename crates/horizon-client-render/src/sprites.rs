@@ -344,6 +344,12 @@ impl Sprites {
             }
         }
     }
+    pub fn try_insert(&mut self, root: &Path, name: &str) -> Result<u32> {
+        if let Some(layer) = self.layers.get(name) {
+            return Ok(*layer);
+        }
+        self.load(root, name)
+    }
     fn load(&mut self, root: &Path, name: &str) -> Result<u32> {
         let cached = self.disk.as_ref().and_then(|d| d.get(name)).cloned();
         let decoded = match cached {

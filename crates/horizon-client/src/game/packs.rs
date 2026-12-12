@@ -379,6 +379,7 @@ impl Game<'_> {
             pack,
             textures,
             cem,
+            block_entity_shapes,
         } = staged;
         // Keep the working GPU resources, and hand its window surface over.
         if let Some(renderer) = &mut self.renderer {
@@ -452,6 +453,9 @@ impl Game<'_> {
             .cem
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cem;
+        self.res
+            .block_entity_render()
+            .set_shapes(block_entity_shapes);
         // The random entity textures the new atlas packs: every mob chooses again.
         *self
             .res
@@ -460,6 +464,12 @@ impl Game<'_> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             std::mem::take(&mut self.gui.atlas.random_textures);
+        *self
+            .res
+            .mob_data()
+            .emissive
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.gui.atlas.emissive.clone();
         for m in &mut self.mobs {
             m.random_textures.forget_picks();
         }
@@ -558,6 +568,7 @@ pub(super) fn stage_pack(
         &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
         res.mob_types(),
     ));
+    let block_entity_shapes = res.block_entity_render().shapes_for(&root);
     progress.set(3);
     Ok(StagedPack {
         root,
@@ -565,6 +576,7 @@ pub(super) fn stage_pack(
         pack,
         textures,
         cem,
+        block_entity_shapes,
     })
 }
 
@@ -577,6 +589,7 @@ pub(super) struct StagedPack {
     pub textures: PreparedTextures,
     /// The packs' custom entity models (OptiFine CEM).
     pub cem: Arc<horizon_client::mobs::cem::CemModels>,
+    pub block_entity_shapes: Arc<horizon_client::block_entity_render::BlockEntityShapes>,
 }
 
 /// `LoadingOverlay`'s stage lines for a pack reload, indexed by `progress`.

@@ -42,6 +42,7 @@ fn scroll_u(u: f32, scroll: f32) -> f32 {
 /// phantoms' eyes, the breeze's, the creaking's, the copper golem's) shine in
 /// HDR output, as `mesher::hdr_tier`.
 const EYES_TIER: u8 = crate::mesher::BRIGHT;
+const FULL_BRIGHT: u32 = 240 | 240 << 8;
 
 /// Tags quads as drawn by a render type vanilla gives an `OitPipelineSet`
 /// (`gfx::OIT_ENTITY`): improved transparency draws them in its stages.
@@ -1700,11 +1701,25 @@ fn render_visible(
         .random_textures
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let random_uv = |texture: &str| {
+    let drawn_name = |texture: &'_ str| -> Option<String> {
         if random.is_empty() {
             return None;
         }
-        atlas(super::random_textures::texture(m, &random, texture)?)
+        super::random_textures::texture(m, &random, texture)
+            .filter(|name| atlas(name).is_some())
+            .map(str::to_owned)
+    };
+    let random_uv = |texture: &str| atlas(&drawn_name(texture)?);
+    let emissive = data
+        .emissive
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let emissive_uv = |texture: &str| {
+        if emissive.is_empty() {
+            return None;
+        }
+        let drawn = drawn_name(texture);
+        atlas(emissive.overlay(drawn.as_deref().unwrap_or(texture))?)
     };
     let mut poses = Poses::new(&model);
     anim::setup(m, &s, &mut poses, &data.animations);
@@ -1714,13 +1729,11 @@ fn render_visible(
     let draw_body = |out: &mut Vec<Vertex>| {
         // A player or mannequin whose skin has no atlas sprite (an evicted or
         // never stored download) draws with its default skin, not invisibly.
-        let uv = random_uv(&texture).or_else(|| atlas(&texture)).or_else(|| {
-            if avatar(m) {
-                atlas(&m.kind.texture)
-            } else {
-                None
-            }
-        });
+        let (uv, glow) = match random_uv(&texture).or_else(|| atlas(&texture)) {
+            Some(uv) => (Some(uv), emissive_uv(&texture)),
+            None if avatar(m) => (atlas(&m.kind.texture), emissive_uv(&m.kind.texture)),
+            None => (None, None),
+        };
         if body_visible && let Some(uv) = uv {
             let start = out.len();
             draw(
@@ -1733,6 +1746,18 @@ fn render_visible(
                 body_overlay(m, alpha),
                 out,
             );
+            if let Some(glow) = glow {
+                draw(
+                    &model,
+                    base,
+                    &poses,
+                    glow,
+                    body_color(m, alpha),
+                    FULL_BRIGHT,
+                    0,
+                    out,
+                );
+            }
             if translucent_body(m) {
                 mark_oit(&mut out[start..]);
             }
@@ -1825,6 +1850,21 @@ fn render_visible(
             overlay,
             out,
         );
+        if !layer.full_bright
+            && let Some(glow) = emissive_uv(texture)
+        {
+            draw_scrolled(
+                &part,
+                base,
+                &layer_poses,
+                glow,
+                layer.scroll,
+                layer.color,
+                FULL_BRIGHT,
+                0,
+                out,
+            );
+        }
         if translucent_layer(m, &layer) {
             mark_oit(&mut out[start..]);
         }
@@ -2565,6 +2605,7 @@ mod tests {
             villager_hats: Default::default(),
             cem: Default::default(),
             random_textures: Default::default(),
+            emissive: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2656,6 +2697,7 @@ mod tests {
             villager_hats: Default::default(),
             cem: Default::default(),
             random_textures: Default::default(),
+            emissive: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2711,6 +2753,7 @@ mod tests {
             villager_hats: Default::default(),
             cem: Default::default(),
             random_textures: Default::default(),
+            emissive: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2822,6 +2865,7 @@ mod tests {
             villager_hats: Default::default(),
             cem: Default::default(),
             random_textures: Default::default(),
+            emissive: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
