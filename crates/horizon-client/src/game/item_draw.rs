@@ -294,13 +294,29 @@ impl Game<'_> {
         seed: i32,
     ) -> ItemRenderState {
         let level = self.item_level();
-        self.pack.item_renderer.resolve(
+        let renderer = &self.pack.item_renderer;
+        let rule = renderer.cit.as_ref().and_then(|cit| {
+            let item_max = self
+                .res
+                .items()
+                .get(&stack.item)
+                .map_or(0, |i| i.max_damage);
+            let max_damage = item_render::cit::stack_max_damage(stack, item_max);
+            cit.rules.select(
+                horizon_client::cit::Kind::Item,
+                stack,
+                horizon_client::cit::Hand::Main,
+                max_damage,
+            )
+        });
+        renderer.resolve_with_rule(
             &item_render::stack_view(stack),
             display,
             owner,
             Some(&level),
             seed,
             &self.item_env(),
+            rule,
         )
     }
     /// `GuiGraphics.renderItem(player, level, stack, x, y, 0)`.

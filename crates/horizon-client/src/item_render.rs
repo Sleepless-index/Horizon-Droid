@@ -6,6 +6,7 @@
 //! and the special model renderers submit, in pose space. A sink then draws
 //! them: [`gui`] into the HUD batch with the GUI item lighting, [`WorldSink`]
 //! into entity vertices with the level's lighting.
+pub mod cit;
 pub mod gui;
 mod special;
 
@@ -494,7 +495,21 @@ pub struct ItemRenderer {
     /// `minecraft:item` registry ids (`Item.getId`).
     item_ids: HashMap<String, i32>,
     polytone: Option<horizon_polytone::item_tints::ItemTints>,
+    pub cit: Option<cit::CitModels>,
     removed_tooltip_texts: Mutex<HashMap<(String, String), Arc<Vec<String>>>>,
+}
+
+fn corners(baked: &BakedItemModel) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::new();
+    for q in &baked.quads {
+        for p in q.positions {
+            let p = Vec3::from(p);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 fn opaque(rgb: i32) -> i32 {
@@ -562,7 +577,7 @@ impl ItemRenderer {
             definitions: load_definitions(root),
             prototypes,
         };
-        let library = library?;
+        let (library, cit) = cit::load(root, library?);
         let permutations = PalettedPermutations::from_atlas(
             &fs::read_to_string(root.join("assets/minecraft/atlases/items.json"))
                 .unwrap_or_default(),
@@ -618,6 +633,7 @@ impl ItemRenderer {
         );
         Ok(Self {
             polytone,
+            cit,
             item_ids,
             models,
             library,
@@ -750,6 +766,19 @@ impl ItemRenderer {
         seed: i32,
         env: &dyn ItemEnv,
     ) -> ItemRenderState {
+        self.resolve_with_rule(stack, display, owner, level, seed, env, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_rule(
+        &self,
+        stack: &StackView,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        level: Option<&LevelState>,
+        seed: i32,
+        env: &dyn ItemEnv,
+        rule: Option<usize>,
+    ) -> ItemRenderState {
         let ctx = Context {
             display,
             owner,
@@ -768,8 +797,13 @@ impl ItemRenderer {
                 }
                 let (geometry, baked, extents) = match layer.content {
                     LayerContent::Model { model } => {
-                        let baked = self.bake(&model);
-                        let extents = self.quad_extents(&model, &baked);
+                        let (baked, extents) = rule
+                            .and_then(|rule| self.cit_layer(rule, &model))
+                            .unwrap_or_else(|| {
+                                let baked = self.bake(&model);
+                                let extents = self.quad_extents(&model, &baked);
+                                (baked, extents)
+                            });
                         (LayerGeometry::Quads(baked.clone()), baked, extents)
                     }
                     LayerContent::Missing => {

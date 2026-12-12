@@ -106,6 +106,55 @@ impl ModelLibrary {
     /// model; a cyclic chain is rejected, as native discovery excludes it.
     /// The returned model can outlive this library without copying its elements.
     pub fn resolve(&self, name: &str) -> Result<ResolvedCuboidModel> {
+        self.resolve_over(name, None)
+    }
+    pub fn resolve_with_textures(
+        &self,
+        name: &str,
+        child: &BTreeMap<String, TextureSlot>,
+    ) -> Result<ResolvedCuboidModel> {
+        self.resolve_over(name, Some(child))
+    }
+    pub fn resolves(&self, name: &str) -> bool {
+        let Ok(mut name) = identifier(name) else {
+            return false;
+        };
+        let mut visited = BTreeSet::new();
+        loop {
+            let Some(model) = self.models.get(&name) else {
+                return false;
+            };
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            match &model.parent {
+                Some(parent) => name = parent.clone(),
+                None => return true,
+            }
+        }
+    }
+    pub fn overlaid(&self, extra: BTreeMap<String, CuboidModel>) -> Result<Self> {
+        let mut models = self.models.clone();
+        let mut added = BTreeSet::new();
+        for (name, model) in extra {
+            let name = identifier(&name)?;
+            if !added.insert(name.clone()) {
+                return Err(error("duplicate normalized model identifier"));
+            }
+            if name != MISSING_MODEL && name != GENERATED_MODEL {
+                models.insert(name, Arc::new(model));
+            }
+        }
+        Ok(Self {
+            models,
+            missing: Arc::clone(&self.missing),
+        })
+    }
+    fn resolve_over(
+        &self,
+        name: &str,
+        child: Option<&BTreeMap<String, TextureSlot>>,
+    ) -> Result<ResolvedCuboidModel> {
         let mut name = identifier(name)?;
         let mut visited = BTreeSet::new();
         let mut chain = Vec::new();
@@ -155,6 +204,9 @@ impl ModelLibrary {
         let mut slots = BTreeMap::new();
         for model in chain.into_iter().rev() {
             slots.extend(model.textures.iter().map(|(k, v)| (k.clone(), v)));
+        }
+        if let Some(child) = child {
+            slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
         }
         let mut textures = BTreeMap::<String, Material>::new();
         let mut unresolved_textures = BTreeSet::<String>::new();
@@ -291,6 +343,38 @@ mod tests {
         assert_eq!(
             absent.material("particle").unwrap().unwrap().sprite,
             "minecraft:missingno"
+        );
+    }
+    #[test]
+    fn an_overlay_adds_models_and_a_child_slot_replaces_the_inherited_texture() {
+        let base = CuboidModel::from_json(
+            r##"{"textures":{"layer0":"item/stick"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#layer0"}}}]}"##,
+        )
+        .unwrap();
+        let library = ModelLibrary::new(BTreeMap::from([("horizon:base".into(), base)])).unwrap();
+        let extra = CuboidModel::from_json(r#"{"parent":"horizon:base"}"#).unwrap();
+        let over = library
+            .overlaid(BTreeMap::from([("horizon:extra".into(), extra)]))
+            .unwrap();
+        assert!(!library.resolves("horizon:extra"));
+        assert!(over.resolves("horizon:extra"));
+        assert!(!over.resolves("horizon:absent"));
+        let child = BTreeMap::from([(
+            "layer0".to_owned(),
+            TextureSlot::Material(Material {
+                sprite: "minecraft:item/blade".into(),
+                force_translucent: false,
+            }),
+        )]);
+        let model = over.resolve_with_textures("horizon:extra", &child).unwrap();
+        assert_eq!(
+            model.material("layer0").unwrap().unwrap().sprite,
+            "minecraft:item/blade"
+        );
+        let plain = over.resolve("horizon:extra").unwrap();
+        assert_eq!(
+            plain.material("layer0").unwrap().unwrap().sprite,
+            "minecraft:item/stick"
         );
     }
 }

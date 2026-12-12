@@ -208,10 +208,21 @@ pub fn list_textures(root: &Path) -> Vec<String> {
     out.sort();
     out
 }
-/// The file of a texture identifier.
 pub fn texture_path(root: &Path, texture: &str, directory: &str) -> PathBuf {
+    root.join(texture_resource(texture, directory))
+}
+pub fn texture_resource(texture: &str, directory: &str) -> String {
+    const NOWHERE: &str = "assets/minecraft/textures/horizon/\0refused.png";
+    if texture.starts_with("horizon_cit:") {
+        return crate::cit_assets::resource(texture, "png").unwrap_or_else(|| NOWHERE.to_owned());
+    }
     let (namespace, path) = texture.split_once(':').unwrap_or(("minecraft", texture));
-    root.join(format!("assets/{namespace}/{directory}/{path}.png"))
+    let rel = format!("assets/{namespace}/{directory}/{path}.png");
+    if horizon_optifine::paths::valid(&rel) {
+        rel
+    } else {
+        NOWHERE.to_owned()
+    }
 }
 
 /// `SpriteSourceList.list`: every sprite id of the atlas and its origin.
