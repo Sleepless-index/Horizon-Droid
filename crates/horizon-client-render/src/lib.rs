@@ -24,6 +24,8 @@ pub mod chunk_map;
 pub mod cit;
 pub mod cit_armor;
 pub mod cit_assets;
+pub mod custom_sky;
+pub mod custom_sky_optifine;
 pub mod clouds;
 pub mod collisions;
 pub mod command_block;

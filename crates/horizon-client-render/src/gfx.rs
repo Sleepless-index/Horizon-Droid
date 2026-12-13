@@ -244,6 +244,7 @@ mod hdr;
 mod hdr_stats;
 pub use hdr::Calibration as HdrCalibration;
 pub mod block_light;
+mod custom_sky;
 pub mod lightning;
 mod lod;
 mod native_material;
@@ -911,6 +912,8 @@ pub struct Renderer {
     celestial_buffer: wgpu::Buffer,
     end_sky: end_sky::EndSky,
     stars: stars::Stars,
+    custom_sky: custom_sky::CustomSky,
+    custom_sky_draws: Vec<crate::custom_sky::Draw>,
     /// The glowing entities' outline (`LevelRenderer.entityOutlineTarget`).
     entity_outline: entity_outline::EntityOutline,
     panorama: panorama::Panorama,
@@ -3956,6 +3959,7 @@ impl Renderer {
             config.format.remove_srgb_suffix(),
             late_sky.is_some(),
         );
+        let custom_sky = custom_sky::CustomSky::new(&device, config.format.remove_srgb_suffix());
         if !stars.has_late_pipeline() {
             late_sky = None;
         }
@@ -4075,6 +4079,8 @@ impl Renderer {
             celestial_buffer,
             end_sky: end_sky::EndSky::default(),
             stars,
+            custom_sky,
+            custom_sky_draws: Vec::new(),
             entity_outline,
             panorama,
             border_pipeline,
@@ -4379,6 +4385,12 @@ impl Renderer {
     /// Update the loading/title screen's HUD atlas, glint and panorama textures
     /// in place without tearing down the live swapchain surface or recompiling
     /// the world's pipelines.
+    pub fn set_custom_sky(&mut self, pack: &dyn crate::custom_sky::SkyLayers) {
+        self.custom_sky.set_pack(&self.device, &self.queue, pack);
+    }
+    pub fn custom_sky_draws(&mut self) -> &mut Vec<crate::custom_sky::Draw> {
+        &mut self.custom_sky_draws
+    }
     pub fn set_loading_ui(
         &mut self,
         atlas: &crate::hud::HudAtlas,
@@ -7599,6 +7611,12 @@ impl Renderer {
                 brightness,
             );
         }
+        self.custom_sky.prepare(
+            &mut self.uploads,
+            &mut encoder,
+            jittered,
+            &self.custom_sky_draws,
+        );
         let celestial_vertices = frame.celestial.len().min(2048 * 4);
         if frame.end_sky && !frame.title {
             self.end_sky.prepare(&self.device, frame.end_sky_sprite);
@@ -8297,6 +8315,10 @@ impl Renderer {
                         None => {
                             pass.set_pipeline(&self.sky);
                             pass.draw(0..3, 0..1);
+                            if self.custom_sky.is_drawing() {
+                                self.custom_sky.draw(&mut pass);
+                                pass.set_bind_group(0, &self.group, &[]);
+                            }
                         }
                     }
                 }
@@ -8309,6 +8331,12 @@ impl Renderer {
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                     if frame.end_sky {
                         self.end_sky.draw(&mut pass);
+                        if self.custom_sky.is_drawing() && !pack_draws_sky && self.native.is_none()
+                        {
+                            self.custom_sky.draw(&mut pass);
+                            pass.set_pipeline(&self.celestial_pipeline);
+                            pass.set_bind_group(0, &self.entity_group, &[]);
+                        }
                     }
                     if celestial_vertices > 0 && !pack_draws_celestial {
                         // The Overworld's bodies start with the sun's quad

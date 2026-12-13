@@ -250,6 +250,7 @@ mod native_hooks;
 use android_bundled::{
     official_minimap, official_recipes, official_recipes_glue, official_zoom, smartf3,
 };
+mod custom_sky;
 mod native_lifecycle;
 mod native_menus;
 mod native_mob_draw;
@@ -2014,6 +2015,7 @@ pub struct PackResources {
     clouds: Arc<(u32, u32, Vec<bool>)>,
     /// misc/forcefield.png: (width, height, RGBA) for the world border wall.
     forcefield: Arc<(u32, u32, Vec<u8>)>,
+    custom_sky: Arc<dyn horizon_client::custom_sky::SkyLayers>,
 }
 impl PackResources {
     /// Everything a pack overlay at `root` provides, over `assets` and `render`
@@ -2076,6 +2078,9 @@ impl PackResources {
             names: Arc::new(Names::load(root)),
             clouds: Arc::new(load_clouds(root)),
             forcefield: Arc::new(load_forcefield(root)),
+            custom_sky: horizon_client::custom_sky::load(
+                &horizon_optifine::source::ResourceSource::directory(root.to_path_buf()),
+            ),
         }
     }
 }
@@ -2287,6 +2292,7 @@ struct Game<'a> {
     station: Option<stations::Station>,
     /// Status effects and thrown potions (game/potions.rs).
     potions: potions::PotionState,
+    custom_sky: custom_sky::CustomSkyView,
     scratch_slot: Option<ItemStack>,
     mining: Option<Mining>,
     /// The other players' cracks (`LevelRenderer.destroyingBlocks`): breaker id to the block,
@@ -15576,6 +15582,7 @@ impl Game<'_> {
             self.dragon_fireball_geometry(camera, alpha, &mut dragon);
             entities.extend(dragon);
         }
+        self.custom_sky_frame([camera.x, camera.y, camera.z], &sky, (rain, thunder), title);
         let (celestial, stars) = if skip_world {
             (Vec::new(), None)
         } else if self.dim == Dim::Overworld
@@ -19053,6 +19060,7 @@ impl<'a> Game<'a> {
             container: None,
             station: None,
             potions: Default::default(),
+            custom_sky: Default::default(),
             scratch_slot: None,
             mining: None,
             destroying: HashMap::new(),
