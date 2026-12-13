@@ -24,6 +24,7 @@ pub mod chunk_map;
 pub mod cit;
 pub mod cit_armor;
 pub mod cit_assets;
+pub mod cit_glint;
 pub mod custom_sky;
 pub mod custom_sky_optifine;
 pub mod clouds;

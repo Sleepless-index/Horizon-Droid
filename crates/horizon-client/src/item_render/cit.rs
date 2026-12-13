@@ -5,6 +5,7 @@
 use super::{ItemRenderer, corners};
 use crate::cit::{CitRules, Hand, Kind};
 use crate::cit_assets::{self, model_id, sprite_id};
+use crate::hud::cit_glint::GlintTextures;
 use crate::items::ItemStack;
 use glam::Vec3;
 use horizon_assets::{
@@ -45,6 +46,7 @@ struct CitBake {
 /// The enabled packs' rules and what their item rules bake to.
 #[derive(Debug)]
 pub struct CitModels {
+    pub glint_textures: GlintTextures,
     pub rules: CitRules,
     /// Per rule (an index into `rules.rules`); `None` for rules of other kinds.
     plans: Vec<Option<Plan>>,
@@ -101,11 +103,11 @@ pub(super) fn load(
     library: Arc<ModelLibrary>,
 ) -> (Arc<ModelLibrary>, Option<CitModels>) {
     let rules = CitRules::load(root);
-    if rules.is_empty() {
+    if rules.is_empty() && rules.global.use_glint {
         return (library, None);
     }
-    let extra =
-        cit_assets::load_models(&ResourceSource::directory(root.to_path_buf()), &rules.rules);
+    let source = ResourceSource::directory(root.to_path_buf());
+    let extra = cit_assets::load_models(&source, &rules.rules);
     let library = if extra.is_empty() {
         library
     } else {
@@ -117,7 +119,12 @@ pub(super) fn load(
             }
         }
     };
-    let models = CitModels::new(rules);
+    let mut models = CitModels::new(rules);
+    models.glint_textures = GlintTextures::load(&source, &models.rules.rules);
+    let slots = &models.glint_textures.slot_of;
+    models
+        .rules
+        .keep_glints(|i| slots.get(i).copied().flatten().is_some());
     (library, Some(models))
 }
 
@@ -155,6 +162,7 @@ impl CitModels {
             })
             .collect();
         Self {
+            glint_textures: GlintTextures::default(),
             rules,
             plans,
             memo: Mutex::default(),

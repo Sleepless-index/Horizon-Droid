@@ -6,8 +6,11 @@
 //! is oversized in the GUI (`GuiItemAtlas` draws each item into a scissored
 //! 16x16 slot; oversized items get a picture-in-picture of their bounds).
 use super::{Foil, Glint, ItemQuad, ItemRenderState, ItemRenderer, SpecialHost};
+use crate::cit_glint::StackGlint;
+use crate::hud::cit_glint::{GlintTextures, layer_uv, vertex_color};
 use crate::hud::{HudBatch, Rect};
 use glam::{EulerRot, Mat4, Vec2, Vec3};
+use horizon_optifine::cit::Rule;
 use std::{collections::HashMap, f32::consts::PI, sync::Arc};
 
 mod depth;
@@ -44,6 +47,7 @@ struct Point {
     p: Vec2,
     uv: [f32; 2],
     glint_uv: [f32; 2],
+    cit_uv: [f32; 2],
 }
 fn lerp(a: Point, b: Point, t: f32) -> Point {
     Point {
@@ -55,6 +59,10 @@ fn lerp(a: Point, b: Point, t: f32) -> Point {
         glint_uv: [
             a.glint_uv[0] + (b.glint_uv[0] - a.glint_uv[0]) * t,
             a.glint_uv[1] + (b.glint_uv[1] - a.glint_uv[1]) * t,
+        ],
+        cit_uv: [
+            a.cit_uv[0] + (b.cit_uv[0] - a.cit_uv[0]) * t,
+            a.cit_uv[1] + (b.cit_uv[1] - a.cit_uv[1]) * t,
         ],
     }
 }
@@ -122,6 +130,50 @@ fn emit(batch: &mut HudBatch, fan: &[Point], color: impl Fn(Vec2) -> u32, glint:
                 color(a.p),
             );
         }
+    }
+}
+
+/// A stack's OptiFine CIT glint layers this frame.
+#[derive(Clone, Copy)]
+struct CitDraw<'a> {
+    glint: &'a StackGlint,
+    textures: &'a GlintTextures,
+    rules: &'a [Rule],
+    millis: f32,
+}
+
+/// The CIT glint layers over the item's clipped faces (`fans`, in draw order), bottom first:
+/// each layer is one run over all of them, blended as its rule says, at its intensity times
+/// the glint strength option (`HudBatch::glint_alpha`).
+fn emit_cit(batch: &mut HudBatch, fans: &[Vec<Point>], cit: CitDraw) {
+    let seconds = f64::from(cit.millis) / 1000.0;
+    for (i, layer) in cit.glint.layers.iter().enumerate() {
+        let Some(slot) = cit.textures.slot_of.get(layer.rule).copied().flatten() else {
+            continue;
+        };
+        let Some(constants) = cit.textures.slots.get(usize::from(slot)) else {
+            continue;
+        };
+        let intensity = cit.glint.intensity(i, seconds) * batch.glint_alpha;
+        if intensity <= 0.0 {
+            continue;
+        }
+        let glint = &cit.rules[layer.rule].glint;
+        let color = vertex_color(slot, intensity);
+        let uv = |v: Point| layer_uv(v.cit_uv, cit.millis, glint.speed, glint.rotation, 8.0);
+        let start = batch.vertices.len();
+        for fan in fans {
+            for k in 1..fan.len().saturating_sub(1) {
+                let corners = [fan[0], fan[k], fan[k + 1], fan[k + 1]];
+                batch.quad_glint(
+                    corners.map(|v| v.p.to_array()),
+                    corners.map(|v| v.uv),
+                    corners.map(uv),
+                    color,
+                );
+            }
+        }
+        batch.blend_since(start, crate::hud::Blend::CitGlint(constants.blend));
     }
 }
 
@@ -290,6 +342,9 @@ impl DrawnKey {
         x: f32,
         y: f32,
     ) -> Option<Self> {
+        if state.cit_glint.is_some() {
+            return None;
+        }
         let layers = state
             .layers
             .iter()
@@ -378,7 +433,22 @@ fn draw_now(
             scale: 8.0,
         });
     batch.glint_alpha = glint_alpha;
-    draw_quads_recorded(&quads, lights, batch, rect, glint.as_ref(), glint_record);
+    let cit = state.cit_glint.as_deref().zip(renderer.cit.as_ref());
+    let cit = cit.map(|(glint, models)| CitDraw {
+        glint,
+        textures: &models.glint_textures,
+        rules: &models.rules.rules,
+        millis: time * 1000.0,
+    });
+    draw_quads_recorded(
+        &quads,
+        lights,
+        batch,
+        rect,
+        glint.as_ref(),
+        glint_record,
+        cit,
+    );
 }
 
 /// Lights, culls, sorts far to near and clips `quads` (GUI positions) to
@@ -390,7 +460,7 @@ fn draw_quads(
     rect: [f32; 4],
     glint: Option<&Glint>,
 ) {
-    draw_quads_recorded(quads, lights, batch, rect, glint, None);
+    draw_quads_recorded(quads, lights, batch, rect, glint, None, None);
 }
 
 fn draw_quads_recorded(
@@ -400,7 +470,9 @@ fn draw_quads_recorded(
     rect: [f32; 4],
     glint: Option<&Glint>,
     mut glint_record: Option<(usize, &mut Vec<(usize, [[f32; 2]; 4])>)>,
+    cit: Option<CitDraw>,
 ) {
+    let mut fans = Vec::new();
     for face in depth::sort(quads) {
         let q = &quads[face.quad];
         let points: Vec<_> = face
@@ -410,6 +482,7 @@ fn draw_quads_recorded(
                 p: v.pos.truncate(),
                 uv: v.uv,
                 glint_uv: v.glint_uv,
+                cit_uv: v.cit_uv,
             })
             .collect();
         let color = lit_color(q, lights);
@@ -430,7 +503,13 @@ fn draw_quads_recorded(
                 }
                 emit(batch, &fan, |_| color, glint);
             }
+            if cit.is_some() {
+                fans.push(fan);
+            }
         }
+    }
+    if let Some(cit) = cit {
+        emit_cit(batch, &fans, cit);
     }
 }
 
@@ -704,11 +783,68 @@ mod tests {
         assert!((l0 - ry).length() < 1e-6);
     }
     #[test]
+    fn cit_layers_draw_once_over_the_whole_item() {
+        use crate::cit_glint::Global;
+        use crate::hud::Blend;
+        use crate::hud::cit_glint::Slot;
+        use horizon_optifine::Properties;
+        let rule = |name: &str, text: &str| {
+            let path = format!("assets/minecraft/optifine/cit/{name}.properties");
+            let text = format!("type=enchantment\ntexture=glint\n{text}");
+            Rule::parse(&path, &Properties::parse_equals_first(&text), |_| true).unwrap()
+        };
+        let rules = [
+            rule("shown", ""),
+            rule("fire", "layer=1\nenchantments=fire_aspect"),
+        ];
+        let global = Global::parse(&Properties::parse_equals_first("method=average"));
+        let glint = StackGlint::new(&rules, &[0, 1], &[("minecraft:sharpness", 3)], &global);
+        assert_eq!(glint.layers.len(), 2);
+        let slot = |blend| Slot {
+            rgba: [1.0; 4],
+            blur: false,
+            blend,
+        };
+        let textures = GlintTextures {
+            width: 1,
+            height: 1,
+            slot_of: vec![Some(1), Some(0)],
+            slots: vec![slot(0), slot(1)],
+            ..GlintTextures::default()
+        };
+        let cit = CitDraw {
+            glint: &glint,
+            textures: &textures,
+            rules: &rules,
+            millis: 0.0,
+        };
+        let mut batch = HudBatch::new([320, 240]);
+        batch.glint_alpha = 0.5;
+        draw_quads_recorded(
+            &[face(0.0, 8.0, |_| 0.0, 0xFFFF_FFFF)],
+            (Vec3::Z, Vec3::Z),
+            &mut batch,
+            [0.0, 0.0, 16.0, 16.0],
+            None,
+            None,
+            Some(cit),
+        );
+        assert_eq!(batch.vertices.len(), 24);
+        assert_eq!(
+            batch.runs(),
+            [(0..12, Blend::Alpha), (12..24, Blend::CitGlint(1))]
+        );
+        for v in &batch.vertices[12..] {
+            assert_eq!(v.color.to_le_bytes(), [1, 0, 0, 128]);
+        }
+    }
+    #[test]
     fn triangles_clip_to_the_slot() {
         let p = |x: f32, y: f32| Point {
             p: Vec2::new(x, y),
             uv: [x, y],
             glint_uv: [0.0, 0.0],
+            cit_uv: [0.0, 0.0],
         };
         let fan = clip_triangle(
             [p(-4.0, 0.0), p(8.0, 0.0), p(8.0, 8.0)],

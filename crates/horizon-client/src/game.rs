@@ -20617,6 +20617,11 @@ fn build_renderer(
     renderer
         .hud
         .set_text_shader(&renderer.device, atlas.text_shader.as_deref());
+    renderer.hud.set_cit_glints(
+        &renderer.device,
+        &renderer.queue,
+        pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures),
+    );
     Ok(renderer)
 }
 
@@ -21403,6 +21408,16 @@ impl Loading {
             renderer
                 .hud
                 .set_text_shader(&renderer.device, gui.atlas.text_shader.as_deref());
+            renderer.hud.set_cit_glints(
+                &renderer.device,
+                &renderer.queue,
+                loaded
+                    .pack
+                    .item_renderer
+                    .cit
+                    .as_ref()
+                    .map(|c| &c.glint_textures),
+            );
             renderer
         } else if let Some(mut renderer) = self
             .renderer
@@ -21429,6 +21444,16 @@ impl Loading {
             renderer
                 .hud
                 .set_text_shader(&renderer.device, gui.atlas.text_shader.as_deref());
+            renderer.hud.set_cit_glints(
+                &renderer.device,
+                &renderer.queue,
+                loaded
+                    .pack
+                    .item_renderer
+                    .cit
+                    .as_ref()
+                    .map(|c| &c.glint_textures),
+            );
             renderer
         } else {
             if let Some(renderer) = &mut self.renderer {

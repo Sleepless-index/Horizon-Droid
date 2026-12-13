@@ -295,21 +295,29 @@ impl Game<'_> {
     ) -> ItemRenderState {
         let level = self.item_level();
         let renderer = &self.pack.item_renderer;
-        let rule = renderer.cit.as_ref().and_then(|cit| {
+        let (rule, glint) = renderer.cit.as_ref().map_or((None, None), |cit| {
             let item_max = self
                 .res
                 .items()
                 .get(&stack.item)
                 .map_or(0, |i| i.max_damage);
             let max_damage = item_render::cit::stack_max_damage(stack, item_max);
-            cit.rules.select(
-                horizon_client::cit::Kind::Item,
-                stack,
-                horizon_client::cit::Hand::Main,
-                max_damage,
+            (
+                cit.rules.select(
+                    horizon_client::cit::Kind::Item,
+                    stack,
+                    horizon_client::cit::Hand::Main,
+                    max_damage,
+                ),
+                cit.rules.glint(
+                    stack,
+                    horizon_client::cit::Hand::Main,
+                    max_damage,
+                    self.has_foil(stack),
+                ),
             )
         });
-        renderer.resolve_with_rule(
+        let mut state = renderer.resolve_with_rule(
             &item_render::stack_view(stack),
             display,
             owner,
@@ -317,7 +325,34 @@ impl Game<'_> {
             seed,
             &self.item_env(),
             rule,
-        )
+        );
+        if let Some(glint) = glint {
+            let gui = display == DisplayContext::Gui;
+            let pack_keeps = renderer
+                .cit
+                .as_ref()
+                .is_none_or(|c| c.rules.global.use_glint);
+            if !glint.vanilla && (gui || !pack_keeps) {
+                for layer in &mut state.layers {
+                    layer.foil = horizon_assets::item_model::FoilType::None;
+                }
+            }
+            if gui && !glint.is_empty() {
+                state.cit_glint = Some(glint);
+            }
+        }
+        state
+    }
+    /// `ItemStack.hasFoil`, with the item's default glint.
+    fn has_foil(&self, stack: &ItemStack) -> bool {
+        let item_glint = self
+            .res
+            .items()
+            .enchantments
+            .props
+            .get(&*stack.item)
+            .is_some_and(|p| p.glint);
+        stack.has_foil(item_glint)
     }
     /// `GuiGraphics.renderItem(player, level, stack, x, y, 0)`.
     pub(super) fn draw_item_model(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
