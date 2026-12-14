@@ -1873,6 +1873,29 @@ fn the_main_menu_offers_the_skin_changer_right_of_the_menu_when_there_is_room() 
     assert!(matches!(f.title.mode, Mode::Main));
 }
 
+#[test]
+fn the_skin_changer_button_is_a_square_hanger_centred_under_the_model() {
+    let mut f = Fixture::new();
+    f.title.skin_stage = Some("Steve".into());
+    let buttons = f.title.buttons(480.0, 262.0);
+    let skin = buttons.iter().find(|b| b.id == 20).unwrap();
+    assert!(skin.hanger);
+    assert_eq!(skin.w, 20.0);
+    let layout = horizon_client_skin_layout(480.0, 262.0);
+    let centre = (layout.model[0] + layout.model[2]) / 2.0;
+    assert!((skin.x + 10.0 - centre).abs() <= 1.0);
+    assert!(buttons.iter().filter(|b| b.hanger).count() == 1);
+}
+
+#[test]
+fn the_pause_menu_has_room_for_the_skin_stage_on_a_phone_width_screen() {
+    let layout = super::skin_layout_beside(428.0, 240.0, 106.0, 90.0).expect("room");
+    assert!(layout.model[0] >= (428.0f32 / 2.0).floor() + 106.0);
+    assert!(layout.model[2] <= 428.0);
+    assert!(layout.button[1] + 20.0 <= 240.0);
+    assert!(super::skin_layout_beside(300.0, 240.0, 106.0, 90.0).is_none());
+}
+
 fn horizon_client_skin_layout(w: f32, h: f32) -> super::SkinLayout {
     super::skin_layout(w, h).expect("room")
 }

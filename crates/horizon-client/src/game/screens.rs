@@ -334,6 +334,8 @@ impl Game<'_> {
                 });
             }
         }
+        self.draw_pause_player(batch);
+        let atlas = &self.gui.atlas;
         // SpriteIconButton.withTootip: the label as a tooltip.
         if let Some(tip) = tooltip {
             let lines: Vec<Text> = atlas
@@ -384,6 +386,9 @@ impl Game<'_> {
         Ok(())
     }
     pub(super) fn pause_click(&mut self) -> Result<()> {
+        if self.pause_skin_press() {
+            return Ok(());
+        }
         let (w, h) = {
             let size = self
                 .renderer

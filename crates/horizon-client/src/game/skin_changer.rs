@@ -20,6 +20,8 @@ pub(super) struct SkinChangerUi {
     #[cfg(target_os = "android")]
     from_title: bool,
     #[cfg(target_os = "android")]
+    from_pause: bool,
+    #[cfg(target_os = "android")]
     link_ok: Option<bool>,
     #[cfg(target_os = "android")]
     title_spin: f32,
@@ -263,6 +265,7 @@ impl Game<'_> {
         }
         self.dragging = false;
         self.skin_changer_ui.from_title = self.title.is_some();
+        self.skin_changer_ui.from_pause = self.screen == Screen::Paused;
         self.screen = Screen::SkinChanger;
     }
 
@@ -274,6 +277,8 @@ impl Game<'_> {
         }
         self.screen = if self.skin_changer_ui.from_title {
             Screen::Playing
+        } else if std::mem::take(&mut self.skin_changer_ui.from_pause) {
+            Screen::Paused
         } else {
             Screen::Options
         };
@@ -313,6 +318,76 @@ impl Game<'_> {
         else {
             return;
         };
+        let [x0, y0, x1, y1] = layout.model;
+        self.draw_player_model(batch, [x0, y0, x1 - x0, y1 - y0]);
+    }
+
+    fn skin_link_ok(&mut self) -> bool {
+        *self
+            .skin_changer_ui
+            .link_ok
+            .get_or_insert_with(|| Link::read(std::path::Path::new(".")).is_some())
+    }
+
+    fn pause_skin_layout(&mut self, w: f32, h: f32) -> Option<horizon_client::title::SkinLayout> {
+        if !self.skin_link_ok() {
+            return None;
+        }
+        horizon_client::title::skin_layout_beside(w, h, 106.0, 90.0)
+    }
+
+    pub(super) fn draw_pause_player(&mut self, batch: &mut HudBatch) {
+        let (w, h) = (batch.width, batch.height);
+        let Some(layout) = self.pause_skin_layout(w, h) else {
+            return;
+        };
+        let [x0, y0, x1, y1] = layout.model;
+        let name = Text::literal(self.options.player_name());
+        let width = self.gui.atlas.font.width_text(&name);
+        batch.text_styled(
+            &self.gui.atlas,
+            &name,
+            (((x0 + x1) / 2.0) - width / 2.0).floor(),
+            layout.name_y,
+            u32::MAX,
+            true,
+        );
+        self.draw_player_model(batch, [x0, y0, x1 - x0, y1 - y0]);
+        let [bx, by, bw, bh] = layout.button;
+        let hover = ui::hovered(self.cursor, bx, by, bw, bh);
+        ui::button(
+            batch,
+            &self.gui.atlas,
+            bx,
+            by,
+            bw,
+            bh,
+            &Text::empty(),
+            true,
+            hover,
+        );
+        ui::hanger_icon(batch, &self.gui.atlas, bx + 3.0, by + 3.0, u32::MAX);
+    }
+
+    pub(super) fn pause_skin_press(&mut self) -> bool {
+        let (w, h) = self.gui_size();
+        let Some(layout) = self.pause_skin_layout(w, h) else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = layout.model;
+        if inside(self.cursor, [x0, y0, x1 - x0, y1 - y0]) {
+            self.skin_changer_ui.title_grab = Some(self.cursor.0);
+            return true;
+        }
+        if inside(self.cursor, layout.button) {
+            self.audio.play_button_click();
+            self.open_skin_changer();
+            return true;
+        }
+        false
+    }
+
+    fn draw_player_model(&mut self, batch: &mut HudBatch, model: [f32; 4]) {
         self.flush_skin_slots();
         const SKIN: &str = "horizon/offline_skin";
         const CAPE: &str = "capes/local";
@@ -338,8 +413,6 @@ impl Game<'_> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f32());
         let yaw = 25.0 + self.skin_changer_ui.title_spin;
-        let [x0, y0, x1, y1] = layout.model;
-        let model = [x0, y0, x1 - x0, y1 - y0];
         self.draw_model(
             batch,
             model,
@@ -977,6 +1050,10 @@ impl Game<'_> {
         _w: f32,
         _h: f32,
     ) {
+    }
+    pub(super) fn draw_pause_player(&mut self, _batch: &mut horizon_client::hud::HudBatch) {}
+    pub(super) fn pause_skin_press(&mut self) -> bool {
+        false
     }
     pub(super) fn close_skin_changer(&mut self) {
         self.screen = super::Screen::Options;

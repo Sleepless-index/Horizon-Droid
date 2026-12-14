@@ -351,6 +351,47 @@ pub fn centered_text(
         batch.text_styled(atlas, &shown, x + 1.0, y, color, true);
     }
 }
+const HANGER: [&str; 13] = [
+    "......###......",
+    ".....#...#.....",
+    ".........#.....",
+    "........#......",
+    ".......#.......",
+    ".......#.......",
+    "......###......",
+    ".....##.##.....",
+    "....##...##....",
+    "...##.....##...",
+    "..##.......##..",
+    ".##.........##.",
+    "###############",
+];
+
+pub fn hanger_icon(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32, color: u32) {
+    for (row, line) in HANGER.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut col = 0;
+        while col < bytes.len() {
+            if bytes[col] != b'#' {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < bytes.len() && bytes[col] == b'#' {
+                col += 1;
+            }
+            batch.fill(
+                atlas,
+                x + start as f32,
+                y + 1.0 + row as f32,
+                (col - start) as f32,
+                1.0,
+                color,
+            );
+        }
+    }
+}
+
 /// Button (AbstractButton): nine-slice sprite plus the centred label.
 pub fn button(
     batch: &mut HudBatch,

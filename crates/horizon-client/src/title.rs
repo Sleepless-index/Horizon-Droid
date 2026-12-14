@@ -464,6 +464,7 @@ pub(crate) struct Button {
     icon: Option<(&'static str, f32)>,
     /// `SpriteIconButton.TextAndIcon`: the icon at the right end, the text centred.
     trailing: Option<(&'static str, f32)>,
+    hanger: bool,
 }
 /// Java String.hashCode for text seeds (WorldOptions.parseSeed).
 pub fn parse_seed(text: &str) -> Option<i64> {
@@ -673,9 +674,13 @@ pub struct SkinLayout {
 }
 
 pub fn skin_layout(w: f32, h: f32) -> Option<SkinLayout> {
-    let menu_right = (w / 2.0).floor() + 100.0;
+    skin_layout_beside(w, h, 100.0, 110.0)
+}
+
+pub fn skin_layout_beside(w: f32, h: f32, half_menu: f32, least_room: f32) -> Option<SkinLayout> {
+    let menu_right = (w / 2.0).floor() + half_menu;
     let room = w - menu_right;
-    if room < 110.0 {
+    if room < least_room {
         return None;
     }
     let width = (room - 16.0).min(120.0);
@@ -685,12 +690,7 @@ pub fn skin_layout(w: f32, h: f32) -> Option<SkinLayout> {
     Some(SkinLayout {
         model: [cx - width / 2.0, top, cx + width / 2.0, top + height],
         name_y: top - 14.0,
-        button: [
-            (cx - width / 2.0).floor(),
-            top + height + 6.0,
-            width.floor(),
-            20.0,
-        ],
+        button: [(cx - 10.0).floor(), top + height + 6.0, 20.0, 20.0],
     })
 }
 
@@ -1616,6 +1616,7 @@ impl Title {
             id,
             icon: None,
             trailing: None,
+            hanger: false,
         };
         match &self.mode {
             Mode::Main => {
@@ -1693,7 +1694,9 @@ impl Title {
                     && let Some(layout) = skin_layout(w, h)
                 {
                     let [x, y, bw, _] = layout.button;
-                    buttons.push(b(x, y, bw, "Skin Changer", true, 20));
+                    let mut button = b(x, y, bw, "Skin Changer", true, 20);
+                    button.hanger = true;
+                    buttons.push(button);
                 }
                 buttons
             }
@@ -3053,6 +3056,10 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             } else {
                 rgba(160, 160, 160, 255)
             };
+            if b.hanger {
+                crate::ui::hanger_icon(batch, atlas, b.x + 3.0, b.y + 3.0, color);
+                continue;
+            }
             if let Some((icon, size)) = b.icon {
                 // CenteredIcon divides the button and sprite sizes separately:
                 // a 15px icon in a 20px button starts at 10 - 7 = 3, not 2.

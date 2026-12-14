@@ -18223,6 +18223,7 @@ impl Game<'_> {
                         {
                             self.pause_click()?
                         }
+                        Screen::Paused if button == MouseButton::Left => self.title_spin_release(),
                         Screen::WorldOptions if pressed && button == MouseButton::Left => {
                             self.world_options_click()
                         }

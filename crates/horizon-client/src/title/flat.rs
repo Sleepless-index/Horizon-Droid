@@ -464,6 +464,7 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         id,
         icon: None,
         trailing: None,
+        hanger: false,
     };
     match state.page {
         Page::Layers => {
