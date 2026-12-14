@@ -47,7 +47,7 @@ struct CitBake {
 #[derive(Debug)]
 pub struct CitModels {
     pub glint_textures: GlintTextures,
-    pub rules: CitRules,
+    pub rules: std::sync::Arc<CitRules>,
     /// Per rule (an index into `rules.rules`); `None` for rules of other kinds.
     plans: Vec<Option<Plan>>,
     /// Per (rule, leaf model): its bake, `None` where the rule leaves the leaf alone.
@@ -122,9 +122,9 @@ pub(super) fn load(
     let mut models = CitModels::new(rules);
     models.glint_textures = GlintTextures::load(&source, &models.rules.rules);
     let slots = &models.glint_textures.slot_of;
-    models
-        .rules
-        .keep_glints(|i| slots.get(i).copied().flatten().is_some());
+    if let Some(rules) = std::sync::Arc::get_mut(&mut models.rules) {
+        rules.keep_glints(|i| slots.get(i).copied().flatten().is_some());
+    }
     (library, Some(models))
 }
 
@@ -163,7 +163,7 @@ impl CitModels {
             .collect();
         Self {
             glint_textures: GlintTextures::default(),
-            rules,
+            rules: std::sync::Arc::new(rules),
             plans,
             memo: Mutex::default(),
             baked: Mutex::default(),

@@ -1772,6 +1772,19 @@ fn render_visible(
         draw(part, base, &poses, *uv, *color, light, *layer_overlay, out);
     }
     let mut all_layers = layers(m, s.age);
+    {
+        let cit = data
+            .cit
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cit.is_empty() {
+            for layer in &mut all_layers {
+                if let Some(texture) = cit_armor_texture(m, &cit, layer, atlas) {
+                    layer.texture = texture;
+                }
+            }
+        }
+    }
     // WardenRenderer: the translucent emissive layers fade with the animations.
     if m.species() == Species::Warden {
         for (model, texture, a) in super::warden::emissive_layers(m, alpha) {
@@ -1920,6 +1933,42 @@ fn energy_swirl(m: &Mob, t: f32) -> Option<(&'static str, &'static str, f32)> {
         )),
         _ => None,
     }
+}
+/// The CIT armour texture of a `HumanoidArmorLayer` layer of `m`, when a rule of `cit` matches the
+/// worn stack and the atlas has its sprite.
+fn cit_armor_texture(
+    m: &Mob,
+    cit: &crate::cit::CitRules,
+    layer: &Layer,
+    atlas: Atlas<'_>,
+) -> Option<String> {
+    let stack = m.extra.armor.get(armor_slot(&layer.model)?)?.as_ref()?;
+    cit_armor_sprite(stack, cit, layer, atlas)
+}
+fn cit_armor_sprite(
+    stack: &crate::items::ItemStack,
+    cit: &crate::cit::CitRules,
+    layer: &Layer,
+    atlas: Atlas<'_>,
+) -> Option<String> {
+    let (folder, asset) = layer
+        .texture
+        .strip_prefix("entity/equipment/")?
+        .split_once('/')?;
+    let rule = cit.select(
+        crate::cit::Kind::Armor,
+        stack,
+        crate::cit::Hand::Main,
+        crate::item_render::cit::stack_max_damage(stack, 0),
+    )?;
+    let asset = asset.strip_suffix("_overlay").unwrap_or(asset);
+    let sprite = crate::cit_armor::worn_layer_sprite(
+        cit.rules.get(rule),
+        asset,
+        folder,
+        &layer.texture,
+    )?;
+    atlas(&sprite).is_some().then_some(sprite)
 }
 /// The equipment slot of a `HumanoidArmorLayer` model (`zombie#helmet`).
 fn armor_slot(model: &str) -> Option<usize> {
@@ -2606,6 +2655,7 @@ mod tests {
             cem: Default::default(),
             random_textures: Default::default(),
             emissive: Default::default(),
+            cit: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2698,6 +2748,7 @@ mod tests {
             cem: Default::default(),
             random_textures: Default::default(),
             emissive: Default::default(),
+            cit: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2754,6 +2805,7 @@ mod tests {
             cem: Default::default(),
             random_textures: Default::default(),
             emissive: Default::default(),
+            cit: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2866,6 +2918,7 @@ mod tests {
             cem: Default::default(),
             random_textures: Default::default(),
             emissive: Default::default(),
+            cit: Default::default(),
             pois: Default::default(),
             species_placements: Default::default(),
         };
@@ -2901,6 +2954,45 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_cit_armor_rule_retextures_a_mobs_armor_layer() {
+        use horizon_optifine::Properties;
+        let text = "type=armor\nitems=diamond_helmet\ntexture.diamond_layer_1=helmet\n";
+        let rule = horizon_optifine::cit::Rule::parse(
+            "assets/minecraft/optifine/cit/helmet.properties",
+            &Properties::parse_equals_first(text),
+            |_| true,
+        )
+        .unwrap();
+        let cit = crate::cit::CitRules::new(vec![rule]);
+        let layer = |texture: &str| Layer {
+            model: "zombie#helmet".into(),
+            texture: texture.into(),
+            color: 0xFFFF_FFFF,
+            full_bright: false,
+            scroll: 0.0,
+        };
+        let stack = |item: &str| crate::items::ItemStack {
+            item: item.into(),
+            count: 1,
+            damage: 0,
+            extra: None,
+        };
+        let has = |_: &str| Some([0.0; 4]);
+        let diamond = layer("entity/equipment/humanoid/diamond");
+        let sprite = cit_armor_sprite(&stack("minecraft:diamond_helmet"), &cit, &diamond, &has);
+        assert_ne!(sprite.as_deref(), None);
+        assert_ne!(sprite.as_deref(), Some(diamond.texture.as_str()));
+        let missing = |_: &str| None;
+        assert_eq!(
+            cit_armor_sprite(&stack("minecraft:diamond_helmet"), &cit, &diamond, &missing),
+            None
+        );
+        assert_eq!(
+            cit_armor_sprite(&stack("minecraft:iron_helmet"), &cit, &diamond, &has),
+            None
+        );
     }
     #[test]
     fn a_dyed_leather_armour_keeps_its_colour() {

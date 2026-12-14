@@ -470,6 +470,18 @@ impl Game<'_> {
             .emissive
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = self.gui.atlas.emissive.clone();
+        *self
+            .res
+            .mob_data()
+            .cit
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+            .pack
+            .item_renderer
+            .cit
+            .as_ref()
+            .map(|c| c.rules.clone())
+            .unwrap_or_default();
         for m in &mut self.mobs {
             m.random_textures.forget_picks();
         }
