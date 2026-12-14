@@ -144,7 +144,10 @@ impl CitRules {
         max_damage: u32,
     ) -> Option<usize> {
         let candidates = self.by_item[kind as usize].get(&*stack.item)?;
-        let comps = encode_components(stack);
+        let comps = self
+            .reads_components(candidates)
+            .then(|| encode_components(stack))
+            .flatten();
         let key = cache_key((0, kind, hand), stack, max_damage, comps.as_ref());
         if let Some(hit) = lock(&self.selected).get(&key) {
             return hit.map(|i| i as usize);
@@ -166,7 +169,9 @@ impl CitRules {
         if named.is_empty() && self.any_item.is_empty() {
             return Vec::new();
         }
-        let comps = encode_components(stack);
+        let comps = (self.reads_components(named) || self.reads_components(&self.any_item))
+            .then(|| encode_components(stack))
+            .flatten();
         let key = cache_key(
             (1, Kind::Enchantment, hand),
             stack,
@@ -201,7 +206,12 @@ impl CitRules {
         if !foil || (no_rules && self.global.use_glint) {
             return None;
         }
-        let comps = encode_components(stack);
+        let named = self.by_item[Kind::Enchantment as usize]
+            .get(&*stack.item)
+            .map_or(&[][..], Vec::as_slice);
+        let comps = (self.reads_components(named) || self.reads_components(&self.any_item))
+            .then(|| encode_components(stack))
+            .flatten();
         let key = cache_key(
             (2, Kind::Enchantment, hand),
             stack,
@@ -220,6 +230,12 @@ impl CitRules {
         ));
         remember(&self.glints, key, glint.clone());
         Some(glint)
+    }
+
+    fn reads_components(&self, candidates: &[u32]) -> bool {
+        candidates
+            .iter()
+            .any(|&i| !self.rules[i as usize].components.is_empty())
     }
 
     /// Whether rule `i` matches the stack drawn in `hand`.
@@ -287,6 +303,9 @@ fn cache_key(query: (u8, Kind, Hand), stack: &ItemStack, max: u32, comps: Option
     let mut h = DefaultHasher::new();
     (query.0, query.1 as u8, query.2 as u8, &*stack.item).hash(&mut h);
     (stack.count, stack.damage, max, comps).hash(&mut h);
+    for (id, level) in stack.crafting_enchantments() {
+        (id, level).hash(&mut h);
+    }
     h.finish()
 }
 
