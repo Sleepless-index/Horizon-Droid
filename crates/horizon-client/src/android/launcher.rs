@@ -134,6 +134,7 @@ impl Launcher {
                     &cleanup_home.join("engine-data.zip"),
                     &resources,
                 );
+                horizon_client::bedrock_touch::fetch_logged(&resources);
                 if horizon_client::android_resources::controls_missing(&resources) {
                     if let Err(error) = horizon_client::android_resources::controls(&resources) {
                         log::warn!("Could not download the touch button textures: {error}");

@@ -772,6 +772,15 @@ impl TouchControls {
                     _ => continue,
                 };
                 let bounds = [x, y, size, size];
+                if let Some(skin) = skin_of(self, control).filter(|skin| has_skin(a, skin)) {
+                    let suffix = if pressed && has_skin(a, &format!("{skin}_pressed")) {
+                        "_pressed"
+                    } else {
+                        ""
+                    };
+                    fitted_sprite(b, a, &format!("touch/{skin}{suffix}"), bounds, color);
+                    continue;
+                }
                 match control {
                     Control::Chat => region(b, a, "gui", [200.0, 82.0, 18.0, 18.0], bounds, color),
                     Control::Debug => region(b, a, "gui", [236.0, 82.0, 18.0, 18.0], bounds, color),
@@ -1641,6 +1650,36 @@ fn ring(b: &mut HudBatch, a: &HudAtlas, center: [f32; 2], radius: f32, color: u3
 /// Fit their original pixels inside the hit target without stretching them.
 /// Renders a single MCPE control using bedrock sprites when loaded or authentic
 /// MCPE pixel-art bevel buttons + pixel icons when in the Launcher editor.
+const SKIN_NAMES: &[&str] = &[
+    "attack", "use", "jump", "sneak", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick",
+    "stick_knob", "pause", "inventory", "chat", "debug", "camera", "offhand",
+];
+
+pub fn skin_names() -> impl Iterator<Item = &'static str> {
+    SKIN_NAMES.iter().copied()
+}
+
+fn skin_of(tc: &TouchControls, control: Control) -> Option<&'static str> {
+    let plain = !tc.swimming && !tc.vertical_movement && !tc.mounted;
+    match control {
+        Control::Attack => Some("attack"),
+        Control::Use => Some("use"),
+        Control::Jump if plain => Some("jump"),
+        Control::Sneak if plain => Some("sneak"),
+        Control::Pause => Some("pause"),
+        Control::Inventory => Some("inventory"),
+        Control::Chat => Some("chat"),
+        Control::Debug => Some("debug"),
+        Control::Perspective => Some("camera"),
+        Control::Offhand => Some("offhand"),
+        _ => None,
+    }
+}
+
+fn has_skin(a: &HudAtlas, name: &str) -> bool {
+    a.sprites.contains_key(&format!("gui/bedrock/touch/{name}"))
+}
+
 pub fn draw_single_mcpe_control(
     tc: &TouchControls,
     b: &mut HudBatch,
@@ -1654,7 +1693,38 @@ pub fn draw_single_mcpe_control(
     let cx = x + (w - size) * 0.5;
     let cy = y + (h - size) * 0.5;
     if control == Control::Move {
-        if tc.settings.mode == Mode::Dpad {
+        if tc.settings.mode == Mode::Dpad && has_skin(a, "dpad_up") {
+            let cell = size / 3.0;
+            for (dx, dy, name) in [
+                (0, -1, "dpad_up"),
+                (-1, 0, "dpad_left"),
+                (1, 0, "dpad_right"),
+                (0, 1, "dpad_down"),
+            ] {
+                fitted_sprite(
+                    b,
+                    a,
+                    &format!("touch/{name}"),
+                    [
+                        cx + cell * (dx + 1) as f32,
+                        cy + cell * (dy + 1) as f32,
+                        cell,
+                        cell,
+                    ],
+                    color,
+                );
+            }
+        } else if tc.settings.mode != Mode::Dpad && has_skin(a, "stick") && has_skin(a, "stick_knob")
+        {
+            sprite(b, a, "touch/stick", [cx, cy, size, size], color);
+            sprite(
+                b,
+                a,
+                "touch/stick_knob",
+                [cx + size * 0.25, cy + size * 0.25, size * 0.5, size * 0.5],
+                color,
+            );
+        } else if tc.settings.mode == Mode::Dpad {
             let cell = size / 3.0;
             for (dx, dy, name) in [
                 (0, -1, "up"),
@@ -1750,6 +1820,15 @@ pub fn draw_single_mcpe_control(
         Control::Shield => "ui/shield_icon",
         Control::Move => "ui/joystick_frame",
     };
+    if let Some(skin) = skin_of(tc, control).filter(|skin| has_skin(a, skin)) {
+        let suffix = if pressed && has_skin(a, &format!("{skin}_pressed")) {
+            "_pressed"
+        } else {
+            ""
+        };
+        fitted_sprite(b, a, &format!("touch/{skin}{suffix}"), bounds, color);
+        return;
+    }
     match control {
         Control::Chat if a.sprites.contains_key("gui/bedrock/gui") => {
             region(b, a, "gui", [200.0, 82.0, 18.0, 18.0], bounds, color)

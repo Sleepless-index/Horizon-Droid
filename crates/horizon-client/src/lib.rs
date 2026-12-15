@@ -4,6 +4,7 @@
 pub mod advancements;
 pub mod ambience;
 pub mod android_resources;
+pub mod bedrock_touch;
 pub mod shared_storage;
 pub mod animate_tick;
 pub mod legacy_combat;
