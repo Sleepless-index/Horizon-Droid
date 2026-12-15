@@ -269,7 +269,16 @@ impl Config {
         .map_err(|e| e.to_string())?;
         std::fs::rename(part, home.join("android-launcher.json")).map_err(|e| e.to_string())
     }
+    pub fn private_profile_home(&self, home: &Path) -> PathBuf {
+        if self.profile == 0 {
+            home.into()
+        } else {
+            home.join("profiles")
+                .join(format!("profile-{}", self.profile))
+        }
+    }
     pub fn profile_home(&self, home: &Path) -> PathBuf {
+        let home = horizon_client::shared_storage::active().unwrap_or(home);
         if self.profile == 0 {
             home.into()
         } else {

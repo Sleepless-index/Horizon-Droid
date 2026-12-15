@@ -292,6 +292,71 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     })
 }
 
+pub fn file_access_allowed() -> bool {
+    with_context(|env, activity| {
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        if sdk >= 30 {
+            return env
+                .call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?
+                .z();
+        }
+        let permission = JObject::from(env.new_string("android.permission.WRITE_EXTERNAL_STORAGE")?);
+        Ok(env
+            .call_method(
+                activity,
+                "checkSelfPermission",
+                "(Ljava/lang/String;)I",
+                &[JValue::Object(&permission)],
+            )?
+            .i()?
+            == 0)
+    })
+    .unwrap_or(false)
+}
+
+pub fn shared_folder() -> Option<std::path::PathBuf> {
+    if !file_access_allowed() {
+        return None;
+    }
+    with_context(|env, activity| {
+        let package = env
+            .call_method(activity, "getPackageName", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let package: String = env.get_string((&package).into())?.into();
+        let file = env
+            .call_static_method(
+                "android/os/Environment",
+                "getExternalStorageDirectory",
+                "()Ljava/io/File;",
+                &[],
+            )?
+            .l()?;
+        let path = jni::objects::JString::from(
+            env.call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let root: String = env.get_string(&path)?.into();
+        Ok(std::path::PathBuf::from(root)
+            .join(horizon_client::shared_storage::folder_name(&package)))
+    })
+}
+
+pub fn open_file_access_settings() {
+    with_context(|env, activity| {
+        env.call_method(activity, "openFileAccessSettings", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn restart() {
+    with_context(|env, activity| {
+        env.call_method(activity, "restart", "()V", &[])?;
+        Ok(())
+    });
+}
+
 /// Browse our SAF directory through the system file manager, never a private path.
 pub fn open_documents(id: &str) -> bool {
     with_context(|env, activity| {

@@ -127,12 +127,18 @@ impl Launcher {
                 log::warn!("Could not clean completed Minecraft downloads: {error}");
             }
             if horizon_client::official_install::ready(&cleanup_home) {
+                let resources = cleanup_home
+                    .join(".local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION);
                 let _ = horizon_client::android_resources::repair_structure_transforms(
                     &cleanup_home.join("engine-data.zip"),
-                    &cleanup_home
-                        .join(".local/horizon-client")
-                        .join(horizon_core::VANILLA_VERSION),
+                    &resources,
                 );
+                if horizon_client::android_resources::controls_missing(&resources) {
+                    if let Err(error) = horizon_client::android_resources::controls(&resources) {
+                        log::warn!("Could not download the touch button textures: {error}");
+                    }
+                }
             }
         });
         let mut catalog = Catalog::new(&home);
@@ -189,7 +195,7 @@ impl Launcher {
         // Pre-warm Microsoft session in background at startup so pressing Play doesn't stall.
         let prewarm_session_worker = if crate::account::Accounts::load().selected().is_some() {
             let id = catalog.config.microsoft_client_id.clone();
-            let game_home = catalog.config.game_home(&home);
+            let session_dir = catalog.config.private_profile_home(&home).join("sessions");
             let wardrobe_home = home.join("wardrobe");
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -199,7 +205,7 @@ impl Launcher {
                     let appearance = crate::skins::cloud::fetch(&account, &secrets, &wardrobe_home)
                         .unwrap_or_default();
                     let file = crate::account::write_session_file(
-                        &game_home.join("sessions"),
+                        &session_dir,
                         &account,
                         &secrets,
                     )?;
@@ -485,7 +491,7 @@ impl Launcher {
                 self.launching = true;
                 self.error = None;
                 self.catalog.status = "Launching Minecraft 26.3...".into();
-                let game_home = self.catalog.config.game_home(&self.home);
+                let session_dir = self.catalog.config.private_profile_home(&self.home).join("sessions");
                 if !self.session_ready && crate::account::Accounts::load().selected().is_some() {
                     let id = self.catalog.config.microsoft_client_id.clone();
                     let wardrobe_home = self.home.join("wardrobe");
@@ -500,7 +506,7 @@ impl Launcher {
                                 crate::skins::cloud::fetch(&account, &secrets, &wardrobe_home)
                                     .unwrap_or_default();
                             let file = crate::account::write_session_file(
-                                &game_home.join("sessions"),
+                                &session_dir,
                                 &account,
                                 &secrets,
                             )?;
@@ -555,6 +561,7 @@ impl Launcher {
             }
             self.catalog.config.keypad_controls = false;
             let game_home = self.catalog.config.game_home(&self.home);
+            let session_dir = self.catalog.config.private_profile_home(&self.home).join("sessions");
             if !self.session_ready && crate::account::Accounts::load().selected().is_some() {
                 let id = self.catalog.config.microsoft_client_id.clone();
                 let wardrobe_home = self.home.join("wardrobe");
@@ -569,7 +576,7 @@ impl Launcher {
                             crate::skins::cloud::fetch(&account, &secrets, &wardrobe_home)
                                 .unwrap_or_default();
                         let file = crate::account::write_session_file(
-                            &game_home.join("sessions"),
+                            &session_dir,
                             &account,
                             &secrets,
                         )?;

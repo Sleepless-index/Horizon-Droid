@@ -234,6 +234,11 @@ fn android_main(app: AndroidApp) {
     let _exit_guard = ProcessExitGuard;
     let engine_data = app.asset_manager().open(c"engine-data.zip");
     APP.with(|slot| *slot.borrow_mut() = Some(app));
+    if let Some(shared) = platform::shared_folder() {
+        for problem in horizon_client::shared_storage::activate(&home, &shared) {
+            log::warn!("Shared storage: {problem}");
+        }
+    }
     let Some(cache) = platform::cache_dir() else {
         log::error!("Android supplied no application cache directory");
         return;

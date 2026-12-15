@@ -13,7 +13,7 @@ import re
 import subprocess
 import zipfile
 
-ASSETS = {'assets/engine-data.zip', 'assets/bedrock-controls.zip'}
+ASSETS = {'assets/engine-data.zip'}
 # AndroidX build-time optimization profiles, not player/account profiles.
 BUILD_ASSETS = {'assets/dexopt/baseline.prof', 'assets/dexopt/baseline.profm'}
 LICENSE_ASSETS = {'assets/LICENSE.txt', 'assets/THIRD_PARTY_NOTICES.md'}
@@ -74,11 +74,11 @@ def inspect_payload(path, public=False):
                     walk(nested, full + '!/', depth + 1)
 
     with zipfile.ZipFile(path) as archive:
-        missing = ({'assets/engine-data.zip'} if public else ASSETS).difference(archive.namelist())
+        missing = ASSETS.difference(archive.namelist())
         if missing:
             raise ValueError('Required resource archives are absent')
-        if public and 'assets/bedrock-controls.zip' in archive.namelist():
-            raise ValueError('Public APK must download original control textures, not bundle them')
+        if 'assets/bedrock-controls.zip' in archive.namelist():
+            raise ValueError('APK must download original control textures, not bundle them')
         walk(archive)
     return {**totals, 'findings': findings}
 

@@ -208,14 +208,7 @@ def main():
     shutil.copyfile(ROOT / 'LICENSE', assets / 'LICENSE.txt')
     shutil.copyfile(ROOT / 'THIRD_PARTY_NOTICES.md', assets / 'THIRD_PARTY_NOTICES.md')
     shutil.copyfile(engine_data(args.public), assets / 'engine-data.zip')
-    controls = ROOT / '.local/android/bedrock-controls.zip'
-    if not args.public and not controls.is_file():
-        import sys
-        run([sys.executable, ROOT / 'tools/android_bedrock_controls.py'], cwd=ROOT)
-    if args.public:
-        (assets / 'bedrock-controls.zip').unlink(missing_ok=True)
-    else:
-        shutil.copyfile(controls, assets / 'bedrock-controls.zip')
+    (assets / 'bedrock-controls.zip').unlink(missing_ok=True)
     key = ROOT / '.local/android/debug.keystore'
     if not key.exists():
         run([args.java_home / 'bin' / ('keytool' + suffix), '-genkeypair', '-keystore', key, '-storepass', 'android', '-keypass', 'android', '-alias', 'androiddebugkey', '-keyalg', 'RSA', '-validity', '3650', '-dname', 'CN=Horizon Android Development'])

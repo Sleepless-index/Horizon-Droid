@@ -76,6 +76,7 @@ fn shareable_report(name: &str) -> bool {
 fn resolve(home: &Path, id: &str) -> io::Result<Document> {
     let mut parts = id.split('/');
     let first = parts.next().ok_or_else(invalid)?;
+    let data = horizon_client::shared_storage::active().unwrap_or(home);
     let (base, label, reports) = if first == "reports" {
         (home.join("performance"), "Reports", true)
     } else {
@@ -86,9 +87,9 @@ fn resolve(home: &Path, id: &str) -> io::Result<Document> {
             return Err(invalid());
         }
         let root = if profile == 0 {
-            home.to_owned()
+            data.to_owned()
         } else {
-            home.join("profiles").join(format!("profile-{profile}"))
+            data.join("profiles").join(format!("profile-{profile}"))
         };
         let (folder, label) = match parts.next() {
             Some("mods") => ("horizon-mods", "Mods"),
@@ -119,8 +120,9 @@ fn resolve(home: &Path, id: &str) -> io::Result<Document> {
         path.push(name);
     }
     // Reject every symlink, including a replaced profile or allowlisted root.
-    let relative = path.strip_prefix(home).map_err(|_| invalid())?;
-    let mut checked = home.to_owned();
+    let anchor = if reports { home } else { data };
+    let relative = path.strip_prefix(anchor).map_err(|_| invalid())?;
+    let mut checked = anchor.to_owned();
     for part in relative.components() {
         checked.push(part);
         match fs::symlink_metadata(&checked) {
@@ -682,6 +684,13 @@ pub fn validate_entry_name(name: &str) -> Result<(), String> {
 }
 
 fn verify_no_symlinks(home: &Path, target: &Path) -> Result<(), String> {
+    let home = if target.starts_with(home) {
+        home
+    } else {
+        horizon_client::shared_storage::active()
+            .filter(|shared| target.starts_with(shared))
+            .ok_or_else(|| "Path escapes the Horizon home directory.".to_owned())?
+    };
     let rel = target
         .strip_prefix(home)
         .map_err(|_| "Path escapes the Horizon home directory.".to_owned())?;

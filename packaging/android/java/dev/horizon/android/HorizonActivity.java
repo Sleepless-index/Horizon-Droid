@@ -132,6 +132,38 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 });
     }
 
+    private static final int REQUEST_STORAGE = 4;
+
+    public void openFileAccessSettings() {
+        runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            android.content.Intent intent =
+                                    new android.content.Intent(
+                                            android.provider.Settings
+                                                    .ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                            android.net.Uri.parse("package:" + getPackageName()));
+                            try {
+                                startActivity(intent);
+                            } catch (RuntimeException e) {
+                                startActivity(
+                                        new android.content.Intent(
+                                                android.provider.Settings
+                                                        .ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                            }
+                        } else {
+                            requestPermissions(
+                                    new String[] {
+                                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    },
+                                    REQUEST_STORAGE);
+                        }
+                    }
+                });
+    }
+
     public void restart() {
         runOnUiThread(
                 new Runnable() {

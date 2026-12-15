@@ -16,9 +16,15 @@ entries are reused after an interrupted download. Subsequent launches can use
 the installed resources offline. No PC preparation or Java runtime is required
 on the phone. Use a licensed Minecraft account for authenticated servers.
 
-Worlds, profiles, resource caches and account data use app-private storage.
-Updating with the same signing certificate preserves them; uninstalling the app
-or clearing its storage removes them.
+Resource caches, accounts and login sessions use app-private storage. Worlds,
+resource packs, shader packs, mods, screenshots and settings live in the
+**Horizon** folder on phone storage (**HorizonDev** for the dev package), not
+inside the app. The first time you press **Open Files** or **World Files** the
+launcher asks for All files access; after you allow it and press the button
+again, the app restarts and moves your existing files there (the old copies are
+kept in `moved-to-shared/` inside the app until you clear them). Without the
+permission everything stays app-private as before. Uninstalling the app keeps the
+Horizon folder; clearing app storage removes only the private data.
 
 | APK architecture | Minimum Android | Native `.hmod` runtime |
 | --- | --- | --- |
@@ -225,7 +231,7 @@ resources, game assets, APKs, accounts or keys. See [publication](android-public
 ### Editing button textures
 
 Original touch textures are downloaded at a pinned Mojang sample revision.
-`tools/android_bedrock_controls.py` prepares a private development copy; its PNGs
+The game fetches missing ones from Mojang's samples on the device; no APK carries them. Their PNGs
 are not source-controlled. Chat/F3/F5 use regions of `gui.png`; other states use
 `ui/` and `controls/`. A resource pack can override them under
 `assets/minecraft/textures/gui/bedrock/<relative path>`.

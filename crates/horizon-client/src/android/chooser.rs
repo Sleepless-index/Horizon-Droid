@@ -204,7 +204,11 @@ impl Launcher {
             Kind::Profile => {
                 let mut ids = vec![0, c.profile];
                 ids.extend(
-                    std::fs::read_dir(self.home.join("profiles"))
+                    std::fs::read_dir(
+                        horizon_client::shared_storage::active()
+                            .unwrap_or(&self.home)
+                            .join("profiles"),
+                    )
                         .into_iter()
                         .flatten()
                         .flatten()

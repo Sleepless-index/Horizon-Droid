@@ -55,10 +55,12 @@ class ReleaseAuditTests(unittest.TestCase):
             path.write_bytes(archive(files))
             with self.assertRaises(ValueError):
                 audit.inspect_payload(path, public=True)
+            with self.assertRaises(ValueError):
+                audit.inspect_payload(path)
+
     def inspect(self, engine=None, extra=None):
         files = {'AndroidManifest.xml': b'test manifest',
                  'assets/engine-data.zip': archive(engine or {'blocks.json': b'{}'}),
-                 'assets/bedrock-controls.zip': archive({'LICENSE.md': b'license'}),
                  **(extra or {})}
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.apk'

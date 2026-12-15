@@ -126,6 +126,22 @@ pub fn repair_structure_transforms(engine: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn controls_missing(root: &Path) -> bool {
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../../packaging/android/bedrock-controls.json"
+    )) else {
+        return false;
+    };
+    let target = root.join("assets/minecraft/textures/gui/bedrock");
+    manifest["files"].as_array().is_some_and(|files| {
+        files.iter().any(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|name| !target.join(name).is_file())
+        })
+    })
+}
+
 /// The manifest contains only names, hashes and the pinned upstream revision.
 /// PNGs remain outside our APK and source repository.
 pub fn controls(root: &Path) -> Result<()> {

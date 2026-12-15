@@ -7707,11 +7707,13 @@ impl Launcher {
             Some(Action::ToggleBundled(id)) => {
                 self.toggle_bundled_mod(id)?;
             }
+            Some(Action::GameFiles) if self.offer_shared_storage() => {}
             Some(Action::GameFiles) => {
                 self.catalog.status = if crate::platform::open_documents(crate::document_store::ROOT) {
                     "Game files opened. Worlds, mods, packs, shaders and reports are available here."
                 } else { "Open system Files > Horizon Android." }.into();
             }
+            Some(Action::WorldFiles) if self.offer_shared_storage() => {}
             Some(Action::WorldFiles) => {
                 let id = crate::document_store::folder_id(self.catalog.config.profile, "worlds");
                 self.catalog.status = if crate::platform::open_documents(&id) {
@@ -8160,9 +8162,12 @@ impl Launcher {
             }
             Some(Action::ChooseProfile(profile)) => {
                 std::fs::create_dir_all(if profile == 0 {
-                    self.home.clone()
+                    horizon_client::shared_storage::active()
+                        .unwrap_or(&self.home)
+                        .to_path_buf()
                 } else {
-                    self.home
+                    horizon_client::shared_storage::active()
+                        .unwrap_or(&self.home)
                         .join("profiles")
                         .join(format!("profile-{profile}"))
                 })?;
@@ -9294,4 +9299,24 @@ fn decode_custom_gif(
         frames,
         delays_ms,
     })
+}
+
+impl Launcher {
+    fn offer_shared_storage(&mut self) -> bool {
+        static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if horizon_client::shared_storage::active().is_some() {
+            return false;
+        }
+        if crate::platform::file_access_allowed() {
+            self.catalog.status = "Restarting to move your worlds, packs and settings into the Horizon folder.".into();
+            crate::platform::restart();
+            return true;
+        }
+        if OFFERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        crate::platform::open_file_access_settings();
+        self.catalog.status = "Allow file access, come back and press this again. Worlds, packs, shaders and mods then live in the Horizon folder on your phone, not inside the app.".into();
+        true
+    }
 }
