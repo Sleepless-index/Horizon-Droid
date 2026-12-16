@@ -126,6 +126,24 @@
       "source": "resource_pack/textures/ui/sprint_pressed.png",
       "sha1": "811d438b7e8c433bfff9bf3c9e20b21450d8dd21",
       "size": 696
+    },
+    {
+      "name": "icon_pause",
+      "source": "resource_pack/textures/ui/pause_icon.png",
+      "sha1": "440c5d29902b31496b5f3862cad78eb487f4c59d",
+      "size": 142
+    },
+    {
+      "name": "icon_gear",
+      "source": "resource_pack/textures/ui/gear.png",
+      "sha1": "51702eb09569a005895eba2f2e6a06f7c83fcaf3",
+      "size": 310
+    },
+    {
+      "name": "atlas",
+      "source": "resource_pack/textures/gui/gui.png",
+      "sha1": "5d04a69162490540ed07849f926ff434f06294c5",
+      "size": 30919
     }
   ]
 }

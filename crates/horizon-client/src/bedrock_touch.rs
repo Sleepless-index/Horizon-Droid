@@ -5,8 +5,9 @@
 //! samples repository (bedrock-samples, at the revision `assets/bedrock-touch.json` pins, each
 //! file checked by its git blob SHA-1, Mojang's terms kept beside them) and written as the
 //! `gui/bedrock/touch/<name>` sprites the touch controls draw with (touch.rs: they win over the
-//! older `ui/` and `controls/` ones). The project carries their names and hashes only. Bedrock has no icon for some of Horizon's buttons (pause, chat...):
-//! those are its plate with the icon taken off and a glyph of Horizon's in its place.
+//! older `ui/` and `controls/` ones). The project carries their names and hashes only. The pause and settings buttons are
+//! Bedrock's plate with its icon taken off and Mojang's own icon in its place; chat, debug and the
+//! camera are the buttons cut from Mojang's `gui.png`.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,66 +29,24 @@ const FACE: [u8; 4] = [128, 128, 128, 255];
 /// Its icon's colour, up (black) and pressed (light grey), as Bedrock draws them.
 const INK: [[u8; 4]; 2] = [[0, 0, 0, 255], [230, 230, 230, 255]];
 
-/// Glyphs for the buttons Bedrock has none for, drawn as Bedrock's own: black on the
-/// plate, light grey pressed.
-const GLYPHS: &[(&str, &str)] = &[
-    (
-        "pause",
-        "###..###\n###..###\n###..###\n###..###\n###..###\n###..###\n###..###\n###..###",
-    ),
-    ("inventory", "##..##..##\n##..##..##"),
-    (
-        "chat",
-        ".##########.\n#..........#\n#.########.#\n#..........#\n#.######...#\n#..........#\n\
-         .###.######.\n...#.#......\n...##.......",
-    ),
-    (
-        "camera",
-        "...######...\n.##......##.\n#....##....#\n#...####...#\n#....##....#\n.##......##.\n\
-         ...######...",
-    ),
-    (
-        "drop",
-        "....##....\n....##....\n....##....\n.########.\n..######..\n...####...\n....##....\n\
-         ..........\n##########",
-    ),
-    (
-        "offhand",
-        "...#........\n..##........\n.##########.\n..##........\n...#........\n........#...\n\
-         ........##..\n.##########.\n........##..\n........#...",
-    ),
-    (
-        "command",
-        ".......#\n......##\n.....##.\n....##..\n...##...\n..##....\n.##.....\n##......\n#.......",
-    ),
-    (
-        "debug",
-        "######.#####.\n######.######\n##.........##\n##.........##\n#####...####.\n\
-         #####...####.\n##.........##\n##.........##\n##.....######\n##.....#####.",
-    ),
-    (
-        "settings",
-        ".....###.....\n..##.###.##..\n.###########.\n.###########.\n..###...###..\n\
-         ####.....####\n####.....####\n####.....####\n..###...###..\n.###########.\n\
-         .###########.\n..##.###.##..\n.....###.....",
-    ),
-    (
-        "pick",
-        "......#......\n....##.##....\n..##.....##..\n##.........##\n#.##.....##.#\n\
-         #...##.##...#\n#.....#.....#\n#.....#.....#\n#.....#.....#\n##....#....##\n\
-         ..##..#..##..\n....##.##....\n......#......",
-    ),
-    (
-        "players",
-        "###.#########\n###.#########\n.............\n###.#########\n###.#########\n\
-         .............\n###.#########\n###.#########",
-    ),
+const ICONS: &[(&str, &str)] = &[("pause", "icon_pause"), ("settings", "icon_gear")];
+
+const CELLS: &[(&str, [u32; 2])] = &[
+    ("chat", [200, 82]),
+    ("debug", [236, 82]),
+    ("camera", [236, 46]),
 ];
+
+const CELL: u32 = 18;
 
 /// What the marker holds: the revision and the glyphs drawn, so a glyph added later is drawn on
 /// the next start.
 fn stamp_key(revision: &str) -> String {
-    let names: Vec<&str> = GLYPHS.iter().map(|(name, _)| *name).collect();
+    let names: Vec<&str> = ICONS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(CELLS.iter().map(|(name, _)| *name))
+        .collect();
     format!("{revision} {}", names.join(","))
 }
 
@@ -126,23 +85,37 @@ fn blank(plate: &mut [u8], w: u32, pressed: bool) {
     }
 }
 
-/// `glyph` (rows of `#`) on a blank plate, centred where Bedrock's icons are (a pixel lower when
-/// pressed, as the whole button is).
-fn stamp(plate: &[u8], w: u32, glyph: &str, pressed: bool) -> Vec<u8> {
+/// `icon` (RGBA, `iw` x `ih`) centred on `plate` (`w` wide), a pixel lower when pressed, as the
+/// whole button is.
+fn place(plate: &[u8], w: u32, icon: &[u8], iw: u32, ih: u32, pressed: bool) -> Vec<u8> {
     let mut out = plate.to_vec();
-    let rows: Vec<&str> = glyph.lines().map(str::trim).collect();
-    let gw = rows.iter().map(|r| r.len()).max().unwrap_or(0) as i32;
-    let gh = rows.len() as i32;
-    let (ox, oy) = (11 - (gw + 1) / 2, 10 - (gh + 1) / 2 + i32::from(pressed));
-    let ink = INK[usize::from(pressed)];
-    for (dy, row) in rows.iter().enumerate() {
-        for (dx, c) in row.bytes().enumerate() {
-            let (x, y) = (ox + dx as i32, oy + dy as i32);
-            if c == b'#' && (0..w as i32).contains(&x) && (0..w as i32).contains(&y) {
-                let i = ((y as u32 * w + x as u32) * 4) as usize;
-                out[i..i + 4].copy_from_slice(&ink);
+    let ox = (w as i32 - iw as i32) / 2;
+    let oy = (w as i32 - ih as i32) / 2 - 1 + i32::from(pressed);
+    for y in 0..ih as i32 {
+        for x in 0..iw as i32 {
+            let from = ((y as u32 * iw + x as u32) * 4) as usize;
+            let alpha = u32::from(icon[from + 3]);
+            let (tx, ty) = (ox + x, oy + y);
+            if alpha == 0 || !(0..w as i32).contains(&tx) || !(0..w as i32).contains(&ty) {
+                continue;
+            }
+            let to = ((ty as u32 * w + tx as u32) * 4) as usize;
+            for c in 0..3 {
+                let top = u32::from(icon[from + c]);
+                let below = u32::from(out[to + c]);
+                out[to + c] = ((top * alpha + below * (255 - alpha)) / 255) as u8;
             }
         }
+    }
+    out
+}
+
+/// A `CELL`-square piece of an RGBA atlas `w` wide.
+fn crop(atlas: &[u8], w: u32, [x, y]: [u32; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((CELL * CELL * 4) as usize);
+    for row in 0..CELL {
+        let from = (((y + row) * w + x) * 4) as usize;
+        out.extend_from_slice(&atlas[from..from + (CELL * 4) as usize]);
     }
     out
 }
@@ -200,6 +173,8 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
     };
     let mut written = 0;
     let mut plates = [None, None];
+    let mut icons = std::collections::HashMap::new();
+    let mut atlas = None;
     for entry in manifest["files"].as_array().into_iter().flatten() {
         let name = entry["name"].as_str().unwrap_or_default();
         let bytes = get(entry)?;
@@ -211,6 +186,15 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
                 blank(&mut pixels, w, pressed);
                 plates[usize::from(pressed)] = Some((w, h, pixels));
             }
+            "atlas" => {
+                atlas = Some(crate::hud::decode_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?);
+            }
+            _ if name.starts_with("icon_") => {
+                icons.insert(
+                    name.to_owned(),
+                    crate::hud::decode_bytes(&bytes).map_err(|e| format!("{name}: {e}"))?,
+                );
+            }
             _ => {
                 write(name, &bytes)?;
                 written += 1;
@@ -220,14 +204,25 @@ pub fn fetch(resources: &Path) -> Result<usize, String> {
     let [Some(up), Some(down)] = plates else {
         return Err("the manifest names no plate".into());
     };
-    for (name, glyph) in GLYPHS {
-        for (suffix, (w, h, plate), pressed) in [("", &up, false), ("_pressed", &down, true)] {
+    for (name, icon) in ICONS {
+        let (iw, ih, pixels) = icons
+            .get(*icon)
+            .ok_or_else(|| format!("{icon}: not fetched"))?;
+        for (suffix, (w, _, plate), pressed) in [("", &up, false), ("_pressed", &down, true)] {
             write(
                 &format!("{name}{suffix}"),
-                &png(*w, *h, &stamp(plate, *w, glyph, pressed))?,
+                &png(*w, *w, &place(plate, *w, pixels, *iw, *ih, pressed))?,
             )?;
             written += 1;
         }
+    }
+    let (aw, ah, atlas) = atlas.ok_or("the manifest names no gui atlas")?;
+    for (name, at) in CELLS {
+        if at[0] + CELL > aw || at[1] + CELL > ah {
+            return Err(format!("{name}: outside the gui atlas"));
+        }
+        write(name, &png(CELL, CELL, &crop(&atlas, aw, *at))?)?;
+        written += 1;
     }
     // The terms the textures come with, beside them (out of the sprites' folder).
     let license = &manifest["license"];
@@ -270,14 +265,19 @@ mod tests {
             .unwrap()
             .iter()
             .map(|f| f["name"].as_str().unwrap().to_owned())
-            .filter(|n| !n.starts_with("plate"))
             .collect();
-        for (glyph, _) in GLYPHS {
-            names.push((*glyph).to_owned());
-            names.push(format!("{glyph}_pressed"));
+        for (name, _) in ICONS
+            .iter()
+            .map(|(n, i)| (n, i))
+            .chain(CELLS.iter().map(|(n, _)| (n, &"")))
+        {
+            names.push((*name).to_owned());
         }
         for name in crate::touch::skin_names() {
             assert!(names.iter().any(|n| n == name), "{name}");
+        }
+        for (_, icon) in ICONS {
+            assert!(names.iter().any(|n| n == icon), "{icon}");
         }
     }
 
@@ -290,7 +290,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("assets/minecraft")).unwrap();
         let written = fetch(&root).unwrap();
-        assert_eq!(written, 18 + 2 * GLYPHS.len());
+        assert_eq!(written, 16 + 2 * ICONS.len() + CELLS.len());
         assert!(present(&root));
         for name in crate::touch::skin_names() {
             let path = folder(&root).join(format!("{name}.png"));
@@ -302,19 +302,31 @@ mod tests {
     }
 
     #[test]
-    fn a_glyph_goes_where_the_icon_was() {
-        // A 22x22 plate: grey, its icon a black pixel in the middle.
+    fn an_icon_is_centred_on_the_plate_and_sinks_when_pressed() {
         let w = 22;
-        let mut plate = vec![128; (w * w * 4) as usize];
-        let centre = ((10 * w + 11) * 4) as usize;
-        plate[centre..centre + 4].copy_from_slice(&[0, 0, 0, 255]);
-        blank(&mut plate, w, false);
-        assert_eq!(&plate[centre..centre + 4], &FACE);
-        let out = stamp(&plate, w, "##\n##", false);
-        let black = out.chunks(4).filter(|p| *p == INK[0]).count();
-        assert_eq!(black, 4);
-        let pressed = stamp(&plate, w, "##\n##", true);
-        let light = pressed.chunks(4).filter(|p| *p == INK[1]).count();
-        assert_eq!(light, 4);
+        let plate = vec![128; (w * w * 4) as usize];
+        let icon = [255u8, 255, 255, 255].repeat(4);
+        let up = place(&plate, w, &icon, 2, 2, false);
+        let at = |pixels: &[u8], x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            pixels[i..i + 3].to_vec()
+        };
+        assert_eq!(at(&up, 10, 9), [255, 255, 255]);
+        assert_eq!(at(&up, 11, 10), [255, 255, 255]);
+        assert_eq!(at(&up, 9, 9), [128, 128, 128]);
+        let down = place(&plate, w, &icon, 2, 2, true);
+        assert_eq!(at(&down, 10, 10), [255, 255, 255]);
+        assert_eq!(at(&down, 10, 9), [128, 128, 128]);
+    }
+
+    #[test]
+    fn a_cell_is_cut_from_the_atlas_where_it_sits() {
+        let w = 40;
+        let mut atlas = vec![0u8; (w * 40 * 4) as usize];
+        let at = ((5 * w + 20) * 4) as usize;
+        atlas[at..at + 4].copy_from_slice(&[1, 2, 3, 255]);
+        let cell = crop(&atlas, w, [20, 5]);
+        assert_eq!(&cell[0..4], &[1, 2, 3, 255]);
+        assert_eq!(cell.len(), (CELL * CELL * 4) as usize);
     }
 }

@@ -741,7 +741,6 @@ impl TouchControls {
                 let themed = match control {
                     Control::Chat => Some("chat"),
                     Control::Pause => Some("pause"),
-        Control::Settings => Some("settings"),
                     Control::Settings => Some("settings"),
                     Control::Debug => Some("debug"),
                     Control::Perspective => Some("perspective"),
@@ -1653,7 +1652,7 @@ fn ring(b: &mut HudBatch, a: &HudAtlas, center: [f32; 2], radius: f32, color: u3
 /// MCPE pixel-art bevel buttons + pixel icons when in the Launcher editor.
 const SKIN_NAMES: &[&str] = &[
     "attack", "use", "jump", "sneak", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick",
-    "stick_knob", "pause", "settings", "inventory", "chat", "debug", "camera", "offhand",
+    "stick_knob", "pause", "settings", "chat", "debug", "camera",
 ];
 
 pub fn skin_names() -> impl Iterator<Item = &'static str> {
@@ -1668,11 +1667,10 @@ fn skin_of(tc: &TouchControls, control: Control) -> Option<&'static str> {
         Control::Jump if plain => Some("jump"),
         Control::Sneak if plain => Some("sneak"),
         Control::Pause => Some("pause"),
-        Control::Inventory => Some("inventory"),
+        Control::Settings => Some("settings"),
         Control::Chat => Some("chat"),
         Control::Debug => Some("debug"),
         Control::Perspective => Some("camera"),
-        Control::Offhand => Some("offhand"),
         _ => None,
     }
 }
