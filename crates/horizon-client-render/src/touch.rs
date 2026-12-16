@@ -1646,10 +1646,6 @@ fn ring(b: &mut HudBatch, a: &HudAtlas, center: [f32; 2], radius: f32, color: u3
         );
     }
 }
-/// Glyphs such as the inventory ellipsis are deliberately wide and short.
-/// Fit their original pixels inside the hit target without stretching them.
-/// Renders a single MCPE control using bedrock sprites when loaded or authentic
-/// MCPE pixel-art bevel buttons + pixel icons when in the Launcher editor.
 const SKIN_NAMES: &[&str] = &[
     "attack", "use", "jump", "sneak", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick",
     "stick_knob", "pause", "settings", "chat", "debug", "camera",
@@ -1679,6 +1675,10 @@ fn has_skin(a: &HudAtlas, name: &str) -> bool {
     a.sprites.contains_key(&format!("gui/bedrock/touch/{name}"))
 }
 
+/// Glyphs such as the inventory ellipsis are deliberately wide and short.
+/// Fit their original pixels inside the hit target without stretching them.
+/// Renders a single MCPE control using bedrock sprites when loaded or authentic
+/// MCPE pixel-art bevel buttons + pixel icons when in the Launcher editor.
 pub fn draw_single_mcpe_control(
     tc: &TouchControls,
     b: &mut HudBatch,
