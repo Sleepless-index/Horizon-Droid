@@ -66,6 +66,12 @@ const GLYPHS: &[(&str, &str)] = &[
          #####...####.\n##.........##\n##.........##\n##.....######\n##.....#####.",
     ),
     (
+        "settings",
+        ".....###.....\n..##.###.##..\n.###########.\n.###########.\n..###...###..\n\
+         ####.....####\n####.....####\n####.....####\n..###...###..\n.###########.\n\
+         .###########.\n..##.###.##..\n.....###.....",
+    ),
+    (
         "pick",
         "......#......\n....##.##....\n..##.....##..\n##.........##\n#.##.....##.#\n\
          #...##.##...#\n#.....#.....#\n#.....#.....#\n#.....#.....#\n##....#....##\n\
@@ -239,7 +245,7 @@ pub fn fetch_logged(resources: &Path) {
     match fetch(resources) {
         Ok(0) => {}
         Ok(n) => log::info!("Horizon: Bedrock's touch buttons fetched from Mojang ({n} sprites)"),
-        Err(e) => log::info!("Horizon: Bedrock's touch buttons not fetched: {e}"),
+        Err(e) => log::warn!("Horizon: Bedrock's touch buttons not fetched: {e}"),
     }
 }
 
