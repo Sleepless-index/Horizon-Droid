@@ -1647,8 +1647,21 @@ fn ring(b: &mut HudBatch, a: &HudAtlas, center: [f32; 2], radius: f32, color: u3
     }
 }
 const SKIN_NAMES: &[&str] = &[
-    "attack", "use", "jump", "sneak", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick",
-    "stick_knob", "pause", "settings", "chat", "debug", "camera",
+    "attack",
+    "use",
+    "jump",
+    "sneak",
+    "dpad_up",
+    "dpad_down",
+    "dpad_left",
+    "dpad_right",
+    "stick",
+    "stick_knob",
+    "pause",
+    "settings",
+    "chat",
+    "debug",
+    "camera",
 ];
 
 pub fn skin_names() -> impl Iterator<Item = &'static str> {
