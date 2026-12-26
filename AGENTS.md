@@ -82,3 +82,17 @@ python3 tools/lang_coverage.py --summary --show-keys
 ## Docs
 
 [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/rust-parity.md](docs/rust-parity.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)
+
+## Android fork maintenance
+
+For Android development, fetch and review `upstream/main` before release builds,
+and during longer sessions when new fixes may address the current work. Merge
+reviewed stable history into `android`; resolve Android module paths and platform
+bridges explicitly, keep upstream deployment workflows inactive, and update
+`docs/android-upstream.json`. Run Android checks before pushing. Do not merge
+experimental upstream branches automatically or claim emulator FPS as phone FPS.
+
+Public Android documentation covers installation, supported features, architecture
+and contribution workflows. Keep promotion drafts, video scripts and personal
+planning notes outside version control; use ignored local notes when needed.
+Use neutral technical language and keep compatibility claims tied to verification.

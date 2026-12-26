@@ -1,0 +1,112 @@
+{
+  "upstream": "https://github.com/ludovic111/horizon",
+  "fork": "https://github.com/GoyDevv/Horizon-Android",
+  "base_commit": "d65282fb0f0fd7ba57876aef87dc4c6c2b5fa04b",
+  "base_selection": "Best matching first-parent revision; 309 revisions compared",
+  "matching_source_files": 3106,
+  "compared_source_files": 3147,
+  "modified_existing_files": 41,
+  "branch": "android",
+  "merged_upstream_commit": "c9d474dd9116e84c243f8992d75c11314df56f06",
+  "merged_upstream_commits": 9369,
+  "last_reviewed_date": "2026-11-21",
+  "last_update_commits": 1846,
+  "latest_fetched_commit": "549d6b9cd53e4ea0c9eb388f4e99fad8175deda1",
+  "review": "Integrated the published 2026-11-01 nightly, not the moving main branch. Reconciled 26 conflict files across rendering, EventLoopCtl/splitscreen wrappers, keyboard focus, native content hooks, sandboxed hmod runtime and account session recovery. Preserved Android system DNS, IME/SAF/DocumentsProvider, launcher-selected graphics, lifecycle return, optional worker/cache limits and fixed opt-in mod bundle. GLES terrain packs all current varying fields and lowers colored-light nested arrays without changing uniform bytes; Vulkan now additionally adapts the reviewed opaque/cutout terrain optimization, with ordering guards and shader/LOD/culling fallbacks; the merged upstream baseline is unchanged. Kept deployment workflows disabled. ARM64 Clippy, optimized ARM64/ARMv7 builds and targeted input/content/account/GPU tests passed. Tablet Vulkan Compatibility world, inventory, Home/resume, launcher return and provider root were exercised. Final F-03L GLES retest is recorded in docs/android-0.7.7-testing.md; other ABIs and final release APKs still need validation. No blanket resolution of low-end crashes or performance reports is claimed.",
+  "pending_review_commits": 3680,
+  "selected_upstream_release": "nightly-source/2026-11-01-c9d474d",
+  "reviewed_render_optimizations": [
+    "aa4622805",
+    "de59ab97c568168d14718a1b27880cead8134997"
+  ],
+  "render_review_document": "docs/android-upstream-render-review.md",
+  "candidate_upstream_release": {
+    "source_tag": "nightly-source/2026-11-03-2944480",
+    "status": "Next step of the nightly walk; not merged"
+  },
+  "accounts_appearance_review": {
+    "date": "2026-11-02",
+    "fetched_main": "f696adc8996d7d4b11e7d50a863f2735a21c8000",
+    "reviewed_account_commits": [
+      "ba579191f",
+      "0de577b50"
+    ],
+    "moving_main_merged": false,
+    "notes": "Reviewed newer account-save reporting and desktop encrypted-file storage changes. Android retains its Keystore AES/GCM store and reports sign-in save failures through the existing shared task. The selected stable nightly baseline is unchanged; no experimental UI branches were merged."
+  },
+  "crash_fix_merge": {
+    "date": "2026-11-19",
+    "branch": "fix/upstream-crash-fixes",
+    "commits": [
+      "ae6090bcf",
+      "82cbf5f85",
+      "cd8a960a5",
+      "6e919ff26",
+      "30e5e845a",
+      "66b6e87c8",
+      "df96c55f6",
+      "342a849e0",
+      "f3cbd0d05",
+      "a2a9a312a",
+      "039982435",
+      "28529399d",
+      "dfca48410",
+      "b2a77ca44"
+    ],
+    "moving_main_merged": false,
+    "baseline_unchanged": true,
+    "ported_from_starling": [
+      {
+        "commit": "bb6ec90df7",
+        "source": "https://github.com/Starling-client/starling",
+        "change": "Client-side support for a mod's blocks being signs, by their template; upstream author Aaron Wang"
+      }
+    ],
+    "verification": "x86_64 Linux, stable Rust 1.97, --no-default-features: horizon-client lib 1234 passed and bin 515 passed; horizon-world, horizon-command and horizon-mods tests passed; tools/check_public_tree.py passed. game::native_hooks::tests::catalog_matches_hook_points fails: native-hooks.json lists 10 hooks with no function in the source. Tests that need prepared game data were ignored or skipped. No Android build, ARM64 Clippy or device test was run for this merge.",
+    "notes": "Fourteen fix commits (SNBT nesting cap, chunk and region edge cases, shulker lid and biome-table panics, spawner distance overflow, respawn attribute persistence, offhand animal food and equippable use fixes) merged into android; the merged upstream baseline is unchanged. The horizon-client lib and bin test targets did not compile before this merge and were repaired in the same change."
+  },
+  "nightly_step_merge": {
+    "date": "2026-11-21",
+    "branch": "merge/nightly-2026-11-01-c9d474d",
+    "tag": "nightly-source/2026-11-01-c9d474d",
+    "conflict_files": 39,
+    "decisions": "Kept the Android Vulkan opaque/cutout terrain split (upstream split_solid pair stays Metal-only); Discord Rich Presence dropped, Splitscreen, UI sound option, chat animation and hide-block-particles kept; WASM mod path and statically bundled Android mods kept over upstream native-hook stubs (engine types adapted to mod_api at the hook boundary).",
+    "verification": "x86_64 Linux, stable Rust 1.97: cargo check horizon-client --no-default-features, also with --features mods; horizon-client lib 1275 passed; bin 535 passed with catalog_matches_hook_points failing as before; horizon-client-render 1077+ passed, remaining failures are GPU-adapter tests plus 5 that fail identically on the pre-merge android branch (two native_material, LOD slider, two touch). No Android build or device test was run."
+  },
+  "gitlab_cherry_pick": {
+    "date": "2026-12-10",
+    "source": "upstream's new GitLab history, selected from a list of fix commits; moving main not merged",
+    "baseline_unchanged": true,
+    "applied": [
+      "scoreboard division and remainder overflow",
+      "dialog columns below 1 fail the dialog",
+      "command-tree parse recursion cap",
+      "async chunk save backlog bound (adapted to pending_writes)",
+      "short list scroller clamp (pack list and generic scroll area)",
+      "level.dat LastPlayed past year 9999 (game and launcher)",
+      "block states past the registry read as air"
+    ],
+    "already_present": [
+      "biome id past the table names plains"
+    ],
+    "not_applicable": [
+      "LAN grindstone/smithing click, crafting-result right-click: the code they fix is not on this branch"
+    ],
+    "not_ported": [
+      "lost GPU device handling in Renderer::new and quad index buffers: needs a device test",
+      "server tick panic handling and crash reports (integrated server): depends on upstream's restructured game.rs",
+      "deeply fallen boat and dedicated void",
+      "bitmap font validation",
+      "pack screen scrolling labels",
+      "native biome resolver panic containment: its files are not on this branch",
+      "chunk compression worker pool: this branch already shares compression across scoped helper threads, the writer loop it builds on is not here, and a persistent pool needs on-device thread measurement"
+    ],
+    "verification": "x86_64 Linux, stable Rust 1.97, --no-default-features: cargo check and the touched tests for horizon-client, horizon-client-render, horizon-command, horizon-core and horizon-world (storage, biome, region) passed; the hot-tag cache test needs prepared game data and was skipped; rustfmt clean. The launcher change was not compiled. No Android build, ARM64 Clippy or device test was run.",
+    "applied_performance": [
+      "packed storage fixed-width unpacking",
+      "biome zoom corner jitter prefix sharing",
+      "hot block tags resolved once at behavior load",
+      "region file header and record prefix batching"
+    ]
+  }
+}
