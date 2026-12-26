@@ -1,14 +1,4 @@
 use horizon_world::{
-    active_effects::{ActiveEffects, EffectHooks},
-    effect_notifications::{
-        self as notify, EffectPacket, EligibilityWorld, ImmunityTag, NotificationWorld,
-        RestrictedEffect,
-    },
-    java_hash_map::JavaKey,
-    object_open_set::{CursorError, ObjectKey, ObjectOpenSet},
-    status_effect::{BlendState, Details, EffectInstance},
-};
-use horizon_world::{
     attribute_updates::{self, UpdateWorld, UpdatedAttribute},
     living_health::{self, HealthWorld, SyncedFloat},
 };
@@ -18,6 +8,16 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::java_hash_map::JavaKey,
+    horizon_world::{
+        active_effects::{ActiveEffects, EffectHooks},
+        effect_notifications as notify,
+        effect_notifications::{EffectPacket, EligibilityWorld, ImmunityTag, NotificationWorld},
+        object_open_set::{CursorError, ObjectKey, ObjectOpenSet},
+        status_effect::{BlendState, Details, EffectInstance},
+    },
 };
 #[derive(Clone)]
 struct Key {
@@ -290,12 +290,12 @@ impl EffectHooks<Key> for World<'_> {
 impl EligibilityWorld<Key> for World<'_> {
     type Error = &'static str;
     fn has_immunity_tag(&mut self, s: &mut Storage, tag: ImmunityTag) -> Result<bool, Self::Error> {
-        let id = tag as usize;
+        let id = pooled(tag).ok_or("tag outside the pool")?;
         self.event(s, format!("tag {id}"))?;
         Ok(self.config()["tags"][id].as_bool().unwrap())
     }
-    fn is_restricted_effect(&self, effect: &Key, kind: RestrictedEffect) -> bool {
-        effect.id == kind as usize
+    fn is_restricted_effect(&self, effect: &Key, kind: ImmunityTag) -> bool {
+        pooled(kind) == Some(effect.id)
     }
 }
 impl NotificationWorld<Key> for World<'_> {
@@ -446,6 +446,9 @@ impl HealthWorld for Update<'_, '_> {
         self.w
             .event(self.s, format!("set-health {}", bits(value)))?;
         living_health::set_health(self, value)
+    }
+    fn invalid_health_clamp(&mut self) -> Self::Error {
+        "invalid health clamp range"
     }
 }
 impl UpdateWorld<i32> for Update<'_, '_> {
@@ -634,4 +637,16 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         run(serde_json::from_str(line)?, &mut out);
     }
     Ok(())
+}
+
+/// The pool's first four effects (and the config's four tags) are infested,
+/// oozing, regeneration and poison; the other restricted effects are not pooled.
+fn pooled(kind: ImmunityTag) -> Option<usize> {
+    match kind {
+        ImmunityTag::Infested => Some(0),
+        ImmunityTag::Oozing => Some(1),
+        ImmunityTag::Regeneration => Some(2),
+        ImmunityTag::Poison => Some(3),
+        _ => None,
+    }
 }

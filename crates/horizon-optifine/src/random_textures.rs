@@ -28,7 +28,7 @@
 //! Written from OptiFine's `random_entities.properties` and ETF's `RANDOM_GUIDE.md`; no mod's
 //! source was read.
 
-use crate::source::ResourceSource;
+use horizon_assets::resource_source::ResourceSource;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::fs;

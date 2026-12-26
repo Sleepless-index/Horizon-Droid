@@ -5,7 +5,7 @@ use super::{
     Dispatcher,
     args::{ArgType, Resource, integer},
 };
-use horizon_client_core::gamerules::{RULES, Value};
+use horizon_client_core::gamerules::{MINECART_IMPROVEMENTS, RuleRegistry, Value, rule_registry};
 
 /// Permission levels (Commands.LEVEL_*).
 pub const ALL: u8 = 0;
@@ -34,14 +34,23 @@ pub fn build() -> Dispatcher {
     build_with(true)
 }
 /// The tree Commands registers; `dev` adds the commands vanilla only
-/// registers in development builds (raid, warden_spawn_tracker).
+/// registers in development builds (raid, warden_spawn_tracker,
+/// spawn_armor_trims, serverpack).
 pub fn build_with(dev: bool) -> Dispatcher {
     build_for(dev, false)
 }
 /// [`build_with`] for a server of the given kind (Commands.CommandSelection):
 /// an integrated server's tree, or with `dedicated` a dedicated server's.
 pub fn build_for(dev: bool, dedicated: bool) -> Dispatcher {
-    let mut d = registered(dev);
+    build_for_features(dev, dedicated, false, &rule_registry())
+}
+fn build_for_features(
+    dev: bool,
+    dedicated: bool,
+    minecart_improvements: bool,
+    registry: &RuleRegistry,
+) -> Dispatcher {
+    let mut d = registered_with_features(dev, minecart_improvements, registry);
     if dedicated {
         dedicated_selection(&mut d);
     }
@@ -72,6 +81,13 @@ fn dedicated_selection(d: &mut Dispatcher) {
 /// [`vanilla_order`](super::vanilla_order) puts children in vanilla's order
 /// (tools/generate_command_order.py compares the two).
 pub fn registered(dev: bool) -> Dispatcher {
+    registered_with_features(dev, false, &rule_registry())
+}
+fn registered_with_features(
+    dev: bool,
+    minecart_improvements: bool,
+    registry: &RuleRegistry,
+) -> Dispatcher {
     let mut d = Dispatcher::new();
     let root = 0;
 
@@ -148,7 +164,14 @@ pub fn registered(dev: bool) -> Dispatcher {
     for kind in ["clear", "rain", "thunder"] {
         let k = d.literal(weather, kind);
         d.executes(k, "weather");
-        let dur = d.argument(k, "duration", ArgType::Time { min: 1 });
+        let dur = d.argument(
+            k,
+            "duration",
+            ArgType::Time {
+                min: 1,
+                max: i32::MAX,
+            },
+        );
         d.executes(dur, "weather");
     }
 
@@ -184,17 +207,19 @@ pub fn registered(dev: bool) -> Dispatcher {
     d.executes(t, "kill");
 
     // effect clear [<targets> [<effect>]] | give <targets> <effect> [<seconds>|infinite [<amplifier> [<hideParticles>]]]
+    // 26.4: the effect is a ResourceOrTagArgument (a mob_effect tag gives
+    // every effect in it).
     let effect = d.literal(root, "effect");
     d.requires(effect, GAMEMASTERS);
     let clear = d.literal(effect, "clear");
     d.executes(clear, "effect.clear");
     let t = d.argument(clear, "targets", ENTITIES);
     d.executes(t, "effect.clear");
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.clear");
     let give = d.literal(effect, "give");
     let t = d.argument(give, "targets", ENTITIES);
-    let e = d.argument(t, "effect", ArgType::Resource(Resource::Effect));
+    let e = d.argument(t, "effect", ArgType::ResOrTag("minecraft:mob_effect"));
     d.executes(e, "effect.give");
     let seconds = d.argument(
         e,
@@ -292,9 +317,10 @@ pub fn registered(dev: bool) -> Dispatcher {
     // gamerule <rule> [<value>] (short and namespaced names)
     let gr = d.literal(root, "gamerule");
     d.requires(gr, GAMEMASTERS);
-    for rule in RULES {
-        for name in [rule.name.to_owned(), format!("minecraft:{}", rule.name)] {
-            let r = d.literal(gr, &name);
+    for rule in registry.available_rules(minecart_improvements) {
+        for name in std::iter::once(rule.name.as_str()).chain(rule.name.strip_prefix("minecraft:"))
+        {
+            let r = d.literal(gr, name);
             d.executes(r, "gamerule");
             let ty = match rule.default {
                 Value::Bool(_) => ArgType::Bool,
@@ -362,7 +388,7 @@ pub fn registered(dev: bool) -> Dispatcher {
     let a = d.argument(
         s,
         "structure",
-        ArgType::ResOrTagKey("minecraft:worldgen/structure"),
+        ArgType::ResOrTag("minecraft:worldgen/structure"),
     );
     d.executes(a, "locate.structure");
     let b = d.literal(locate, "biome");
@@ -385,6 +411,28 @@ pub fn registered(dev: bool) -> Dispatcher {
         let set = d.literal(tracker, "set");
         let level = d.argument(set, "warning_level", ArgType::Integer { min: 0, max: 4 });
         d.executes(level, "warden_spawn_tracker.set");
+
+        // spawn_armor_trims *_lag_my_game | <pattern>
+        let trims = d.literal(root, "spawn_armor_trims");
+        d.requires(trims, GAMEMASTERS);
+        let lag = d.literal(trims, "*_lag_my_game");
+        d.executes(lag, "spawn_armor_trims.all");
+        let pattern = d.argument(trims, "pattern", ArgType::ResKey("minecraft:trim_pattern"));
+        d.executes(pattern, "spawn_armor_trims.pattern");
+
+        // serverpack push <url> [<uuid> [<hash>]] | pop <uuid>
+        let pack = d.literal(root, "serverpack");
+        d.requires(pack, GAMEMASTERS);
+        let push = d.literal(pack, "push");
+        let url = d.argument(push, "url", ArgType::Str);
+        d.executes(url, "serverpack.push");
+        let uuid = d.argument(url, "uuid", ArgType::Uuid);
+        d.executes(uuid, "serverpack.push");
+        let hash = d.argument(uuid, "hash", ArgType::Word);
+        d.executes(hash, "serverpack.push");
+        let pop = d.literal(pack, "pop");
+        let id = d.argument(pop, "uuid", ArgType::Uuid);
+        d.executes(id, "serverpack.pop");
     }
 
     // say / me / msg / list
@@ -429,9 +477,30 @@ pub fn registered(dev: bool) -> Dispatcher {
         d.executes(c, "title");
     }
     let times = d.literal(t, "times");
-    let fade_in = d.argument(times, "fadeIn", ArgType::Time { min: 0 });
-    let stay = d.argument(fade_in, "stay", ArgType::Time { min: 0 });
-    let fade_out = d.argument(stay, "fadeOut", ArgType::Time { min: 0 });
+    let fade_in = d.argument(
+        times,
+        "fadeIn",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    let stay = d.argument(
+        fade_in,
+        "stay",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    let fade_out = d.argument(
+        stay,
+        "fadeOut",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
     d.executes(fade_out, "title");
 
     super::tree_scoreboard::register(&mut d, root);
@@ -453,7 +522,7 @@ fn advancement(d: &mut Dispatcher, root: usize) {
         let t = d.argument(a, "targets", PLAYERS);
         for mode in ["only", "from", "until", "through"] {
             let m = d.literal(t, mode);
-            let id = d.argument(m, "advancement", ArgType::ResKey("minecraft:advancement"));
+            let id = d.argument(m, "advancement", ArgType::Res("minecraft:advancement"));
             d.executes(id, "advancement");
             if mode == "only" {
                 let c = d.argument(id, "criterion", ArgType::Greedy);
@@ -469,13 +538,27 @@ fn advancement(d: &mut Dispatcher, root: usize) {
 /// TimeCommand.addClockNodes.
 fn clock_nodes(d: &mut Dispatcher, node: usize) {
     let set = d.literal(node, "set");
-    let t = d.argument(set, "time", ArgType::Time { min: 0 });
+    let t = d.argument(
+        set,
+        "time",
+        ArgType::Time {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
     d.executes(t, "time.set");
     let marker = d.argument(set, "timemarker", ArgType::Id("time_markers"));
     d.suggests(marker, super::Suggests::TimeMarkers);
     d.executes(marker, "time.set.marker");
     let add = d.literal(node, "add");
-    let t = d.argument(add, "time", ArgType::Time { min: i32::MIN });
+    let t = d.argument(
+        add,
+        "time",
+        ArgType::Time {
+            min: i32::MIN,
+            max: i32::MAX,
+        },
+    );
     d.executes(t, "time.add");
     let pause = d.literal(node, "pause");
     d.executes(pause, "time.pause");
@@ -570,12 +653,68 @@ fn apply_vanilla_order(d: &mut Dispatcher) {
 /// (SharedConstants.DEBUG_DEV_COMMANDS), plus Horizon's own commands when
 /// the server turned them on (`set_horizon_commands`).
 pub fn game_dispatcher() -> &'static Dispatcher {
-    game_tree(
+    game_tree_with(
         std::env::var_os("HORIZON_DEV_COMMANDS").is_some(),
         HORIZON_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
         DEDICATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
+        SUPERVISED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
+/// Profiler permission in parser and report-format clientbound trees.
+pub const MODPROFILE_PERMISSION: (u8, &str) = (3, "admins");
+/// Session-only profiler literals and their execution identifiers.
+pub const MODPROFILE_ACTIONS: [(&str, &str); 3] = [
+    ("start", "modprofile.start"),
+    ("stop", "modprofile.stop"),
+    ("report", "modprofile.report"),
+];
+/// Build the command tree for one server session's registry.
+pub fn session_dispatcher(registry: &RuleRegistry, features: &[String]) -> Dispatcher {
+    let dev = std::env::var_os("HORIZON_DEV_COMMANDS").is_some();
+    let horizon = HORIZON_COMMANDS.load(std::sync::atomic::Ordering::Relaxed);
+    let dedicated = DEDICATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed);
+    let supervised = SUPERVISED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed);
+    session_tree(registry, features, dev, horizon, dedicated, supervised)
+}
+
+pub(crate) fn session_tree(
+    registry: &RuleRegistry,
+    features: &[String],
+    dev: bool,
+    horizon: bool,
+    dedicated: bool,
+    supervised: bool,
+) -> Dispatcher {
+    let mut tree = build_for_features(
+        dev,
+        dedicated,
+        features.iter().any(|f| f == MINECART_IMPROVEMENTS),
+        registry,
+    );
+    if dedicated {
+        super::tree_extra::register_horizon_dedicated(&mut tree, 0);
+    }
+    if horizon {
+        horizon_commands(&mut tree, 0);
+    }
+    if dedicated && supervised {
+        supervised_commands(&mut tree, 0);
+    }
+    // Game-session tooling, not part of vanilla's reference/parity dispatcher.
+    let profile = tree.literal(0, "modprofile");
+    tree.requires(profile, MODPROFILE_PERMISSION.0);
+    for (name, id) in MODPROFILE_ACTIONS {
+        let node = tree.literal(profile, name);
+        tree.executes(node, id);
+    }
+    tree
+}
+/// Whether `name` is one of Horizon's own session tool commands (`/modprofile`, `/pregen`),
+/// which mod usages never merge into.
+pub fn is_session_tool(name: &str) -> bool {
+    matches!(name, "modprofile" | "pregen")
+}
+
 /// Whether this process is a dedicated server, whose tree has the dedicated
 /// commands (`/op`, `/ban`, `/whitelist`...). Single player's server thread
 /// and a LAN world are integrated servers: vanilla registers none of them.
@@ -596,23 +735,65 @@ static HORIZON_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub fn set_horizon_commands(on: bool) {
     HORIZON_COMMANDS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+/// Whether this dedicated server runs under `horizon-server`, which starts the game again after
+/// `/restart`. Off otherwise, so the tree stays vanilla's.
+static SUPERVISED_COMMANDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// A server run by `horizon-server` turns `/restart` on, for the trees `game_dispatcher` returns
+/// from now on (only a dedicated server's tree has it).
+pub fn set_supervised_commands(on: bool) {
+    SUPERVISED_COMMANDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+fn tree_slot(dev: bool, horizon: bool, dedicated: bool, supervised: bool) -> usize {
+    usize::from(dev)
+        | usize::from(horizon) << 1
+        | usize::from(dedicated) << 2
+        | usize::from(supervised) << 3
+}
 /// The server.properties key that turns `/pregen` on (Horizon's own; vanilla
 /// ignores keys it doesn't know).
 pub const PREGEN_PROPERTY: &str = "horizon-pregen";
+#[cfg(test)]
 pub(crate) fn game_tree(dev: bool, horizon: bool, dedicated: bool) -> &'static Dispatcher {
-    static TREES: [std::sync::OnceLock<Dispatcher>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    game_tree_with(dev, horizon, dedicated, false)
+}
+pub(crate) fn game_tree_with(
+    dev: bool,
+    horizon: bool,
+    dedicated: bool,
+    supervised: bool,
+) -> &'static Dispatcher {
+    static TREES: [std::sync::OnceLock<Dispatcher>; 16] =
+        [const { std::sync::OnceLock::new() }; 16];
+    let supervised = dedicated && supervised;
     match (dev, horizon, dedicated) {
         (true, false, false) => dispatcher(),
         (false, false, false) => release_dispatcher(),
-        _ => TREES[usize::from(dev) | usize::from(horizon) << 1 | usize::from(dedicated) << 2]
-            .get_or_init(|| {
-                let mut d = build_for(dev, dedicated);
-                if horizon {
-                    horizon_commands(&mut d, 0);
-                }
-                d
-            }),
+        _ => TREES[tree_slot(dev, horizon, dedicated, supervised)].get_or_init(|| {
+            let mut d = build_for(dev, dedicated);
+            // The health commands are on for every dedicated server; `/pregen` waits for its flag.
+            if dedicated {
+                super::tree_extra::register_horizon_dedicated(&mut d, 0);
+            }
+            if horizon {
+                horizon_commands(&mut d, 0);
+            }
+            if supervised {
+                supervised_commands(&mut d, 0);
+            }
+            d
+        }),
     }
+}
+/// `/restart`: only on a dedicated server `horizon-server` runs. It saves and stops like `/stop`, and the
+/// supervisor starts the game again (docs/hosting.md). The same permission level as `/stop`.
+const OWNERS: u8 = 4;
+fn supervised_commands(d: &mut Dispatcher, root: usize) {
+    let restart = d.literal(root, "restart");
+    d.requires(restart, OWNERS);
+    d.executes(restart, "restart");
+    let reason = d.argument(restart, "reason", ArgType::Greedy);
+    d.executes(reason, "restart");
 }
 /// Commands vanilla doesn't have, after its own: `/pregen`
 /// (docs/pregeneration.md).

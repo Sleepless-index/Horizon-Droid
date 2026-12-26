@@ -1,15 +1,17 @@
 use crate::support::common::tag;
-use horizon_world::{
-    DATA_VERSION,
-    fluid::{FluidBlockBindings, FluidHeightWorld, FluidKind, FluidState, FluidStateTable},
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId},
-};
 use serde_json::Value;
 use std::{
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        DATA_VERSION,
+        fluid::{FluidBlockBindings, FluidHeightWorld, FluidKind, FluidState, FluidStateTable},
+        registry::{BlockRegistry, BlockStateId},
+    },
 };
 struct World<'a, W> {
     out: &'a mut W,
@@ -41,6 +43,10 @@ impl<W: Write> FluidHeightWorld for World<'_, W> {
         Ok(self.sturdy)
     }
 }
+/// The fluid's 26.4 registry entry, which vanilla prints: a flowing kind is a level of its fluid.
+fn registry_name(kind: FluidKind) -> &'static str {
+    FluidKind::REGISTRY[kind.registry_id().expect("a vanilla fluid") as usize].name()
+}
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).expect("private fixture directory");
     let dir = Path::new(&arg);
@@ -53,8 +59,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fluids = FluidStateTable::new(&registry)?;
     let blocks = FluidBlockBindings::new(&registry)?;
     let mut out = io::BufWriter::new(fs::File::create(dir.join("rust.txt"))?);
-    for first in FluidKind::ALL {
-        for second in FluidKind::ALL {
+    for first in FluidKind::REGISTRY {
+        for second in FluidKind::REGISTRY {
             writeln!(
                 out,
                 "family {} {} {}",
@@ -69,7 +75,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(
             out,
             "state {i} {} {} {} {} {} {} {}",
-            fluid.kind().name(),
+            registry_name(fluid.kind()),
             fluid.amount(),
             fluid.falling(),
             fluid.is_full(),
@@ -85,7 +91,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(
                     out,
                     "codec {} {} {} {} {}",
-                    state.kind().name(),
+                    registry_name(state.kind()),
                     state.amount(),
                     state.falling(),
                     state.is_source(),

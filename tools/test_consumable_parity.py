@@ -38,6 +38,9 @@ def corpus():
     for actor in range(3):
         for animation in [1,2]:
             for mutate in [-1,0,1,5,90,112,114,116,119,122,125]:yield row(actor=actor,animation=animation,mutate=mutate,has_particles=True)
+    for sound in range(3):
+        for actor in range(3):
+            for op in range(3):yield row(sound=sound,actor=actor,op=op)
     rng=random.Random(0x434f4e53554d4544)
     def random_config():return config(position=[rng.choice([-0.0,0.0,1.25,-15.5,29999999.5]) for _ in range(3)],pitch=rng.choice(floats),yaw=rng.choice(floats),eye=rng.choice(floats),count=rng.choice([-1,0,1,16,2147483647]),damage=rng.choice([None,-1,0,99,2147483647]),random=rng.randrange(2),virtual_random=rng.randrange(2),level=rng.randrange(2),reseed=bool(rng.randrange(2)),seeds=[rng.randrange(-2**63,2**63) for _ in range(2)],food_component=rng.choice([None,food(nutrition=rng.choice([-2147483648,-1,0,1,20,2147483647]),saturation=rng.choice(floats),always=bool(rng.randrange(2)))]),food=rng.choice([-1,0,1,19,20,2147483647]),saturation=rng.choice(floats),can_eat=bool(rng.randrange(2)),client=bool(rng.randrange(2)),infinite=bool(rng.randrange(2)),effect_result=bool(rng.randrange(2)))
     for _ in range(2400):yield row(initial=random_config(),after=random_config(),seeds=[rng.randrange(-2**63,2**63) for _ in range(2)],item=rng.randrange(3),xor=bool(rng.randrange(2)),fail=rng.choice([-1,-1,rng.randrange(128)]),mutate=rng.choice([-1,-1,rng.randrange(128)]),animation=rng.randrange(12),seconds=rng.choice(floats),sound=rng.randrange(2),has_particles=bool(rng.randrange(2)),actor=rng.randrange(3),effects=rng.randrange(4),op=rng.randrange(3),hand=rng.randrange(2),passed_level=rng.randrange(2))
@@ -61,9 +64,9 @@ def main():
         run(['java','-Xmx512M','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.VanillaConsumableOracle',mode,path],side+'-'+mode)
     fixtures=list(corpus());inputs=build/'inputs.txt';inputs.write_text(''.join(json.dumps(value,separators=(',',':'))+'\n' for value in fixtures),encoding='utf-8')
     fixture_paths=[inputs];tested_fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+    run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-    binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary,'consumable_fixture',build],'rust');references=[]
     for side,jar in jars.items():
         java(side,side,build);reference=build/f'{side}.txt';matched=base.compare(reference,build/'rust.txt')

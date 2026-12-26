@@ -1,4 +1,5 @@
 use crate::support::common::f32_bits;
+use horizon_world::living_damage::DamageContainer;
 use horizon_world::living_hurt::{HurtState, HurtTag, HurtWorld};
 use horizon_world::{
     food::Difficulty,
@@ -127,9 +128,20 @@ impl HurtWorld for Env<'_> {
         self.event("use-item")?;
         Ok(self.flag("component"))
     }
-    fn apply_blocking(&mut self, _: &mut HurtState<()>, v: f32) -> io::Result<f32> {
+    fn apply_blocking(&mut self, s: &mut HurtState<()>, v: f32) -> io::Result<f32> {
+        Ok(self.apply_blocking_optional(s, v)?.unwrap_or(0.0))
+    }
+    fn apply_blocking_optional(
+        &mut self,
+        _: &mut HurtState<()>,
+        v: f32,
+    ) -> io::Result<Option<f32>> {
         self.event(&format!("blocking {:08x}", f32_bits(v)))?;
-        Ok(single(&self.op["blocked"]))
+        Ok(if self.op["blocked"].is_null() {
+            None
+        } else {
+            Some(single(&self.op["blocked"]))
+        })
     }
     fn helmet_empty(&mut self, _: &mut HurtState<()>) -> io::Result<bool> {
         self.event("helmet")?;
@@ -138,7 +150,12 @@ impl HurtWorld for Env<'_> {
     fn hurt_helmet(&mut self, _: &mut HurtState<()>, v: f32) -> io::Result<()> {
         self.event(&format!("hurt-helmet {:08x}", f32_bits(v)))
     }
-    fn actually_hurt(&mut self, s: &mut HurtState<()>, v: f32) -> io::Result<()> {
+    fn actually_hurt(
+        &mut self,
+        s: &mut HurtState<()>,
+        _: &mut DamageContainer,
+        v: f32,
+    ) -> io::Result<()> {
         self.event(&format!("hurt {:08x} {}", f32_bits(v), state(s)))?;
         self.hit = true;
         self.recorded = v;
@@ -234,6 +251,9 @@ impl PlayerHurtWorld for Env<'_> {
             Difficulty::Normal,
             Difficulty::Hard,
         ][v as usize])
+    }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut HurtState<()>) -> io::Result<bool> {
+        Ok(false)
     }
 }
 impl ServerPlayerHurtWorld for Env<'_> {

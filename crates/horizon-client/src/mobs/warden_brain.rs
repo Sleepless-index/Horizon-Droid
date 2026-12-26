@@ -13,17 +13,64 @@
 //! `RunOne` shuffles with a random of its own, seeded with the brain's
 //! shuffle seed.
 use super::{
-    Mob, MobEvent, MobWorld, Who,
+    Mob, MobEvent, MobWorld, TargetChange, Who,
     brain::Timed,
     goals::Cx,
     path::Path,
     villager_brain::{Slot, Tracker, Visible, WalkTarget, compute_path, reached},
     warden::{self, Pose},
 };
+use crate::health::DamageLevel;
+use crate::sculk::Context;
 use horizon_core::{
-    geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
+    geometry::{Aabb, Axis, Vec3, border::BorderGeometry},
+    random::{EntityRandom, LegacyRandom, RandomSource},
 };
+
+/// `Entity.isAlliedTo`: `source` on `warden`'s team (`Team.isAlliedTo`).
+pub(crate) fn allied(teams: &super::Teams<'_>, warden: u32, source: Option<Who>) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    crate::scoreboard::teams_allied(teams.of(Who::Mob(warden)), teams.of(source))
+}
+/// `WorldBorder.isWithinBounds(BlockPos)`: the block's own x/z, no margin;
+/// no border in this world view counts as within.
+pub fn block_within_border(border: Option<&BorderGeometry>, pos: [i32; 3]) -> bool {
+    border.is_none_or(|b| b.is_within_bounds(f64::from(pos[0]), f64::from(pos[2]), 0.0))
+}
+/// `WorldBorder.isWithinBounds(AABB)`: both corners, the far one pulled in
+/// by `1.0E-5F`; no border in this world view counts as within.
+pub fn box_within_border(border: Option<&BorderGeometry>, bounds: Aabb) -> bool {
+    let Some(border) = border else { return true };
+    let inset = f64::from(1.0e-5_f32);
+    border.is_within_bounds(bounds.min(Axis::X), bounds.min(Axis::Z), 0.0)
+        && border.is_within_bounds(
+            bounds.max(Axis::X) - inset,
+            bounds.max(Axis::Z) - inset,
+            0.0,
+        )
+}
+/// A `GameEvent.Context` as this warden reads it: `canReceiveVibration`
+/// refuses a living source its `canTargetEntity` rejects, allies included.
+/// `source_in_border` is that rejection's border half
+/// (`isWithinBounds` of the source's box), by caller, which holds the
+/// source; a living source with no player or mob actor is an armor stand,
+/// which `canTargetEntity` excludes outright.
+pub fn heard_by(
+    ctx: Context,
+    teams: &super::Teams<'_>,
+    warden: u32,
+    source_in_border: bool,
+) -> Context {
+    Context {
+        targetable: ctx.targetable
+            && source_in_border
+            && !(ctx.living && ctx.source.and_then(|source| source.actor()).is_none())
+            && !allied(teams, warden, ctx.source.and_then(|source| source.actor())),
+        ..ctx
+    }
+}
 
 /// `WardenAi` timings.
 pub const EMERGE_DURATION: i32 = 134;
@@ -172,6 +219,8 @@ enum B {
     Digging(Timed),
     SetRoarTarget(bool),
     TryToSniff(bool),
+    /// A mod's behavior (arismoko/horizon#824), wrapped by `mod_behaviors`.
+    Mod(super::mod_behaviors::ModBehavior),
     RunOne(Box<Gate>),
     Stroll(bool),
     DoNothing(Timed),
@@ -188,6 +237,7 @@ enum B {
 
 #[derive(Clone, Debug)]
 struct Entry {
+    prio: i32,
     act: Act,
     b: B,
 }
@@ -205,16 +255,28 @@ pub struct Brain {
 }
 impl Default for Brain {
     fn default() -> Self {
-        Self::new(0)
+        // No mob id: nothing attaches (a default brain is the empty shell a
+        // warden's state starts from; `init_brain` builds the real one).
+        Self::new("", 0)
     }
 }
 impl Brain {
-    pub fn new(shuffle_seed: i64) -> Self {
+    pub fn new(mob_id: &str, shuffle_seed: i64) -> Self {
+        let mut list = activities(shuffle_seed);
+        // The parts' behaviors join before the sort, so each lands after
+        // vanilla's of its priority (arismoko/horizon#824); the stable sort keeps vanilla's
+        // own order. Nothing joins a type no part attached to, and nothing
+        // is asked or built then.
+        let before = list.len();
+        attach_behaviors(mob_id, &mut list);
+        if list.len() > before {
+            list.sort_by_key(|e| (e.prio, e.act.slot(), e.act.order()));
+        }
         Self {
             mem: Memories::default(),
             sensors: [0; 2],
             activity: Act::Idle,
-            list: activities(shuffle_seed),
+            list,
             shuffle_seed,
         }
     }
@@ -250,6 +312,23 @@ impl Brain {
         self.activity = a;
     }
     /// `WardenAi.updateActivity`: `setActiveActivityToFirstValid`.
+    pub(super) fn will_clear_attack_target(&self) -> bool {
+        self.activity == Act::Fight
+            && self.mem.attack_target.present()
+            && [
+                Act::Emerge,
+                Act::Dig,
+                Act::Roar,
+                Act::Fight,
+                Act::Investigate,
+                Act::Sniff,
+                Act::Idle,
+            ]
+            .into_iter()
+            .find(|&activity| self.requirements_met(activity))
+            .is_some_and(|activity| activity != Act::Fight)
+    }
+
     pub fn update_activity(&mut self) {
         for a in [
             Act::Emerge,
@@ -267,7 +346,7 @@ impl Brain {
         }
     }
     /// `Sensor.randomlyDelayStart` for both sensors, from the warden's random.
-    pub fn delay_sensors(&mut self, random: &mut LegacyRandom) {
+    pub fn delay_sensors(&mut self, random: &mut EntityRandom) {
         for s in &mut self.sensors {
             *s = i64::from(random.next_int_bound(20).unwrap_or(0));
         }
@@ -341,14 +420,14 @@ fn activities(seed: i64) -> Vec<Entry> {
     // A stable sort keeps each activity's own order.
     list.sort_by_key(|(prio, act, _)| (*prio, act.slot(), act.order()));
     list.into_iter()
-        .map(|(_, act, b)| Entry { act, b })
+        .map(|(prio, act, b)| Entry { prio, act, b })
         .collect()
 }
 
 /// What behaviours read and emit during a brain tick.
-pub struct Bx<'a, 'w> {
+pub struct Bx<'a, 'w, 'l> {
     pub w: &'a MobWorld<'w>,
-    pub lr: &'a mut LegacyRandom,
+    pub level: &'a mut DamageLevel<'l>,
     pub events: &'a mut Vec<MobEvent>,
     pub now: i64,
 }
@@ -368,20 +447,20 @@ pub(super) fn mem_ref(m: &Mob) -> Option<&Memories> {
 }
 
 /// `Brain.tick` (from `Warden.customServerAiStep`).
-pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<MobEvent>) {
+pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
     if m.extra.warden.is_none() {
         return;
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w);
+    tick_sensors(m, w, events);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
     let mut list = std::mem::take(&mut st.brain.list);
     let mut cx = Bx {
         w,
-        lr,
+        level,
         events,
         now: w.game_time,
     };
@@ -407,7 +486,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom, events: &mut Vec<M
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     for i in 0..2 {
         let fire = {
             let b = &mut m.extra.warden.as_mut().expect("a warden").brain;
@@ -421,7 +500,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
         };
         if fire {
             if i == 0 {
-                sense_players(m, w);
+                sense_players(m, w, events);
             } else {
                 sense_entities(m, w);
             }
@@ -429,42 +508,46 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
     }
 }
 /// `TargetingConditions.forNonCombat().range(followRange)` (sensors use the
-/// follow range of the mob that scanned last).
+/// follow range of the mob that scanned last), as `Sensor.isEntityTargetable`
+/// applies it: scaled by the target's visibility, except for the body's
+/// current `ATTACK_TARGET`, which ignores invisibility testing.
 fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     let range = m.attrs.follow_range;
+    let current = mem_ref(m).and_then(|mm| mm.attack_target.value()) == Some(who);
     match who {
+        Who::Player if current => m.can_see_player_ignoring_visibility(w, range),
         Who::Player => m.can_see_player(w, range),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
-            s.alive && m.distance_sqr(s.position) <= range.max(2.0).powi(2) && m.sees(w, who)
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
+            s.alive && m.distance_sqr(s.position) <= reach && m.sees(w, who)
         }
     }
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .player
-        .as_ref()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, range, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        true,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, range, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `WardenEntitySensor`: `NearestLivingEntitySensor`, then the nearest
 /// targetable player, else the nearest other targetable entity.
@@ -477,8 +560,9 @@ fn sense_entities(m: &mut Mob, w: &MobWorld) {
             found.push((Who::Mob(o.id), m.distance_sqr(o.position)));
         }
     }
-    if let Some(p) = &w.player
+    if let Some(p) = w.selected_player()
         && p.alive
+        && !p.hidden
         && p.bounds.intersects(area)
     {
         found.push((Who::Player, m.distance_sqr(p.position)));
@@ -488,11 +572,11 @@ fn sense_entities(m: &mut Mob, w: &MobWorld) {
     let attackable = list
         .iter()
         .copied()
-        .find(|&e| e == Who::Player && warden::can_target(w, e))
+        .find(|&e| e == Who::Player && warden::can_target(w, m.id, e))
         .or_else(|| {
             list.iter()
                 .copied()
-                .find(|&e| e != Who::Player && warden::can_target(w, e))
+                .find(|&e| e != Who::Player && warden::can_target(w, m.id, e))
         });
     let mm = mem(m);
     mm.mobs.set_list(list.clone());
@@ -528,9 +612,16 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m)?.visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    // By index, copying each `Who` out, instead of cloning the list (the
+    // visibility cache is filled as it goes); same order, same first match.
+    let n = mem_ref(m)?.visible_mobs.get()?.list.len();
+    for i in 0..n {
+        let who = mem_ref(m)?.visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 
 // ---- Shared warden actions ------------------------------------------------
@@ -548,8 +639,12 @@ pub(super) fn set_dig_cooldown(m: &mut Mob) {
         mm.dig_cooldown.set_ttl((), DIGGING_COOLDOWN);
     }
 }
-/// `WardenAi.setDisturbanceLocation`.
+/// `WardenAi.setDisturbanceLocation`: a disturbance outside the world
+/// border sets no memories.
 pub(super) fn set_disturbance(m: &mut Mob, w: &MobWorld, position: [i32; 3]) {
+    if !block_within_border(w.border, position) {
+        return;
+    }
     if warden::entity_angry_at(m, w).is_some() || mem(m).attack_target.present() {
         return;
     }
@@ -563,10 +658,13 @@ pub(super) fn set_disturbance(m: &mut Mob, w: &MobWorld, position: [i32; 3]) {
     mm.walk_target.clear();
 }
 /// `Warden.setAttackTarget`.
-pub(super) fn set_attack_target(m: &mut Mob, target: Who) {
+pub(super) fn set_attack_target(m: &mut Mob, w: &MobWorld, target: Who) {
+    let TargetChange::Set(target) = w.change_target(m, true, Some(target)) else {
+        return;
+    };
     let mm = mem(m);
     mm.roar_target.clear();
-    mm.attack_target.set(target);
+    mm.attack_target.set_opt(target);
     mm.cant_reach_walk_target_since.clear();
     mm.sonic_boom_cooldown.set_ttl((), 200);
 }
@@ -591,13 +689,59 @@ fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
         _ => false,
     }
 }
+/// `Entity.playSound`: nothing from a silent warden.
 fn sound(m: &Mob, name: &'static str, volume: f32, pitch: f32, events: &mut Vec<MobEvent>) {
-    events.push(MobEvent::Sound(
-        name,
-        [m.position.x, m.position.y, m.position.z],
-        volume,
-        pitch,
-    ));
+    if !m.silent {
+        events.push(MobEvent::Sound(
+            name,
+            [m.position.x, m.position.y, m.position.z],
+            volume,
+            pitch,
+        ));
+    }
+}
+
+// ---- Mod behaviors ------------------------------------------------------
+
+/// The parts' behaviors for this brain (arismoko/horizon#824): each joins the list with its
+/// activity and priority, refused where this brain has no such activity.
+fn attach_behaviors(mob_id: &str, list: &mut Vec<Entry>) {
+    super::mod_behaviors::attach_with(mob_id, |r| {
+        let act = act_of(r.activity)?;
+        list.push(Entry {
+            prio: r.priority,
+            act,
+            b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
+        });
+        Ok(())
+    });
+}
+
+/// This brain's slot for a mod-api activity.
+fn act_of(activity: mod_api::Activity) -> Result<Act, mod_api::BehaviorRefusal> {
+    use mod_api::Activity as A;
+    Ok(match activity {
+        A::Core => Act::Core,
+        A::Idle => Act::Idle,
+        A::Fight => Act::Fight,
+        A::Investigate => Act::Investigate,
+        A::Roar => Act::Roar,
+        A::Sniff => Act::Sniff,
+        A::Emerge => Act::Emerge,
+        A::Dig => Act::Dig,
+        other => return Err(mod_api::BehaviorRefusal::UnknownActivity(other)),
+    })
+}
+
+/// The list's `(prio, activity, is a mod's)` keys, in `Brain.tick`'s start
+/// order — the inspection the goal selector's `entries` gives goals' tests.
+pub fn entry_keys(m: &Mob) -> Option<Vec<(i32, Act, bool)>> {
+    brain(m).map(|b| {
+        b.list
+            .iter()
+            .map(|e| (e.prio, e.act, matches!(e.b, B::Mod(_))))
+            .collect()
+    })
 }
 
 // ---- Behaviours -----------------------------------------------------------
@@ -615,6 +759,7 @@ impl B {
             | B::Roar(t)
             | B::SonicBoom(t) => t.running,
             B::MoveToTargetSink { t, .. } => t.running,
+            B::Mod(e) => e.running(),
             B::RunOne(g) => g.running,
             B::SetWardenLookTarget(r)
             | B::SetRoarTarget(r)
@@ -632,11 +777,12 @@ impl B {
     /// `BehaviorControl.tryStart`.
     fn try_start(&mut self, m: &mut Mob, cx: &mut Bx) -> bool {
         match self {
+            B::Mod(e) => e.try_start(m, cx.w, cx.level.random(), cx.now),
             B::Swim(t) => {
                 if !swim_condition(m) {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 true
             }
             B::SetWardenLookTarget(r) => one(r, || {
@@ -658,7 +804,7 @@ impl B {
                 if !mem(m).look_target.present() {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 true
             }
             B::MoveToTargetSink {
@@ -683,7 +829,7 @@ impl B {
                 let reached = reached(m, cx.w, &walk);
                 if !reached && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
                     *last_target = walk.target.block(cx.w);
-                    t.begin(cx.lr, cx.now);
+                    t.begin(cx.level.random(), cx.now);
                     // start
                     mem(m).path.set_opt(path.clone());
                     m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
@@ -701,13 +847,35 @@ impl B {
                 if !mm.is_emerging.present() || mm.walk_target.present() {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 warden::set_pose(m, Pose::Emerging);
                 sound(m, "entity.warden.emerge", 5.0, 1.0, cx.events);
                 true
             }
-            // ForceUnmount: a warden never rides (Warden.canRide).
-            B::ForceUnmount(_) => false,
+            // ForceUnmount: `Warden.canRide` is false, but `/ride` and a
+            // summon's `Passengers` force it aboard; `unRide` gets it off.
+            B::ForceUnmount(t) => {
+                if m.extra.mount.is_none() {
+                    return false;
+                }
+                t.begin(cx.level.random(), cx.now);
+                cx.events.push(MobEvent::EjectPassengers {
+                    mob: m.id,
+                    from: m.position,
+                });
+                let at = m.extra.mount.and_then(|v| cx.w.seen(v)).map(|v| {
+                    super::riders::dismount_location(
+                        cx.w,
+                        v,
+                        m.width(),
+                        m.height(),
+                        m.yaw,
+                        m.main_arm_left(),
+                    )
+                });
+                super::riders::stop_riding(m, at);
+                true
+            }
             B::Digging(t) => {
                 let mm = mem(m);
                 if mm.attack_target.present() || mm.walk_target.present() {
@@ -717,7 +885,7 @@ impl B {
                 if !(m.on_ground || liquid) {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 if m.on_ground {
                     warden::set_pose(m, Pose::Digging);
                     sound(m, "entity.warden.dig", 5.0, 1.0, cx.events);
@@ -736,7 +904,7 @@ impl B {
                 let Some(target) = warden::entity_angry_at(m, cx.w) else {
                     return false;
                 };
-                if !warden::can_target(cx.w, target) {
+                if !warden::can_target(cx.w, m.id, target) {
                     return false;
                 }
                 let mm = mem(m);
@@ -754,7 +922,7 @@ impl B {
                 }
                 mm.is_sniffing.set(());
                 // UniformInt.of(100, 200).sample(level.getRandom())
-                let cooldown = 100 + cx.lr.next_int_bound(101).unwrap_or(0);
+                let cooldown = 100 + cx.level.random().next_int_bound(101).unwrap_or(0);
                 let mm = mem(m);
                 mm.sniff_cooldown.set_ttl((), i64::from(cooldown));
                 mm.walk_target.clear();
@@ -798,7 +966,7 @@ impl B {
                 true
             }),
             B::DoNothing(t) => {
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 true
             }
             B::GoToDisturbance(r) => one(r, || {
@@ -812,8 +980,8 @@ impl B {
                 // Vec3i.closerThan(body.blockPosition(), 2)
                 if dist_sqr(p, block_of(m.position)) >= 4 {
                     // GoToTargetLocation.getNearbyPos: the level random.
-                    let dx = cx.lr.next_int_bound(3).unwrap_or(0) - 1;
-                    let dz = cx.lr.next_int_bound(3).unwrap_or(0) - 1;
+                    let dx = cx.level.random().next_int_bound(3).unwrap_or(0) - 1;
+                    let dz = cx.level.random().next_int_bound(3).unwrap_or(0) - 1;
                     let near = [p[0] + dx, p[1], p[2] + dz];
                     let mm = mem(m);
                     mm.look_target.set(Tracker::Block(near));
@@ -833,7 +1001,7 @@ impl B {
                 {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 sound(m, "entity.warden.sniff", 5.0, 1.0, cx.events);
                 true
             }
@@ -845,7 +1013,7 @@ impl B {
                 let Some(target) = mm.roar_target.value() else {
                     return false;
                 };
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 let mm = mem(m);
                 mm.roar_sound_delay.set_ttl((), ROAR_SOUND_DELAY);
                 mm.walk_target.clear();
@@ -864,17 +1032,20 @@ impl B {
                     return false;
                 };
                 let alive = cx.w.target_info(target).is_some_and(|t| t.alive);
-                let can = warden::can_target(cx.w, target);
-                let angry = warden::anger_level(m).is_angry();
+                let can = warden::can_target(cx.w, m.id, target);
+                // `WardenAi`'s stop condition asks `getAngerLevel()`.
+                let angry = warden::anger_level_in(m, cx.w).is_angry();
                 if can && alive && angry {
                     return true;
                 }
-                // WardenAi.onTargetInvalid
-                if !can && let Some(st) = m.extra.warden.as_mut() {
-                    st.anger.clear(target);
+                if let TargetChange::Set(replacement) = cx.w.change_target(m, true, None) {
+                    // WardenAi.onTargetInvalid
+                    if !can && let Some(st) = m.extra.warden.as_mut() {
+                        st.anger.clear(target);
+                    }
+                    set_dig_cooldown(m);
+                    mem(m).attack_target.set_opt(replacement);
                 }
-                set_dig_cooldown(m);
-                mem(m).attack_target.clear();
                 true
             }),
             B::SetEntityLookTarget(r) => one(r, || {
@@ -902,7 +1073,7 @@ impl B {
                 let in_reach = mem(m).visible_mobs.present()
                     && visible_contains(m, w, target)
                     && w.target_info(target)
-                        .is_some_and(|t| m.within_melee_range(&t));
+                        .is_some_and(|t| m.within_melee_range(w, &t));
                 let mm = mem(m);
                 if in_reach {
                     mm.walk_target.clear();
@@ -930,7 +1101,7 @@ impl B {
                 if !close {
                     return false;
                 }
-                t.begin(cx.lr, cx.now);
+                t.begin(cx.level.random(), cx.now);
                 let mm = mem(m);
                 mm.attack_cooling_down
                     .set_ttl(true, i64::from(SONIC_DURATION));
@@ -957,12 +1128,12 @@ impl B {
                 let Some(info) = w.target_info(target) else {
                     return false;
                 };
-                if !(m.within_melee_range(&info) && visible_contains(m, w, target)) {
+                if !(m.within_melee_range(w, &info) && visible_contains(m, w, target)) {
                     return false;
                 }
                 mem(m).look_target.set(Tracker::Entity(target, true));
-                m.swing();
-                warden::do_hurt_target(m, target, w, cx.lr, cx.events);
+                m.swing_for_attack(false);
+                warden::do_hurt_target(m, target, w, cx.level, cx.events);
                 mem(m)
                     .attack_cooling_down
                     .set_ttl(true, MELEE_ATTACK_COOLDOWN);
@@ -975,6 +1146,7 @@ impl B {
     fn tick_or_stop(&mut self, m: &mut Mob, cx: &mut Bx) {
         let now = cx.now;
         match self {
+            B::Mod(e) => e.tick_or_stop(m, cx.w, cx.now),
             B::Swim(t) => {
                 if now > t.end || !swim_condition(m) {
                     self.do_stop(m, cx);
@@ -1007,18 +1179,19 @@ impl B {
                         !m.ai.nav.is_done()
                             && !reached(m, cx.w, &walk)
                             && !matches!(walk.target, Tracker::Entity(Who::Player, _)
-                                if cx.w.player.as_ref().is_some_and(|p| p.spectator))
+                                if cx.w.selected_player().is_some_and(|p| p.spectator))
                     });
                 if now > t.end || !still {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
@@ -1036,11 +1209,8 @@ impl B {
                     self.do_stop(m, cx);
                 }
             }
-            B::ForceUnmount(t) => {
-                if now > t.end {
-                    self.do_stop(m, cx);
-                }
-            }
+            // canStillUse is false: it stops in the tick it starts.
+            B::ForceUnmount(_) => self.do_stop(m, cx),
             B::Digging(t) => {
                 if now > t.end || m.removed {
                     self.do_stop(m, cx);
@@ -1088,6 +1258,7 @@ impl B {
     /// `BehaviorControl.doStop`.
     fn do_stop(&mut self, m: &mut Mob, cx: &mut Bx) {
         match self {
+            B::Mod(e) => e.do_stop(m, cx.w),
             B::Swim(t) | B::ForceUnmount(t) | B::DoNothing(t) => t.running = false,
             B::LookAtTargetSink(t) => {
                 t.running = false;
@@ -1101,7 +1272,7 @@ impl B {
                     && !reached(m, cx.w, &walk)
                     && m.ai.nav.stuck
                 {
-                    *cooldown = cx.lr.next_int_bound(40).unwrap_or(0);
+                    *cooldown = cx.level.random().next_int_bound(40).unwrap_or(0);
                 }
                 m.nav_stop();
                 let mm = mem(m);
@@ -1135,7 +1306,7 @@ impl B {
                 mem(m).is_sniffing.clear();
                 let w = cx.w;
                 if let Some(entity) = mem(m).nearest_attackable.value()
-                    && warden::can_target(w, entity)
+                    && warden::can_target(w, m.id, entity)
                     && let Some(info) = w.target_info(entity)
                 {
                     if closer_than(m, info.position, 6.0, 20.0) {
@@ -1152,7 +1323,7 @@ impl B {
                     warden::set_pose(m, Pose::Standing);
                 }
                 if let Some(target) = mem(m).roar_target.value() {
-                    set_attack_target(m, target);
+                    set_attack_target(m, cx.w, target);
                 }
                 mem(m).roar_target.clear();
             }
@@ -1185,15 +1356,15 @@ fn one(running: &mut bool, f: impl FnOnce() -> bool) -> bool {
 }
 /// `Swim`: deeper than the jump threshold, or in lava.
 fn swim_condition(m: &Mob) -> bool {
-    m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
+    m.floats()
 }
 /// The `Cx` the mob library's attacks take.
-pub(super) fn cx<'a, 'w>(
+pub(super) fn cx<'a, 'w, 'l>(
     w: &'a MobWorld<'w>,
-    lr: &'a mut LegacyRandom,
+    level: &'a mut DamageLevel<'l>,
     events: &'a mut Vec<MobEvent>,
-) -> Cx<'a, 'w> {
-    Cx { w, lr, events }
+) -> Cx<'a, 'w, 'l> {
+    Cx { w, level, events }
 }
 
 // ---- Printing ---------------------------------------------------------------
@@ -1306,3 +1477,9 @@ pub fn describe(m: &Mob) -> Option<(String, String)> {
     out.sort();
     Some((acts.join("|"), out.join(" ")))
 }
+
+#[cfg(test)]
+mod warden_owned_memory_tests;
+
+#[cfg(test)]
+mod tests;

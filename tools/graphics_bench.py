@@ -60,8 +60,6 @@ def vscreen_env():
             env[k] = v
     env.pop("DISPLAY", None)
     # lab.game_env: no sound on the machine's speakers, and scratch folders instead of the player's.
-    # Benchmark games do not reach the telemetry server (docs/telemetry.md).
-    env["HORIZON_TELEMETRY_URL"] = "off"
     return env
 
 
@@ -79,6 +77,11 @@ class Game:
         if check and "error" in reply:
             raise RuntimeError(f"{' '.join(map(str, words))}: {reply} {out.stderr.strip()}")
         return reply
+
+
+def format_timing(summary, group, decimals, *, suffix=""):
+    value = (summary.get(group) or {}).get("avg_ms")
+    return "n/a" if value is None else f"{value:.{decimals}f}{suffix}"
 
 
 def run_distance(args, ctl, env, cwd, distance):
@@ -112,8 +115,8 @@ def run_distance(args, ctl, env, cwd, distance):
                 f"  rd {distance:>2} {name:<9} {summary.get('avg_fps', 0):7.1f} fps"
                 f"  1% low {summary.get('low_1pct_fps', 0):7.1f}"
                 f"  p99 {summary.get('p99_ms', 0):6.2f} ms"
-                f"  cpu {((summary.get('cpu') or {}).get('avg_ms') or 0):6.2f} ms"
-                f"  gpu {((summary.get('gpu') or {}).get('avg_ms') or 0):6.2f} ms"
+                f"  cpu {format_timing(summary, 'cpu', 2, suffix=' ms'):>9}"
+                f"  gpu {format_timing(summary, 'gpu', 2, suffix=' ms'):>9}"
                 + "  [" + " ".join(f"{k} {v:.2f}" for k, v in (summary.get("phases_avg_ms") or {}).items()) + "]"
                 + "  slow [" + " ".join(f"{k} {v:.1f}" for k, v in (summary.get("slow_phases_avg_ms") or {}).items()) + "]",
                 flush=True,
@@ -140,15 +143,21 @@ def compare(before, after):
     cell = lambda x, y, f: f"{f(x)} → {f(y)}"
     for rd, scenes in a["distances"].items():
         for name, old in scenes.items():
-            new = b["distances"].get(rd, {}).get(name)
-            if name == "renderer" or not new:
+            if name == "renderer":
                 continue
-            ms = lambda v, k: (v.get(k) or {}).get("avg_ms") or 0
+            new = b["distances"].get(rd, {}).get(name)
+            if new is None:
+                # Measured in the baseline but absent from the new run: the
+                # benchmark stopped covering this scene. Show it instead of
+                # silently dropping the row and presenting a complete-looking
+                # table.
+                print(f"| {rd} | {name} | missing in {after} | | | | |")
+                continue
             print(f"| {rd} | {name} | {cell(old['avg_fps'], new['avg_fps'], lambda v: f'{v:.0f}')} "
                   f"| {cell(old['low_1pct_fps'], new['low_1pct_fps'], lambda v: f'{v:.1f}')} "
                   f"| {cell(old['p99_ms'], new['p99_ms'], lambda v: f'{v:.0f}')} "
-                  f"| {cell(ms(old, 'cpu'), ms(new, 'cpu'), lambda v: f'{v:.1f}')} "
-                  f"| {cell(ms(old, 'gpu'), ms(new, 'gpu'), lambda v: f'{v:.2f}')} |")
+                  f"| {cell(old, new, lambda v: format_timing(v, 'cpu', 1))} "
+                  f"| {cell(old, new, lambda v: format_timing(v, 'gpu', 2))} |")
 
 
 def main():
@@ -168,9 +177,9 @@ def main():
     if args.compare:
         compare(*args.compare)
         return
-    ctl = Path(args.build).resolve() / "horizon-ctl"
+    ctl = lab.binary(Path(args.build).resolve(), "horizon-ctl")
     if not ctl.exists():
-        sys.exit(f"{ctl} missing: cargo build --release -p horizon-client --bins")
+        sys.exit(f"{ctl} missing: cargo build --release -p horizon-game -p horizon-ctl --bins")
     cwd = ROOT / ".local/graphics-bench"
     shutil.rmtree(cwd / "saves" / WORLD, ignore_errors=True)
     cwd.mkdir(parents=True, exist_ok=True)

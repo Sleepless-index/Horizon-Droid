@@ -67,7 +67,7 @@ fn effects(c: &Value, w: i32) -> Vec<GuiDraw> {
             EffectIcon {
                 id: id.to_owned(),
                 beneficial: def.category == brewing::Category::Beneficial,
-                color: def.color as i32,
+                sort_order: def.sort_order,
                 ambient: e["ambient"].as_bool().unwrap_or(false),
                 duration: e["duration"].as_i64().unwrap_or(0) as i32,
                 show_icon: e["icon"].as_bool().unwrap_or(true),
@@ -101,7 +101,7 @@ fn title(c: &Value, w: i32, h: i32, atlas: &HudAtlas) -> Vec<GuiDraw> {
     }
     let partial = float(c, "partial", 0.0);
     let bg = background(c);
-    let mut out = t.overlay_message(w, h, 39, partial, &atlas.font, bg);
+    let mut out = t.overlay_message(w, h, partial, &atlas.font, bg);
     out.extend(t.title(w, h, partial, &atlas.font, bg));
     out
 }
@@ -129,7 +129,7 @@ fn selected(c: &Value, w: i32, h: i32, atlas: &HudAtlas) -> Vec<GuiDraw> {
     }
     let mode = c["gameMode"].as_str().unwrap_or("survival");
     let can_hurt = mode == "survival" || mode == "adventure";
-    highlight.draw(w, h, 39, can_hurt, &atlas.font, background(c))
+    highlight.draw(w, h, can_hurt, &atlas.font, background(c))
 }
 
 fn boss(c: &Value, w: i32, h: i32, atlas: &HudAtlas) -> Vec<GuiDraw> {
@@ -144,7 +144,7 @@ fn boss(c: &Value, w: i32, h: i32, atlas: &HudAtlas) -> Vec<GuiDraw> {
             overlay: b["overlay"].as_u64().unwrap_or(0) as usize,
         })
         .collect();
-    hud_overlays::boss_overlay(w, h, &bars, &atlas.font)
+    hud_overlays::boss_overlay(w, h, &bars, &atlas.font, |_, _| true)
 }
 
 /// A `NumberFormat` from the case: null, `{type: blank}`, `{type: fixed,
@@ -227,6 +227,8 @@ fn decor(c: &Value, atlas: &HudAtlas) -> Vec<GuiDraw> {
     let d = ItemDecorations {
         count: count as u32,
         count_text: c["countText"].as_str().map(str::to_owned),
+        count_color: None,
+        shrink_wide_count: false,
         bar: hud_overlays::damage_bar(int(c, "damage", 0), max_damage),
         cooldown,
     };
@@ -283,10 +285,22 @@ fn overlays(c: &Value, w: i32, h: i32, state: &mut serde_json::Map<String, Value
             c["portal"][0].as_f64().unwrap_or(0.0) as f32,
             c["portal"][1].as_f64().unwrap_or(0.0) as f32,
         ],
+        // The portal model's particle sprite: a pack may select another
+        // (`portalSprite`), else the vanilla pack's.
+        portal_sprite: c["portalSprite"]
+            .as_str()
+            .unwrap_or("block/nether_portal")
+            .to_owned(),
         nausea: float(c, "nausea", 0.0),
         screen_effect_scale: float(c, "screenEffectScale", 1.0),
     };
     let mut scope = float(c, "scopeScale", 0.5);
+    hud_overlays::update_scope_scale(
+        &mut scope,
+        inputs.first_person,
+        inputs.scoping,
+        inputs.game_time_delta,
+    );
     let mut out = hud_overlays::camera_overlays(w, h, &inputs, &mut scope);
     out.extend(hud_overlays::sleep_overlay(w, h, int(c, "sleepTimer", 0)));
     state.insert("scopeScale".into(), serde_json::json!(scope));

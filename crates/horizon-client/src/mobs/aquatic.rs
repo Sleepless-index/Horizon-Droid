@@ -2,7 +2,7 @@
 //! tropical fish and pufferfish (`AbstractFish`, puffing), and dolphins
 //! (breathing, smooth swimming).
 use super::{
-    Mob, MobEvent, MobWorld, Species,
+    Damage, Mob, MobEvent, MobWorld, Species, Who,
     anim::{Poses, State},
     control::MoveKind,
     goals::{
@@ -12,9 +12,12 @@ use super::{
     nav::NavKind,
 };
 use crate::blocks::Fluid;
+use crate::health::DamageLevel;
+use crate::join_seq::JoinList;
 use crate::particles::ParticleType;
 use horizon_core::geometry::trig::Mth;
 use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_world::move_gate::MoveGate;
 use std::f32::consts::PI;
 
 // Squid animation slots in AnimState.v.
@@ -64,16 +67,18 @@ pub fn spawn_ink(m: &mut Mob) {
         let dir = rotate(Vec3::new(x, -1.0, z));
         let d = dir.scale(f64::from(offset_scale + m.random.next_float() * 2.0));
         // ServerLevel.sendParticles with a count of 0 and speed 0.1: one
-        // particle moving at the float offset times the float speed.
-        let speed = f64::from(0.1f32);
-        m.outbox.push(MobEvent::ParticleAt {
+        // particle moving at the float offset times the float speed, sent to
+        // the players within 32 blocks.
+        m.outbox.push(MobEvent::LevelParticles {
             kind,
             at: [pos.x, pos.y + 0.5, pos.z],
-            velocity: [
-                speed * f64::from(d.x as f32),
-                speed * f64::from(d.y as f32),
-                speed * f64::from(d.z as f32),
+            spread: [
+                f64::from(d.x as f32),
+                f64::from(d.y as f32),
+                f64::from(d.z as f32),
             ],
+            speed: f64::from(0.1f32),
+            count: 0,
         });
     }
 }
@@ -159,6 +164,8 @@ pub fn register(m: &mut Mob) {
             m.ai.nav.kind = NavKind::Water { breach: false };
         }
         S::Dolphin => {
+            // `Dolphin`'s `moistness` field starts full.
+            m.extra.counter = 2400;
             let g = &mut m.ai.goals;
             g.add(0, BreathAir);
             g.add(0, TryFindWater::default());
@@ -168,7 +175,9 @@ pub fn register(m: &mut Mob) {
             g.add(4, RandomLookAround::default());
             g.add(5, LookAtPlayer::new(6.0));
             g.add(5, super::dolphin::Jump::new(10));
-            g.add(6, MeleeAttack::new(1.2, true));
+            g.add(6, MeleeAttack::new(f64::from(1.2_f32), true));
+            g.add(7, super::dolphin::MoveToItem::default());
+            g.add(8, super::dolphin::PlayWithItems);
             g.add(8, super::dolphin::FollowPlayerRidden::new(false));
             g.add(8, super::dolphin::FollowPlayerRidden::new(true));
             // `Dolphin.registerGoals`: AvoidEntityGoal(Guardian.class, 8, 1, 1).
@@ -210,31 +219,44 @@ pub fn tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
     let puff = m.extra.size;
     if m.extra.counter > 0 {
         if puff == 0 {
-            m.sound("entity.puffer_fish.blow_up", events);
+            m.voice("entity.puffer_fish.blow_up", events);
             m.extra.size = 1;
         } else if m.extra.counter > 40 && puff == 1 {
-            m.sound("entity.puffer_fish.blow_up", events);
+            m.voice("entity.puffer_fish.blow_up", events);
             m.extra.size = 2;
         }
         m.extra.counter += 1;
     } else if puff != 0 {
         if m.extra.counter2 > 60 && puff == 2 {
-            m.sound("entity.puffer_fish.blow_out", events);
+            m.voice("entity.puffer_fish.blow_out", events);
             m.extra.size = 1;
         } else if m.extra.counter2 > 100 && puff == 1 {
-            m.sound("entity.puffer_fish.blow_out", events);
+            m.voice("entity.puffer_fish.blow_out", events);
             m.extra.size = 0;
         }
         m.extra.counter2 += 1;
     }
 }
 /// Pufferfish.getScale by puff state (the dimensions scale with it).
+/// `Salmon.Variant.boundingBoxScale`: SMALL 0.5, MEDIUM 1.0, LARGE 1.5.
+pub fn salmon_scale(variant: u8) -> f32 {
+    match variant {
+        0 => 0.5,
+        2 => 1.5,
+        _ => 1.0,
+    }
+}
 pub fn puff_scale(state: i32) -> f64 {
     match state {
         0 => 0.5,
         1 => 0.7,
         _ => 1.0,
     }
+}
+/// `Bucketable.fromBucket` of a fish or an axolotl; a tadpole's is always true
+/// (`Tadpole.setFromBucket` does nothing).
+pub fn from_bucket(m: &Mob) -> bool {
+    m.extra.from_bucket || m.species() == Species::Tadpole
 }
 /// `Tadpole.setAgeLockedData`: a golden dandelion flips the lock, puts the
 /// age back to 0 and starts the particle timer (40 ticks).
@@ -243,8 +265,79 @@ pub fn set_age_locked_data(m: &mut Mob) {
     m.extra.age = 0;
     m.extra.age_lock_particle_timer = 40;
 }
+/// Species aiStep additions when serverAiStep is skipped by NoAI.
+pub(super) fn no_ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if m.species() == Species::Pufferfish {
+        // Pufferfish.aiStep's mob contacts run even when serverAiStep is skipped.
+        sting_touching_mobs(m, w, events);
+    }
+    if matches!(m.species(), Species::Squid | Species::GlowSquid) {
+        // Squid.aiStep runs outside serverAiStep: tentacle cycle, rotation
+        // and sinking velocity on land update even when NoAI skips server AI.
+        squid_ai_step(m);
+    }
+    if m.species() == Species::GlowSquid {
+        glow_squid_dark_tick(m);
+    }
+    if m.species() == Species::Tadpole {
+        // Tadpole.aiStep ages it outside serverAiStep too.
+        grow_up(m, events);
+        super::ai::make_age_locked_particle(m, events);
+    }
+}
+/// `Tadpole.aiStep`: growing up into a frog after 24000 ticks.
+fn grow_up(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    if !m.extra.age_locked {
+        m.extra.age += 1;
+        if m.extra.age >= 24_000 && !m.removed {
+            m.removed = true;
+            // Tadpole.ageUp: playSound at its feet, volume 0.15 (not
+            // when silent: Entity.playSound).
+            if !m.silent {
+                let at = [m.position.x, m.position.y, m.position.z];
+                events.push(MobEvent::Sound("entity.tadpole.grow_up", at, 0.15, 1.0));
+            }
+            // `ConversionParams.single(this, false, false)`; the game
+            // finalizes the frog and keeps it persistent.
+            events.push(MobEvent::Convert {
+                from: Box::new(m.clone()),
+                kind: "minecraft:frog",
+                params: super::conversion::Params {
+                    keep_equipment: false,
+                    preserve_can_pick_up_loot: false,
+                },
+                after: super::conversion::After::Finalize,
+            });
+        }
+    }
+}
+/// `AbstractFish.aiStep`: flops out-of-water fish and tadpoles before
+/// `super.aiStep()` (so before `travel()`), including when `NoAI` skips
+/// `serverAiStep` and `travel`.
+pub(super) fn pre_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    use Species as S;
+    let flop = match m.species() {
+        S::Cod => "entity.cod.flop",
+        S::Salmon => "entity.salmon.flop",
+        S::TropicalFish => "entity.tropical_fish.flop",
+        S::Pufferfish => "entity.puffer_fish.flop",
+        S::Tadpole => "entity.tadpole.flop",
+        _ => return,
+    };
+    if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
+        let (a, b) = (m.random.next_float(), m.random.next_float());
+        m.velocity = Vec3::new(
+            m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
+            m.velocity.y + f64::from(0.4_f32),
+            m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
+        );
+        m.on_ground = false;
+        m.needs_sync = true;
+        m.voice(flop, events);
+    }
+}
 /// Species aiStep additions.
-pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+pub fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
     use Species as S;
     match m.species() {
         S::Squid => squid_ai_step(m),
@@ -253,82 +346,12 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             glow_squid_ai_step(m, events);
         }
         S::Tadpole => {
-            // Tadpole.aiStep: growing up into a frog after 24000 ticks.
-            if m.extra.age >= 0 && !m.extra.age_locked {
-                m.extra.age += 1;
-                if m.extra.age >= 24_000 && !m.removed {
-                    m.removed = true;
-                    // Tadpole.ageUp: playSound at its feet, volume 0.15 (not
-                    // when silent: Entity.playSound).
-                    if !m.silent {
-                        let at = [m.position.x, m.position.y, m.position.z];
-                        events.push(MobEvent::Sound("entity.tadpole.grow_up", at, 0.15, 1.0));
-                    }
-                    // `ConversionParams.single(this, false, false)`; the game
-                    // finalizes the frog and keeps it persistent.
-                    events.push(MobEvent::Convert {
-                        from: Box::new(m.clone()),
-                        kind: "minecraft:frog",
-                        params: super::conversion::Params {
-                            keep_equipment: false,
-                            preserve_can_pick_up_loot: false,
-                        },
-                    });
-                }
-            }
-            if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
-                let (a, b) = (m.random.next_float(), m.random.next_float());
-                m.velocity = Vec3::new(
-                    m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
-                    m.velocity.y + 0.4,
-                    m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
-                );
-                m.on_ground = false;
-                m.sound("entity.tadpole.flop", events);
-            }
+            grow_up(m, events);
             // Tadpole.aiStep: the age lock's particles, after the age.
             super::ai::make_age_locked_particle(m, events);
         }
-        S::Cod | S::Salmon | S::TropicalFish | S::Pufferfish => {
-            // AbstractFish.aiStep flops on land (applied before travel next tick).
-            if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
-                let (a, b) = (m.random.next_float(), m.random.next_float());
-                m.velocity = Vec3::new(
-                    m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
-                    m.velocity.y + 0.4,
-                    m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
-                );
-                m.on_ground = false;
-                let flop = match m.species() {
-                    S::Cod => "entity.cod.flop",
-                    S::Salmon => "entity.salmon.flop",
-                    S::TropicalFish => "entity.tropical_fish.flop",
-                    _ => "entity.puffer_fish.flop",
-                };
-                m.sound(flop, events);
-            }
-            if m.species() == S::Pufferfish && m.alive() && m.extra.size > 0 {
-                // Pufferfish.playerTouch / touch: sting with poison.
-                if let Some(p) = &w.player
-                    && p.alive
-                    && !p.creative
-                    && m.bounds()
-                        .inflate(Vec3::new(0.3, 0.3, 0.3))
-                        .intersects(p.bounds)
-                    && m.ai.no_action_time % 10 == 0
-                {
-                    let amount = 1.0 + m.extra.size as f32;
-                    // Only when the sting hurt the player.
-                    events.push(MobEvent::AttackPlayerWithEffect {
-                        amount,
-                        from: [m.position.x, m.position.y, m.position.z],
-                        effect: "minecraft:poison",
-                        ticks: 60 * m.extra.size,
-                        amplifier: 0,
-                    });
-                    m.sound("entity.puffer_fish.sting", events);
-                }
-            }
+        S::Pufferfish => {
+            sting_touching_mobs(m, w, events);
         }
         S::Dolphin => {
             // Dolphin.tick: moisture out of water, hop on land.
@@ -337,7 +360,9 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             } else {
                 m.extra.counter -= 1;
                 if m.extra.counter <= 0 {
-                    m.damage(1.0, super::Damage::of(super::DamageKind::Drown));
+                    // `Dolphin.tick` hurts with `damageSources().dryOut()`: the
+                    // death message names dehydration, not drowning.
+                    m.damage(level, 1.0, super::Damage::of(super::DamageKind::DryOut));
                 }
                 if m.on_ground {
                     let (a, b) = (m.random.next_float(), m.random.next_float());
@@ -350,16 +375,71 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                     m.on_ground = false;
                 }
             }
-            // LivingEntity air: dolphins drown underwater and refill instantly in air.
-            if !m.fluids.eye_in_water {
-                m.air = 4800;
-            }
         }
         _ => {}
     }
 }
+
+/// `EntityTypeTags.NOT_SCARY_FOR_PUFFERFISH`: the mobs a pufferfish leaves
+/// alone, its own kind and the water mobs it shares a tank with.
+pub fn not_scary_for_pufferfish(s: Species) -> bool {
+    matches!(
+        s,
+        Species::Cod
+            | Species::Salmon
+            | Species::TropicalFish
+            | Species::Pufferfish
+            | Species::Squid
+            | Species::GlowSquid
+            | Species::Dolphin
+            | Species::Turtle
+            | Species::Guardian
+            | Species::ElderGuardian
+            | Species::Tadpole
+            | Species::Nautilus
+            | Species::ZombieNautilus
+            | Species::SulfurCube
+    )
+}
+
+/// `Pufferfish.aiStep` after `AbstractFish.aiStep`: a puffed pufferfish stings
+/// every mob that touches it, not only the player. The query is `Mob.class`
+/// in its own box inflated by 0.3, filtered by `TARGETING_CONDITIONS` (alive
+/// and not `#not_scary_for_pufferfish`; invisibility and line of sight are
+/// not tested), and each one takes `Pufferfish.touch`: `doTeamsAllowDamage`,
+/// then a `mobAttack` hit for `getPuffState() + 1`. The poison and the sting
+/// sound follow a hit that landed, which only the game layer knows.
+pub(super) fn sting_touching_mobs(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if !m.alive() || m.extra.size <= 0 {
+        return;
+    }
+    let area = m.bounds().inflate(Vec3::new(0.3, 0.3, 0.3));
+    let own = w.teams.of(Who::Mob(m.id));
+    let from = [m.position.x, m.position.y, m.position.z];
+    let mob_id = m.id;
+    let size = m.extra.size;
+    let amount = 1.0 + size as f32;
+    let poison_ticks = 60 * size;
+    for o in w.others_near(area) {
+        if o.id != mob_id
+            && o.alive
+            && !not_scary_for_pufferfish(o.species)
+            && o.bounds.intersects(area)
+            && crate::scoreboard::teams_allow_damage(own, w.teams.of(Who::Mob(o.id)))
+        {
+            events.push(MobEvent::PufferfishSting {
+                mob: mob_id,
+                target: o.id,
+                amount,
+                source: Damage::mob(mob_id, from),
+                poison_ticks,
+            });
+        }
+    }
+}
+
 /// Squid.aiStep: tentacle cycle, propulsion and body rotation.
-fn squid_ai_step(m: &mut Mob) {
+pub fn squid_ai_step(m: &mut Mob) {
     squid_step(m, false);
 }
 
@@ -393,16 +473,22 @@ pub fn hurt_server(m: &mut Mob) {
     set_dark_ticks(m, 100);
 }
 
+/// `GlowSquid.aiStep`: its positive dark timer runs after the parent step,
+/// including when NoAI skips server AI. This upkeep consumes no random draws.
+pub(super) fn glow_squid_dark_tick(m: &mut Mob) {
+    let ticks = dark_ticks(m);
+    if ticks > 0 {
+        set_dark_ticks(m, ticks - 1);
+    }
+}
+
 /// `GlowSquid.aiStep` after `super.aiStep()`: the dark timer counts down, and
 /// a `glow` particle appears at `getRandomX(0.6)`, `getRandomY()`,
 /// `getRandomZ(0.6)` (drawn in that order). A window that simulates the world
 /// and a client of a server both draw it, so the server's own `ai_step` pushes
 /// the event as well (as the nautilus bubbles do).
 fn glow_squid_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    let ticks = dark_ticks(m);
-    if ticks > 0 {
-        set_dark_ticks(m, ticks - 1);
-    }
+    glow_squid_dark_tick(m);
     let (w, h) = (f64::from(m.width()), f64::from(m.height()));
     let r = &mut m.random;
     let x = m.position.x + w * ((2.0 * r.next_double() - 1.0) * 0.6);
@@ -491,26 +577,41 @@ fn squid_step(m: &mut Mob, client: bool) {
     } else {
         v[TENTACLE_ANGLE] = v[TENTACLE_MOVEMENT].msin().abs() * PI * 0.25;
         if !client {
-            let yd = m.velocity.y - m.kind.gravity;
-            m.velocity = Vec3::new(0.0, yd * 0.98, 0.0);
+            let yd = if let Some(effect) = m
+                .extra
+                .effects
+                .iter()
+                .find(|e| e.id == "minecraft:levitation" || e.id == "levitation")
+            {
+                0.05 * f64::from(effect.amplifier + 1)
+            } else {
+                m.velocity.y - m.gravity()
+            };
+            m.velocity = Vec3::new(0.0, yd * f64::from(0.98_f32), 0.0);
         }
         let v = &mut m.anim.v;
         v[X_BODY_ROT] += (-90.0 - v[X_BODY_ROT]) * 0.02;
     }
 }
 /// Species travel overrides. Returns true when handled.
-pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
+pub fn travel(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    input: Vec3,
+    events: &mut Vec<MobEvent>,
+) -> bool {
     use Species as S;
     match m.species() {
         // Squid.travel: move by the current velocity only.
         S::Squid | S::GlowSquid => {
-            m.do_move(w, events);
+            m.do_move(w, level, events, &mut MoveGate::new());
             true
         }
         // Axolotl.travelInWater: no fish sinking or generic water gravity.
         S::Axolotl if m.fluids.in_water => {
             m.move_relative(m.ai.speed, input);
-            m.do_move(w, events);
+            m.do_move(w, level, events, &mut MoveGate::new());
             m.velocity = Vec3::new(m.velocity.x * 0.9, m.velocity.y * 0.9, m.velocity.z * 0.9);
             true
         }
@@ -524,7 +625,7 @@ pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>
                 0.01
             };
             m.move_relative(speed, input);
-            m.do_move(w, events);
+            m.do_move(w, level, events, &mut MoveGate::new());
             m.velocity = Vec3::new(m.velocity.x * 0.9, m.velocity.y * 0.9, m.velocity.z * 0.9);
             if m.ai.target.is_none() {
                 // `Vec3.add(0.0, -0.005, 0.0)`: adding 0.0 turns a -0.0 into 0.0.
@@ -654,6 +755,21 @@ impl Goal for SquidFlee {
         }
     }
 }
+/// `AbstractFish.removeWhenFarAway` and `Axolotl.removeWhenFarAway`: a fish or
+/// an axolotl with a custom name is never removed for distance, and one let out
+/// of a bucket is persistent before it (`isPersistenceRequired`).
+pub fn named_keeps_it(m: &Mob) -> bool {
+    m.custom_name.is_some()
+        && matches!(
+            m.species(),
+            Species::Cod
+                | Species::Salmon
+                | Species::TropicalFish
+                | Species::Pufferfish
+                | Species::Tadpole
+                | Species::Axolotl
+        )
+}
 /// `AbstractSchoolingFish`: cod, salmon and tropical fish.
 fn schooling(s: Species) -> bool {
     matches!(s, Species::Cod | Species::Salmon | Species::TropicalFish)
@@ -673,18 +789,32 @@ fn can_be_followed(s: Species, followers: i32) -> bool {
 }
 /// `startFollowing` on a recruit, applied after the recruiter's tick. A fish
 /// another leader took this tick (its snapshot was older) stays with it.
-pub fn start_following(mobs: &mut [Mob], fish: u32, leader: u32) {
-    let alive = |mobs: &[Mob], id: u32| mobs.iter().any(|m| m.id == id && m.alive() && !m.removed);
-    let Some(current) = mobs.iter().find(|m| m.id == fish).map(|m| m.extra.leader) else {
+pub fn start_following(mobs: &mut JoinList<Mob>, fish: u32, leader: u32) {
+    start_following_slots(mobs, fish, leader);
+}
+pub fn start_following_slots<L: super::mob_slot::MobSlots + ?Sized>(
+    mobs: &mut L,
+    fish: u32,
+    leader: u32,
+) {
+    let alive = |mobs: &L, id: u32| {
+        mobs.iter_mobs()
+            .any(|m| m.id == id && m.alive() && !m.removed)
+    };
+    let Some(current) = mobs
+        .iter_mobs()
+        .find(|m| m.id == fish)
+        .map(|m| m.extra.leader)
+    else {
         return;
     };
     if current.is_some_and(|l| alive(mobs, l)) {
         return;
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == fish) {
+    if let Some(m) = mobs.mob_by_id_mut(fish) {
         m.extra.leader = Some(leader);
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == leader) {
+    if let Some(m) = mobs.mob_by_id_mut(leader) {
         m.extra.followers += 1;
     }
 }
@@ -857,7 +987,8 @@ impl Goal for FollowFlockLeader {
         }
     }
 }
-/// Pufferfish.PufferfishPuffGoal: inflate when a mob or player is within 2.
+/// `Pufferfish.PufferfishPuffGoal`: inflate when a player, a mob or an armor stand is within 2
+/// (`getEntitiesOfClass(LivingEntity.class, ...)` under `TARGETING_CONDITIONS`).
 #[derive(Clone, Debug)]
 pub struct PufferfishPuff;
 impl Goal for PufferfishPuff {
@@ -865,36 +996,28 @@ impl Goal for PufferfishPuff {
     fn flags(&self) -> u8 {
         0
     }
+    /// `Pufferfish.PufferfishPuffGoal.canUse`: any target the conditions pass within 2.
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let area = m.bounds().inflate(Vec3::new(2.0, 2.0, 2.0));
+        // `getEntitiesOfClass(LivingEntity.class, ...)`: any player of the level.
         let player =
-            cx.w.player
-                .as_ref()
-                .is_some_and(|p| p.alive && !p.creative && area.intersects(p.bounds));
+            cx.w.level_players()
+                .any(|(_, p)| p.alive && !p.creative && !p.spectator && area.intersects(p.bounds));
         // TARGETING_CONDITIONS: not #not_scary_for_pufferfish, and alive.
         let mob = cx.w.others_near(area).any(|s| {
             s.id != m.id
                 && s.alive
-                && !matches!(
-                    s.species,
-                    Species::Cod
-                        | Species::Salmon
-                        | Species::TropicalFish
-                        | Species::Pufferfish
-                        | Species::Squid
-                        | Species::GlowSquid
-                        | Species::Dolphin
-                        | Species::Turtle
-                        | Species::Guardian
-                        | Species::ElderGuardian
-                        | Species::Tadpole
-                        | Species::Nautilus
-                        | Species::ZombieNautilus
-                        | Species::SulfurCube
-                )
+                && !not_scary_for_pufferfish(s.species)
                 && area.intersects(s.bounds)
         });
-        player || mob
+        // An armor stand is a LivingEntity outside `#not_scary_for_pufferfish`: its
+        // `canBeSeenByAnyone` (visible, not a marker) is all the conditions ask of it.
+        let stand = || {
+            cx.w.armor_stands
+                .iter()
+                .any(|(_, s)| area.intersects(s.bounds))
+        };
+        player || mob || stand()
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.counter = 1;
@@ -930,18 +1053,15 @@ pub const COMMON_TROPICAL: [(u8, u8, u8); 22] = [
     (3, 9, 4),
     (6, 4, 4),
 ];
-pub fn finalize(m: &mut Mob) {
+pub fn finalize(m: &mut Mob, r: &mut impl RandomSource) {
     if m.species() == Species::TropicalFish {
-        let (p, b, c) = if m.random.next_float() < 0.9 {
-            COMMON_TROPICAL[m
-                .random
-                .next_int_bound(COMMON_TROPICAL.len() as i32)
-                .unwrap_or(0) as usize]
+        let (p, b, c) = if r.next_float() < 0.9 {
+            COMMON_TROPICAL[r.next_int_bound(COMMON_TROPICAL.len() as i32).unwrap_or(0) as usize]
         } else {
             (
-                m.random.next_int_bound(12).unwrap_or(0) as u8,
-                m.random.next_int_bound(16).unwrap_or(0) as u8,
-                m.random.next_int_bound(16).unwrap_or(0) as u8,
+                r.next_int_bound(12).unwrap_or(0) as u8,
+                r.next_int_bound(16).unwrap_or(0) as u8,
+                r.next_int_bound(16).unwrap_or(0) as u8,
             )
         };
         m.extra.variant = p;
@@ -955,9 +1075,19 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
     match m.species() {
         S::Squid | S::GlowSquid => {
+            const TENTACLES: [&str; 8] = [
+                "tentacle0",
+                "tentacle1",
+                "tentacle2",
+                "tentacle3",
+                "tentacle4",
+                "tentacle5",
+                "tentacle6",
+                "tentacle7",
+            ];
             let angle = m.anim.lerp(TENTACLE_ANGLE, s.partial);
-            for i in 0..8 {
-                p.xrot(&format!("tentacle{i}"), angle);
+            for name in TENTACLES {
+                p.xrot(name, angle);
             }
         }
         S::Cod => p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin()),
@@ -1048,48 +1178,15 @@ pub fn rotations(m: &Mob, alpha: f32, body: f32) -> Option<glam::Mat4> {
     }
 }
 #[cfg(test)]
-mod school_tests {
-    use super::*;
-    use crate::mobs::sensor_scan_tests::kind;
-    use std::sync::Arc;
+mod school_tests;
 
-    fn cod(id: u32) -> Mob {
-        let mut kind = kind();
-        let k = Arc::make_mut(&mut kind);
-        k.id = "minecraft:cod".into();
-        k.species = Species::Cod;
-        Mob::new(id, kind, Vec3::ZERO, 0.0)
-    }
-    #[test]
-    fn school_sizes() {
-        assert_eq!(max_school_size(Species::Cod), 8);
-        assert_eq!(max_school_size(Species::TropicalFish), 8);
-        assert_eq!(max_school_size(Species::Salmon), 5);
-        // canBeFollowed: followers and room (schoolSize below the maximum).
-        assert!(!can_be_followed(Species::Cod, 0));
-        assert!(can_be_followed(Species::Cod, 6));
-        assert!(!can_be_followed(Species::Cod, 7));
-        assert!(!can_be_followed(Species::Salmon, 4));
-    }
-    #[test]
-    fn a_recruit_another_leader_took_stays_with_it() {
-        let mut mobs = vec![cod(1), cod(2), cod(3)];
-        start_following(&mut mobs, 3, 1);
-        assert_eq!(mobs[2].extra.leader, Some(1));
-        assert_eq!(mobs[0].extra.followers, 1);
-        start_following(&mut mobs, 3, 2);
-        assert_eq!(mobs[2].extra.leader, Some(1));
-        assert_eq!(mobs[1].extra.followers, 0);
-        // A dead leader's follower is free again.
-        mobs[0].health = 0.0;
-        start_following(&mut mobs, 3, 2);
-        assert_eq!(mobs[2].extra.leader, Some(2));
-        assert_eq!(mobs[1].extra.followers, 1);
-    }
-    #[test]
-    fn schooling_fish_draw_their_start_delay() {
-        let mut m = cod(1);
-        let start = FollowFlockLeader::next_start_tick(&mut m);
-        assert!((100..=110).contains(&start));
-    }
-}
+#[cfg(test)]
+mod pufferfish_sting_tests;
+
+#[cfg(test)]
+mod squid_tests;
+
+#[cfg(test)]
+mod countdown_tests;
+#[cfg(test)]
+mod pufferfish_sound_tests;

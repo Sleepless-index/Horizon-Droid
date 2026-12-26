@@ -2,19 +2,21 @@ use horizon_core::{
     position::BlockPos,
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::{
-    active_effects::{ActiveEffects, EffectHooks},
-    consume_effect::ConsumeEffect,
-    java_hash_map::JavaKey,
-    status_effect::{BlendState, Details, EffectInstance},
-    stored_consume::{ConsumeHooks, StoredConsume},
-};
 use serde_json::Value;
 use std::{
     cmp::Ordering,
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::java_hash_map::JavaKey,
+    horizon_world::{
+        active_effects::{ActiveEffects, EffectHooks},
+        consume_effect::ConsumeEffect,
+        status_effect::{BlendState, Details, EffectInstance},
+        stored_consume::{ConsumeHooks, StoredConsume},
+    },
 };
 #[derive(Clone)]
 struct Key {
@@ -189,10 +191,10 @@ impl<R: RandomSource> EffectHooks<Key> for World<'_, R> {
     type Error = &'static str;
     type Source = i32;
     type Level = i32;
-    fn can_be_affected(&mut self, s: &mut Storage, e: Effect) -> Result<bool, Self::Error> {
-        let i = self.id(&e);
-        self.event(s, format!("eligible {i}"))?;
-        Ok(self.config()["allow"].as_bool().unwrap())
+    // `canBeAffected` is final in 26.4 and asks only the `immune_to_*` tags of the
+    // vanilla effects; the pool's own effects are always eligible.
+    fn can_be_affected(&mut self, _s: &mut Storage, _e: Effect) -> Result<bool, Self::Error> {
+        Ok(true)
     }
     fn on_added(
         &mut self,

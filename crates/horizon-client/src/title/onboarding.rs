@@ -136,7 +136,7 @@ pub(super) fn layout(w: f32, h: f32, lines: usize) -> Layout {
 }
 
 /// The wrapped lines of the title (`accessibility.onboarding.screen.title`).
-fn title_lines(atlas: &HudAtlas) -> Vec<String> {
+pub(super) fn title_lines(atlas: &HudAtlas) -> Vec<String> {
     let title = lang::get_or(
         "accessibility.onboarding.screen.title",
         "Welcome to Minecraft!\n\nWould you like to enable the Narrator or visit the Accessibility Settings?",
@@ -161,7 +161,7 @@ fn title_lines(atlas: &HudAtlas) -> Vec<String> {
 impl Title {
     /// The first screen of a first launch (`addInitialScreens`).
     pub fn start_onboarding(&mut self) {
-        self.mode = Mode::Onboarding(Onboarding::new());
+        self.set_mode(Mode::Onboarding(Onboarding::new()));
     }
 
     /// `onClose`: Escape and Continue fade the screen out.
@@ -177,7 +177,7 @@ impl Title {
         if let Mode::Onboarding(screen) = &self.mode
             && screen.closed(now)
         {
-            self.mode = Mode::Main;
+            self.set_mode(Mode::Main);
             self.onboarding_finished = true;
         }
     }
@@ -190,11 +190,13 @@ impl Title {
                 y,
                 w: 150.0,
                 label,
+                label_key: None,
                 enabled,
                 id,
+                agent_id: None,
                 icon: None,
                 trailing: icon,
-                hanger: false,
+                action: None,
             };
         // The Narrator button is inactive without a narrator, and shows
         // `options.narrator.notavailable`.
@@ -250,12 +252,14 @@ impl Title {
         batch: &mut HudBatch,
         w: f32,
         h: f32,
+        phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) -> usize {
         let Mode::Onboarding(screen) = &self.mode else {
             return batch.vertices.len();
         };
         screen.alpha.set(screen.fade(Instant::now()));
         crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+        phases(crate::screen_draw::RenderPhase::Background, batch);
         let lines = title_lines(atlas);
         self.message_lines.set(lines.len());
         let first = batch.vertices.len();
@@ -296,12 +300,7 @@ impl Title {
             return;
         };
         let alpha = screen.alpha.get();
-        if alpha < 1.0 {
-            for vertex in &mut batch.vertices[from..] {
-                let a = (f32::from((vertex.color >> 24) as u8) * alpha).round() as u32;
-                vertex.color = vertex.color & 0x00FF_FFFF | a << 24;
-            }
-        }
+        super::fade_vertices_since(batch, from, alpha);
         super::draw_logo(atlas, batch, w);
     }
 }
@@ -350,6 +349,7 @@ mod tests {
         let mut title = Title::new(
             std::path::PathBuf::new(),
             std::path::Path::new("/nonexistent/horizon-test-resources"),
+            "",
         );
         title.start_onboarding();
         title.escape();

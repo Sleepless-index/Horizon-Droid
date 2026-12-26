@@ -3,8 +3,8 @@ use crate::position::BlockPos;
 
 #[derive(Debug)]
 pub(super) struct CacheCell {
-    volume: Option<DensityVolume>,
-    buffer: Vec<f32>,
+    pub(super) volume: Option<DensityVolume>,
+    pub(super) buffer: Vec<f32>,
     value_key: i64,
     value: f32,
     active: bool,
@@ -46,7 +46,12 @@ impl SamplerContext {
     }
     pub fn clear_caches(&mut self) {
         if let Some(caches) = &mut self.caches {
-            caches.clear();
+            for mut cell in caches.drain(..) {
+                if cell.buffer.capacity() > 0 {
+                    cell.buffer.clear();
+                    self.cache_buffers.push(cell.buffer);
+                }
+            }
         }
     }
     fn prepare_cache(&mut self, id: usize) -> Result<bool, SampleError> {
@@ -82,6 +87,24 @@ impl CachingDensitySampler {
     }
 }
 impl DensitySampler for CachingDensitySampler {
+    fn cell_range(
+        &self,
+        context: &SamplerContext,
+        cell: DensityVolume,
+        memo: &mut CellRangeMemo,
+    ) -> Option<Interval> {
+        self.input.cell_range_shared(context, cell, memo)
+    }
+
+    fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
+    fn scalar_matches_volume_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
+    fn caches_scalar_volume_mismatch(&self) -> bool {
+        !scalar_matches_volume(&self.input)
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -95,10 +118,10 @@ impl DensitySampler for CachingDensitySampler {
         if cell.value_key == key && !cell.value.is_nan() {
             return Ok(cell.value);
         }
-        if let Some(volume) = cell.volume {
-            if let Some(index) = volume.index_of_block(position) {
-                return Ok(cell.buffer[index]);
-            }
+        if let Some(volume) = cell.volume
+            && let Some(index) = volume.index_of_block(position)
+        {
+            return Ok(cell.buffer[index]);
         }
         cell.active = true;
         let result = self.input.sample_value(context, position);
@@ -127,10 +150,14 @@ impl DensitySampler for CachingDensitySampler {
             return Ok(());
         }
         let mut cached = std::mem::take(&mut cell.buffer);
-        cached.resize(volume.size(), 0.0);
+        if cached.capacity() == 0 {
+            cached = super::take_fitting(&mut context.cache_buffers, volume.size());
+        }
         // Unwritten values after a failed child are deterministic. Differential
         // error tests use a reference arena with the same zero-initialization.
-        cached.fill(0.0);
+        // Cleared first, so that growing does not zero the new values twice.
+        cached.clear();
+        cached.resize(volume.size(), 0.0);
         cell.volume = Some(volume);
         cell.active = true;
         let result = self.input.sample_volume(context, &mut cached, volume);

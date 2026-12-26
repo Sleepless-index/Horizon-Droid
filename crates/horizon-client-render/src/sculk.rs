@@ -2,15 +2,15 @@
 //! `VibrationSelector`) shared by sculk sensors, shriekers and wardens, the
 //! sculk block entities and the per-player warden spawn tracker.
 pub use crate::chunk::block_entity::{Data, Info, SculkEntity, SculkKind, Selector};
-use horizon_client_core::who::Who;
+use horizon_client_core::who::{EventSource, Who};
 use horizon_core::{
     geometry::{Direction, Vec3, traverse_blocks},
     position::BlockPos,
 };
-use horizon_world::{level::sculk::SculkSpreader, nbt::Tag};
+use {horizon_core::nbt::Tag, horizon_world::level::sculk::SculkSpreader};
 
 /// Every `GameEvent` with its `VibrationSystem` frequency (0: none).
-const EVENTS: &[(&str, i32)] = &[
+pub const EVENTS: &[(&str, i32)] = &[
     ("minecraft:step", 1),
     ("minecraft:swim", 1),
     ("minecraft:flap", 1),
@@ -152,16 +152,23 @@ pub fn resonance_pitch(frequency: i32) -> f32 {
 /// posted (`GameEvent.Context` plus the entity facts listeners ask for).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Context {
-    pub source: Option<Who>,
+    pub source: Option<EventSource>,
     /// The projectile's owner, when the source is a projectile.
     pub owner: Option<Who>,
-    /// `affectedState` is in `dampens_vibrations`.
+    /// The saved UUIDs of `source` and `owner` (`VibrationInfo`'s `uuid` and
+    /// `projectileOwnerUuid`), when the game knows them for that entity.
+    pub source_uuid: Option<[i32; 4]>,
+    pub owner_uuid: Option<[i32; 4]>,
+    /// `GameEvent.Context.affectedState`, the block state the event touched.
+    pub affected_state: Option<horizon_world::registry::BlockStateId>,
+    /// `affected_state` is in `dampens_vibrations`: the tag test, made once where the
+    /// context is built (the registry-free listeners read this, not the tag tables).
     pub dampening_state: bool,
     /// The source is a spectator.
     pub spectator: bool,
     /// `isSteppingCarefully` (sneaking).
     pub stepping_carefully: bool,
-    /// `dampensVibrations` (a warden).
+    /// `dampensVibrations` (a warden or a wool item).
     pub dampens: bool,
     /// The source is a living entity wardens may target.
     pub targetable: bool,
@@ -171,23 +178,109 @@ pub struct Context {
     /// (`SculkShriekerBlockEntity.tryGetPlayer`).
     pub player: bool,
 }
-/// `VibrationSystem.User.isValidVibration` without the tag test.
-pub fn valid_vibration(listens: bool, event: &str, ctx: &Context) -> bool {
-    if !listens {
-        return false;
+/// `VibrationSystem.User.getListenableEvents` for the four vibration users.
+#[derive(Clone, Copy)]
+pub enum Listener {
+    Sensor,
+    Shrieker,
+    Warden,
+    Allay,
+}
+
+/// The two event-tag answers from the same world snapshot. Only the
+/// registry-free simulation probes use the built-in membership functions.
+pub struct VibrationEvent {
+    pub event: &'static str,
+    listens: bool,
+    ignore_sneaking: bool,
+}
+
+impl Listener {
+    pub fn bind(
+        self,
+        event: &'static str,
+        tags: Option<&std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    ) -> VibrationEvent {
+        let member = |tag: &str, vanilla: fn(&str) -> bool| match tags {
+            Some(tags) => tags.get(tag).is_some_and(|members| members.contains(event)),
+            None => vanilla(event),
+        };
+        let listens = match self {
+            Self::Sensor => member("minecraft:vibrations", is_vibration),
+            Self::Shrieker => member("minecraft:shrieker_can_listen", shrieker_can_listen),
+            Self::Warden => member("minecraft:warden_can_listen", warden_can_listen),
+            Self::Allay => member("minecraft:allay_can_listen", allay_can_listen),
+        };
+        VibrationEvent {
+            event,
+            listens,
+            ignore_sneaking: listens
+                && member(
+                    "minecraft:ignore_vibrations_sneaking",
+                    ignored_when_sneaking,
+                ),
+        }
     }
-    if ctx.source.is_some() {
-        if ctx.spectator {
-            return false;
-        }
-        if ctx.stepping_carefully && ignored_when_sneaking(event) {
-            return false;
-        }
-        if ctx.dampens {
-            return false;
-        }
+}
+
+impl VibrationEvent {
+    pub fn avoided(&self, ctx: &Context) -> bool {
+        self.ignore_sneaking
+            && ctx.source == Some(Who::Player.into())
+            && !ctx.spectator
+            && ctx.stepping_carefully
     }
-    !ctx.dampening_state
+
+    /// `VibrationSystem.User.isValidVibration`: the listener handles the
+    /// `avoid_vibration` trigger via `avoided`; `dampening_state` is the
+    /// affected block's `dampens_vibrations` tag result.
+    pub fn valid(&self, ctx: &Context) -> bool {
+        if !self.listens
+            || ctx.source.is_some()
+                && (ctx.spectator || ctx.stepping_carefully && self.ignore_sneaking)
+        {
+            return false;
+        }
+        // Nonliving sources have no Who handle, but ItemEntity still carries its
+        // stack's dampensVibrations flag (including after Entity.kill removes it).
+        !ctx.dampens && !ctx.dampening_state
+    }
+}
+/// The context a sensor relays a vibration it `heard` with
+/// (`SculkSensorBlock.activate`: `tryResonateVibration`'s resonance and
+/// `SCULK_SENSOR_TENDRILS_CLICKING`), `GameEvent.Context.of(sourceEntity)`:
+/// `ctx`, made for `heard.source`, is still that entity. It keeps the saved
+/// UUID it was heard with, which names a served player after their turn
+/// (`VibrationInfo.uuid`), and a projectile keeps its owner, which the next
+/// listener's `VibrationInfo` takes from it again (`getProjectileOwner`).
+/// `owner_is_player`: `tryGetPlayer` finds a player through that owner.
+pub fn relayed_context(mut ctx: Context, heard: &Info, owner_is_player: bool) -> Context {
+    ctx.source_uuid = heard.source_uuid.or(ctx.source_uuid);
+    ctx.owner = heard.owner.or(ctx.owner);
+    ctx.owner_uuid = heard.owner_uuid.or(ctx.owner_uuid);
+    ctx.player |= owner_is_player;
+    ctx
+}
+/// The context `Projectile.onHit` posts `PROJECTILE_LAND` with,
+/// `GameEvent.Context.of(projectile)`: the projectile `id` (0: not tracked,
+/// no entity to name) and its `owner`. `thrower` is the UUID of the served
+/// player who threw it (`Projectile.getOwner`), which
+/// `VibrationInfo.projectileOwnerUuid` takes: it lands outside their turn, or
+/// in the turn of the player it hit, where the player is someone else.
+/// `owner_is_player`: `tryGetPlayer` finds a player through that owner.
+pub fn projectile_land_context(
+    id: u32,
+    owner: Option<Who>,
+    thrower: Option<[i32; 4]>,
+    owner_is_player: bool,
+) -> Context {
+    Context {
+        source: (id != 0).then_some(EventSource::Entity(id)),
+        owner,
+        owner_uuid: thrower,
+        player: owner_is_player,
+        ..Context::default()
+    }
 }
 
 impl Selector {
@@ -229,6 +322,8 @@ impl Selector {
 pub struct Tick {
     /// A vibration was chosen: its travel time (the particle starts).
     pub started: Option<(Info, i32)>,
+    /// A vibration was reloaded from save: particle resumes from interpolated pos.
+    pub resumed: Option<(Info, i32)>,
     /// A vibration arrived.
     pub received: Option<Info>,
     /// `onDataChanged`.
@@ -258,6 +353,10 @@ impl Data {
             self.selector.start_over();
         }
         if let Some(info) = self.current {
+            if self.reload_particle {
+                self.reload_particle = false;
+                out.resumed = Some((info, self.travel));
+            }
             let mut changed = self.travel > 0;
             self.travel = (self.travel - 1).max(0);
             if self.travel <= 0 {
@@ -290,8 +389,11 @@ impl Data {
         Tag::compound(entries)
     }
     pub fn from_nbt(tag: &Tag) -> Self {
+        let current = tag.get("event").and_then(info_from_nbt);
+        let reload_particle = current.is_some();
         let mut data = Self {
-            current: tag.get("event").and_then(info_from_nbt),
+            current,
+            reload_particle,
             ..Self::default()
         };
         if let Some(Tag::Int(t)) = tag.get("event_delay") {
@@ -309,14 +411,29 @@ impl Data {
     }
 }
 fn info_to_nbt(info: &Info) -> Tag {
-    Tag::compound(vec![
+    let mut fields = vec![
         ("game_event", Tag::String(info.event.into())),
         ("distance", Tag::Float(info.distance.to_bits())),
         (
             "pos",
             Tag::List(info.pos.iter().map(|v| Tag::Double(v.to_bits())).collect()),
         ),
-    ])
+    ];
+    // `VibrationInfo.CODEC`: each UUID an int array of four, absent for none.
+    if let Some(u) = info.source_uuid {
+        fields.push(("source", Tag::IntArray(u.to_vec())));
+    }
+    if let Some(u) = info.owner_uuid {
+        fields.push(("projectile_owner", Tag::IntArray(u.to_vec())));
+    }
+    Tag::compound(fields)
+}
+/// A UUID in its saved int array form; anything else is no UUID.
+fn uuid_field(tag: &Tag, key: &str) -> Option<[i32; 4]> {
+    match tag.get(key) {
+        Some(Tag::IntArray(v)) => <[i32; 4]>::try_from(v.as_slice()).ok(),
+        _ => None,
+    }
 }
 fn info_from_nbt(tag: &Tag) -> Option<Info> {
     let event = intern(&horizon_client_core::nbt_value::text(
@@ -342,8 +459,12 @@ fn info_from_nbt(tag: &Tag) -> Option<Info> {
         event,
         distance,
         pos,
+        // The live entities are found again by UUID only when needed; a
+        // loaded vibration names none of them.
         source: None,
         owner: None,
+        source_uuid: uuid_field(tag, "source"),
+        owner_uuid: uuid_field(tag, "projectile_owner"),
     })
 }
 
@@ -612,6 +733,48 @@ impl WardenSpawnTracker {
     }
 }
 
+/// A player of the level a shrieker warns from (`WardenSpawnTracker.tryWarn`):
+/// what `getNearbyPlayers` asks of them, and their own tracker.
+#[derive(Clone, Copy, Debug)]
+pub struct WarnedPlayer {
+    /// Where their feet are (`player.position()`).
+    pub position: [f64; 3],
+    pub spectator: bool,
+    pub alive: bool,
+    /// The player who set the shrieker off: warned wherever they are.
+    pub trigger: bool,
+    pub tracker: WardenSpawnTracker,
+}
+
+/// `WardenSpawnTracker.tryWarn(level, pos, triggerPlayer)` over the level's
+/// players: the living non-spectators closer than 16 blocks to `origin`, the
+/// shrieker's centre (`getNearbyPlayers`), and the trigger take the highest of
+/// their trackers, raised once ([`WardenSpawnTracker::try_warn`]). Everyone
+/// else keeps their own. The new warning level, or None (nothing changed)
+/// when a warden is near or one of them is cooling down.
+pub fn try_warn_nearby(
+    origin: [f64; 3],
+    players: &mut [WarnedPlayer],
+    warden_nearby: bool,
+) -> Option<i32> {
+    // `PLAYER_SEARCH_RADIUS`, through `Vec3.closerThan`: strictly closer.
+    const RADIUS: f64 = 16.0;
+    let near = |p: &WarnedPlayer| {
+        let d: f64 = (0..3).map(|i| (p.position[i] - origin[i]).powi(2)).sum();
+        !p.spectator && p.alive && d < RADIUS * RADIUS
+    };
+    let warned: Vec<usize> = (0..players.len())
+        .filter(|&i| players[i].trigger || near(&players[i]))
+        .collect();
+    let mut trackers: Vec<WardenSpawnTracker> =
+        warned.iter().map(|&i| players[i].tracker).collect();
+    let level = WardenSpawnTracker::try_warn(&mut trackers, warden_nearby)?;
+    for (&i, tracker) in warned.iter().zip(trackers) {
+        players[i].tracker = tracker;
+    }
+    Some(level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +786,8 @@ mod tests {
             pos: [0.0; 3],
             source: None,
             owner: None,
+            source_uuid: None,
+            owner_uuid: None,
         }
     }
 
@@ -748,6 +913,106 @@ mod tests {
         assert_eq!(back.selector.current.map(|(_, t)| t), Some(41));
     }
 
+    fn identified(event: &'static str, distance: f32) -> Info {
+        Info {
+            source: Some(Who::Mob(7).into()),
+            owner: Some(Who::Mob(8)),
+            source_uuid: Some([100, 0, 0, 1]),
+            owner_uuid: Some([100, 0, 0, 2]),
+            ..info(event, distance)
+        }
+    }
+
+    #[test]
+    fn vibration_uuids_save_as_source_and_projectile_owner() {
+        let tag = info_to_nbt(&identified("minecraft:step", 3.0));
+        assert_eq!(tag.get("source"), Some(&Tag::IntArray(vec![100, 0, 0, 1])));
+        assert_eq!(
+            tag.get("projectile_owner"),
+            Some(&Tag::IntArray(vec![100, 0, 0, 2]))
+        );
+        // Read back, the identities stay; the live entities do not.
+        let back = info_from_nbt(&tag).unwrap();
+        assert_eq!(back.source_uuid, Some([100, 0, 0, 1]));
+        assert_eq!(back.owner_uuid, Some([100, 0, 0, 2]));
+        assert_eq!((back.source, back.owner), (None, None));
+        // A live entity with no saved identity writes nothing for it.
+        let unnamed = Info {
+            source: Some(Who::Mob(7).into()),
+            ..info("minecraft:step", 3.0)
+        };
+        let tag = info_to_nbt(&unnamed);
+        assert!(tag.get("source").is_none() && tag.get("projectile_owner").is_none());
+    }
+
+    #[test]
+    fn a_loaded_vibration_keeps_only_well_formed_uuids() {
+        let base = |extra: Vec<(&'static str, Tag)>| {
+            let mut fields = vec![
+                ("game_event", Tag::String("minecraft:step".into())),
+                ("distance", Tag::Float(3.0f32.to_bits())),
+                ("pos", Tag::List(vec![Tag::Double(0f64.to_bits()); 3])),
+            ];
+            fields.extend(extra);
+            info_from_nbt(&Tag::compound(fields)).unwrap()
+        };
+        let absent = base(vec![]);
+        assert_eq!((absent.source_uuid, absent.owner_uuid), (None, None));
+        let malformed = base(vec![
+            ("source", Tag::IntArray(vec![1, 2, 3])),
+            (
+                "projectile_owner",
+                Tag::String("00000064-0000-0000-0000-000000000002".into()),
+            ),
+        ]);
+        assert_eq!((malformed.source_uuid, malformed.owner_uuid), (None, None));
+        // Only the codec's fields are kept: an unknown key is not saved again.
+        let extra = base(vec![("horizon:raw", Tag::Int(1))]);
+        assert!(info_to_nbt(&extra).get("horizon:raw").is_none());
+    }
+
+    #[test]
+    fn a_reloaded_listener_drops_stale_uuids() {
+        let mut d = Data::default();
+        d.schedule(identified("minecraft:step", 2.0), 40);
+        d.tick(41, true, true, |_| 5);
+        assert_eq!(d.current.and_then(|i| i.source_uuid), Some([100, 0, 0, 1]));
+        // A listener saved with no identity replaces the old one, not merges.
+        d = Data::from_nbt(
+            &Data {
+                current: Some(info("minecraft:step", 2.0)),
+                ..Data::default()
+            }
+            .to_nbt(),
+        );
+        assert_eq!(
+            d.current.map(|i| (i.source_uuid, i.owner_uuid)),
+            Some((None, None))
+        );
+    }
+
+    #[test]
+    fn the_chosen_candidate_carries_its_uuids_into_the_travelling_vibration() {
+        let mut d = Data::default();
+        d.schedule(identified("minecraft:step", 2.0), 40);
+        let saved = Data::from_nbt(&d.to_nbt());
+        assert_eq!(
+            saved.selector.current.map(|(i, _)| i.source_uuid),
+            Some(Some([100, 0, 0, 1]))
+        );
+        // The candidate read back is the one that starts travelling.
+        let mut d = saved;
+        let t = d.tick(41, true, true, |_| 5);
+        let travelling = t.started.map(|(i, _)| i).unwrap();
+        assert_eq!(travelling.source_uuid, Some([100, 0, 0, 1]));
+        assert_eq!(travelling.owner_uuid, Some([100, 0, 0, 2]));
+        let saved = Data::from_nbt(&d.to_nbt()).current.unwrap();
+        assert_eq!(
+            (saved.source_uuid, saved.owner_uuid),
+            (Some([100, 0, 0, 1]), Some([100, 0, 0, 2]))
+        );
+    }
+
     #[test]
     fn wool_on_the_line_occludes() {
         let origin = [0.5, 0.5, 0.5];
@@ -767,33 +1032,103 @@ mod tests {
     #[test]
     fn sneaking_ignores_footsteps_but_not_damage() {
         let sneaking = Context {
-            source: Some(Who::Player),
+            source: Some(Who::Player.into()),
             stepping_carefully: true,
             ..Context::default()
         };
-        assert!(!valid_vibration(true, "minecraft:step", &sneaking));
-        assert!(!valid_vibration(true, "minecraft:hit_ground", &sneaking));
-        assert!(valid_vibration(true, "minecraft:entity_damage", &sneaking));
+        let sensor = |event| Listener::Sensor.bind(event, None);
+        assert!(!sensor("minecraft:step").valid(&sneaking));
+        assert!(!sensor("minecraft:hit_ground").valid(&sneaking));
+        assert!(sensor("minecraft:entity_damage").valid(&sneaking));
         let wardenish = Context {
-            source: Some(Who::Mob(1)),
+            source: Some(Who::Mob(1).into()),
             dampens: true,
             ..Context::default()
         };
-        assert!(!valid_vibration(
-            true,
-            "minecraft:entity_damage",
-            &wardenish
-        ));
+        assert!(!sensor("minecraft:entity_damage").valid(&wardenish));
         let on_wool = Context {
             dampening_state: true,
             ..Context::default()
         };
-        assert!(!valid_vibration(true, "minecraft:block_place", &on_wool));
-        assert!(!valid_vibration(
-            false,
-            "minecraft:step",
-            &Context::default()
-        ));
+        assert!(!sensor("minecraft:block_place").valid(&on_wool));
+        assert!(
+            !Listener::Shrieker
+                .bind("minecraft:step", None)
+                .valid(&Context::default())
+        );
+    }
+
+    /// A sensor relays with `Context.of(sourceEntity)`, the entity it heard: the
+    /// click a served player's step sets off after their turn still names them
+    /// (the UUID that picks whose warden tracker a shrieker warns), and the
+    /// click of a player's arrow landing keeps its owner, so a shrieker hears
+    /// it (`tryGetPlayer`) and a warden blames the owner.
+    #[test]
+    fn a_relayed_vibration_keeps_the_source_it_was_heard_from() {
+        let guest = [0, 0, 0, 12];
+        let step = Info {
+            source: Some(Who::Player.into()),
+            source_uuid: Some(guest),
+            ..info("minecraft:step", 3.0)
+        };
+        // Made on the server's block tick, where the player names no one.
+        let on_tick = Context {
+            source: Some(Who::Player.into()),
+            living: true,
+            player: true,
+            ..Context::default()
+        };
+        let click = relayed_context(on_tick, &step, false);
+        assert_eq!(click.source_uuid, Some(guest));
+        assert_eq!(click.source, Some(Who::Player.into()));
+        assert!(click.player);
+        let landed = Info {
+            source: Some(EventSource::Entity(40)),
+            owner: Some(Who::Player),
+            owner_uuid: Some(guest),
+            ..info("minecraft:projectile_land", 3.0)
+        };
+        let arrow = Context {
+            source: Some(EventSource::Entity(40)),
+            ..Context::default()
+        };
+        let click = relayed_context(arrow, &landed, true);
+        assert_eq!(
+            (click.owner, click.owner_uuid),
+            (Some(Who::Player), Some(guest))
+        );
+        assert!(click.player);
+    }
+
+    /// A served player's trident lands outside their turn, and a projectile
+    /// that hits another served player lands in that one's turn, where the
+    /// player is someone else: the landing names who threw it by their UUID
+    /// (`VibrationInfo.projectileOwnerUuid`), and so does the click a sensor
+    /// relays from it on its tick, by which the shrieker it sets off picks
+    /// whose warden spawn tracker to warn.
+    #[test]
+    fn a_projectile_landing_names_the_player_who_threw_it() {
+        let thrower = [0, 0, 0, 12];
+        let landed = projectile_land_context(40, Some(Who::Player), Some(thrower), true);
+        assert_eq!(landed.source, Some(EventSource::Entity(40)));
+        assert_eq!(
+            (landed.owner, landed.owner_uuid),
+            (Some(Who::Player), Some(thrower))
+        );
+        // What the sensor hears (`sculk_listen`), and the click it relays.
+        let heard = Info {
+            source: landed.source,
+            owner: landed.owner,
+            source_uuid: landed.source_uuid,
+            owner_uuid: landed.owner_uuid,
+            ..info("minecraft:projectile_land", 3.0)
+        };
+        let trident = Context {
+            source: landed.source,
+            ..Context::default()
+        };
+        let click = relayed_context(trident, &heard, landed.player);
+        assert_eq!((click.owner_uuid, click.player), (Some(thrower), true));
     }
 
     #[test]
@@ -843,6 +1178,76 @@ mod tests {
         assert_eq!(WardenSpawnTracker::try_warn(&mut trackers, false), None);
     }
 
+    /// Each served player has a tracker of their own (`ServerPlayer.wardenSpawnTracker`):
+    /// a shriek near A raises A and whoever stands within 16 blocks, never a player
+    /// across the map, a spectator or the dead, whose level and cooldown stay theirs.
+    #[test]
+    fn a_shriek_warns_only_the_players_near_it() {
+        let level = |warning_level: i32| WardenSpawnTracker {
+            warning_level,
+            ..Default::default()
+        };
+        let player = |position: [f64; 3], tracker: WardenSpawnTracker| WarnedPlayer {
+            position,
+            spectator: false,
+            alive: true,
+            trigger: false,
+            tracker,
+        };
+        let origin = [0.5, 64.5, 0.5];
+        let mut players = [
+            // A set it off, two blocks away.
+            WarnedPlayer {
+                trigger: true,
+                ..player([2.5, 64.0, 0.5], level(1))
+            },
+            // B is a hundred blocks away, at a higher level.
+            player([100.5, 64.0, 0.5], level(3)),
+            // C stands just inside 16 blocks, D on it (closerThan is strict).
+            player([16.4, 64.5, 0.5], level(2)),
+            player([16.5, 64.5, 0.5], level(0)),
+            // A spectator and a dead player beside the shrieker are no one's.
+            WarnedPlayer {
+                spectator: true,
+                ..player([1.5, 64.0, 0.5], level(4))
+            },
+            WarnedPlayer {
+                alive: false,
+                ..player([1.5, 64.0, 0.5], level(4))
+            },
+        ];
+        // The highest near the shrieker is C's 2: A and C both go to 3.
+        assert_eq!(try_warn_nearby(origin, &mut players, false), Some(3));
+        let raised = WardenSpawnTracker {
+            ticks_since_last_warning: 0,
+            warning_level: 3,
+            cooldown_ticks: 200,
+        };
+        assert_eq!(players[0].tracker, raised);
+        assert_eq!(players[2].tracker, raised);
+        assert_eq!(players[1].tracker, level(3), "B is far away");
+        assert_eq!(players[3].tracker, level(0));
+        assert_eq!(players[4].tracker, level(4));
+        assert_eq!(players[5].tracker, level(4));
+        // B's next shriek, far from A and C, is not held by their cooldown.
+        players[1].trigger = true;
+        players[0].trigger = false;
+        assert_eq!(
+            try_warn_nearby([100.5, 64.5, 0.5], &mut players, false),
+            Some(4)
+        );
+        assert_eq!(players[0].tracker, raised);
+        // The trigger counts wherever it stands: A cooling down holds A's own shriek
+        // from across the map.
+        players[1].trigger = false;
+        players[0].trigger = true;
+        assert_eq!(
+            try_warn_nearby([100.5, 64.5, 0.5], &mut players, false),
+            None
+        );
+        assert_eq!(players[1].tracker.warning_level, 4);
+    }
+
     #[test]
     fn cursors_round_trip() {
         let mut e = SculkEntity::new(SculkKind::Catalyst);
@@ -854,5 +1259,31 @@ mod tests {
         assert_eq!(back.spreader, e.spreader);
         assert_eq!(back.spreader.cursors[0].charge, 1000);
         assert_eq!(back.spreader.cursors[1].charge, 500);
+    }
+
+    #[test]
+    fn vibration_reloads_particle() {
+        let tag = Tag::compound([
+            (
+                "event",
+                Tag::compound([
+                    ("game_event", Tag::String("minecraft:step".into())),
+                    ("distance", Tag::Float(4.0f32.to_bits())),
+                    (
+                        "pos",
+                        Tag::List(vec![
+                            Tag::Double(1.0f64.to_bits()),
+                            Tag::Double(0),
+                            Tag::Double(0),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("event_delay", Tag::Int(3)),
+        ]);
+        let mut d = Data::from_nbt(&tag);
+        assert!(d.reload_particle && d.current.is_some());
+        let tick = d.tick(10, true, true, |dist| dist as i32);
+        assert!(tick.resumed.is_some() && !d.reload_particle);
     }
 }

@@ -43,7 +43,9 @@ import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.storage.loot.LootParams;
@@ -82,7 +84,7 @@ public final class FactsExporter {
             new Export(server, namespaces, json).run();
         } catch (Throwable e) {
             e.printStackTrace();
-            System.exit(3);
+            Runtime.getRuntime().halt(3);
         }
         System.out.println("horizon-oracle: wrote " + out);
         server.halt(false);
@@ -185,6 +187,7 @@ public final class FactsExporter {
                 json.name("speed_factor").value(block.getSpeedFactor());
                 json.name("jump_factor").value(block.getJumpFactor());
                 blockSetType(block);
+                xpRange(block);
                 json.name("states");
                 json.beginObject();
                 for (BlockState state : block.getStateDefinition().getPossibleStates()) {
@@ -226,15 +229,31 @@ public final class FactsExporter {
         }
 
         void drops(BlockState state) throws IOException {
+            BlockEntity be = null;
+            if (state.getBlock() instanceof EntityBlock eb) {
+                try {
+                    be = eb.newBlockEntity(FLOOR.above(), state);
+                } catch (RuntimeException e) {
+                    // Needs a placed block or extra setup: sample without it.
+                }
+            }
             json.name("drops");
             json.beginObject();
             for (int i = 0; i < tools.size(); i++) {
                 LootParams.Builder params =
                         new LootParams.Builder(level)
                                 .withParameter(LootContextParams.ORIGIN, Vec3.atCenterOf(FLOOR.above()))
-                                .withParameter(LootContextParams.TOOL, tools.get(i).copy());
+                                .withParameter(LootContextParams.TOOL, tools.get(i).copy())
+                                .withOptionalParameter(LootContextParams.BLOCK_ENTITY, be);
+                List<ItemStack> dropped;
+                try {
+                    dropped = state.getDrops(params);
+                } catch (RuntimeException e) {
+                    // Loot needs more than a fresh entity (a player, a capability...): leave unsampled.
+                    continue;
+                }
                 Map<String, Integer> counts = new TreeMap<>();
-                for (ItemStack s : state.getDrops(params)) {
+                for (ItemStack s : dropped) {
                     counts.merge(BuiltInRegistries.ITEM.getKey(s.getItem()).toString(), s.getCount(), Integer::sum);
                 }
                 json.name(toolNames.get(i));
@@ -269,6 +288,34 @@ public final class FactsExporter {
                 if (face != Direction.UP) level.setBlock(clicked, Blocks.AIR.defaultBlockState(), 3);
             }
             json.endObject();
+        }
+
+        /**
+         * A DropExperienceBlock's own {@code xpRange} (ores, sculk): the experience it drops when
+         * broken without Silk Touch, as [min, max]: the first IntProvider field from the block's own
+         * class up, so a subclass keeping its own range exports that one, and any other exports the
+         * range it passed to DropExperienceBlock. Left out for any other block.
+         */
+        void xpRange(Block block) throws IOException {
+            if (!(block instanceof net.minecraft.world.level.block.DropExperienceBlock)) return;
+            for (Class<?> c = block.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (var f : c.getDeclaredFields()) {
+                    if (f.getType() != net.minecraft.util.valueproviders.IntProvider.class) continue;
+                    try {
+                        f.setAccessible(true);
+                        var range = (net.minecraft.util.valueproviders.IntProvider) f.get(block);
+                        if (range == null) continue;
+                        json.name("xp_range");
+                        json.beginArray();
+                        json.value(range.getMinValue());
+                        json.value(range.getMaxValue());
+                        json.endArray();
+                        return;
+                    } catch (ReflectiveOperationException | RuntimeException e) {
+                        // Not readable: left out.
+                    }
+                }
+            }
         }
 
         /** The BlockSetType (doors, trapdoors, buttons, plates) and WoodType (fence gates) a block keeps. */
@@ -367,10 +414,14 @@ public final class FactsExporter {
             json.name("components");
             json.beginObject();
             for (TypedDataComponent<?> c : stack.getComponents()) {
-                var encoded = c.encodeValue(ops).result();
-                if (encoded.isPresent()) {
-                    json.name(BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(c.type()).toString());
-                    json.jsonValue(encoded.get().toString());
+                try {
+                    var encoded = c.encodeValue(ops).result();
+                    if (encoded.isPresent()) {
+                        json.name(BuiltInRegistries.DATA_COMPONENT_TYPE.getKey(c.type()).toString());
+                        json.jsonValue(encoded.get().toString());
+                    }
+                } catch (RuntimeException e) {
+                    // A mod component codec that throws on its own default: leave it out.
                 }
             }
             json.endObject();

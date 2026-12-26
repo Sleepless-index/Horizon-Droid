@@ -9,8 +9,8 @@
 pub use horizon_optifine::cit::{Global, Method};
 
 use crate::cit::read_properties;
+use crate::resource_source::ResourceSource;
 use horizon_optifine::cit::Rule;
-use horizon_optifine::source::ResourceSource;
 
 /// The pack's global `cit.properties` under the overlay resource root: the first of
 /// `Global::PATHS` that exists, else the defaults.

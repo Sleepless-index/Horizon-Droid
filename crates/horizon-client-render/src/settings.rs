@@ -3,6 +3,8 @@
 //! The option screens live in `options_ui`.
 use crate::keybinds::KeyBinds;
 use crate::options_file::{OptionsFile, V};
+use horizon_core::settings_file;
+use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::{fs, path::Path};
 
@@ -18,13 +20,24 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 pub fn sound_source(event: &str) -> usize {
     let e = event.trim_start_matches("minecraft:");
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
-    const HOSTILE: [&str; 25] = [
+    const HOSTILE: [&str; 43] = [
         "zombie",
+        "frostbite",
+        // ShulkerBullet.getSoundSource: HOSTILE (ShulkerBullet.java:63).
+        "shulker_bullet",
         "skeleton",
+        // Shulker and Hoglin override getSoundSource; Zoglin and Creaking
+        // extend Monster. All four are HOSTILE in pinned vanilla 26.3.
+        "shulker",
+        "hoglin",
+        "zoglin",
+        "creaking",
         "creeper",
         "spider",
         "cave_spider",
         "enderman",
+        // EnderDragon.getSoundSource: HOSTILE, so muting hostile silences it.
+        "ender_dragon",
         "witch",
         "slime",
         "magma_cube",
@@ -43,21 +56,67 @@ pub fn sound_source(event: &str) -> usize {
         "elder_guardian",
         "silverfish",
         "zombified_piglin",
+        // AbstractPiglin extends Monster.
+        "piglin",
+        "piglin_brute",
         "wither_skeleton",
+        "bogged",
+        "breeze",
+        "endermite",
+        "parched",
+        "warden",
+        "zombie_villager",
+        "vex",
+        "wither",
+        // Monster's common hurt/death (e.g. Giant) and other shared sounds.
+        "hostile",
     ];
-    if e == "block.potent_sulfur.noxious_gas" {
-        // PotentSulfurBlock.animateTick, its only caller, plays it as AMBIENT.
+    // PotentSulfurBlock.animateTick and FireworkParticles.Starter.tick use AMBIENT.
+    if matches!(
+        e,
+        "block.potent_sulfur.noxious_gas"
+            | "entity.firework_rocket.blast"
+            | "entity.firework_rocket.blast_far"
+            | "entity.firework_rocket.large_blast"
+            | "entity.firework_rocket.large_blast_far"
+            | "entity.firework_rocket.twinkle"
+            | "entity.firework_rocket.twinkle_far"
+    ) {
         index("ambient")
+    } else if e == "item.bottle.fill_dragonbreath" {
+        // BottleItem.use: SoundSource.NEUTRAL, even though the id starts with `item.`.
+        index("neutral")
+    } else if e == "item.bottle.empty" {
+        // PotionItem / CauldronInteractions / DispenseItemBehavior: SoundSource.BLOCKS.
+        index("block")
+    } else if e == "item.llama_carpet.unequip" {
+        // Equippable.shearingSound, played by Mob.playSound on the llama's NEUTRAL.
+        index("neutral")
     } else if e.starts_with("music_disc.") {
         index("record")
     } else if e.starts_with("item.goat_horn.") {
         // InstrumentItem.play: SoundSource.RECORDS.
         index("record")
+    } else if matches!(
+        e,
+        "item.honeycomb.wax_on" | "item.bone_meal.use" | "item.book.put" | "item.book.page_turn"
+    ) {
+        // Vanilla plays these on SoundSource.BLOCKS at every call site:
+        // HoneycombItem.java:83,88,104, CopperGolem.java:233,
+        // DispenseItemBehavior.java:357, LevelEventHandler.java:285 and LecternBlock.java:137.
+        // The page turn is LevelEventHandler's 1043, a lectern's page; the book
+        // screen's own button names the UI source (`PageButton.playDownSound`).
+        index("block")
     } else if e.starts_with("music.") {
         index("music")
     } else if e.starts_with("weather.") || e.starts_with("entity.lightning_bolt") {
         index("weather")
-    } else if e.starts_with("block.") {
+    } else if e.starts_with("block.note_block.") {
+        // NoteBlock.triggerEvent plays every instrument on RECORDS.
+        index("record")
+    } else if e.starts_with("block.") || e == "entity.generic.explode" {
+        // Block interactions (fence gates, redstone, etc.) and ServerExplosion's GENERIC_EXPLODE
+        // play on SoundSource.BLOCKS.
         index("block")
     } else if e.starts_with("ambient.") {
         index("ambient")
@@ -124,6 +183,7 @@ pub struct Settings {
     pub particles: u8,
     pub entity_distance: f32,
     pub entity_shadows: bool,
+    pub better_grass: BetterGrassMode,
     pub biome_blend: i32,
     /// "fast", "fancy", "fabulous" or "custom".
     pub graphics_preset: String,
@@ -193,10 +253,11 @@ pub struct Settings {
     pub startup_api: crate::graphics::GraphicsApi,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
     pub video_modes: Vec<crate::window::VideoMode>,
+    /// Fullbright is held off: this window plays on another's server (set by the game, not
+    /// saved). The graphics screen hides its row; `extras.fullbright` keeps the choice.
+    pub fullbright_held: bool,
     /// Controller settings (`horizon-controller.txt`, Horizon's own).
     pub controller: crate::gamepad::PadSettings,
-    pub touch: crate::touch::Settings,
-    pub keypad: crate::keypad::Settings,
     /// Horizon's optional extras (`horizon-extras.txt`), all off by default.
     pub extras: crate::extras::Extras,
     /// The Horizon mods turned on (`horizon-mods.txt`), all off by default.
@@ -206,8 +267,12 @@ pub struct Settings {
     pub shader_packs: Vec<crate::shader_pack_list::Entry>,
     /// The picked pack's options while its Shader Options page is open.
     pub shader_options: Option<crate::shader_options::ShaderOptions>,
-    /// The selected packs' Polytone config entries while the Pack Config page is open.
-    pub polytone_config: Option<crate::polytone_config::PolytoneConfig>,
+    /// The name of the Horizon shader pack the renderer has loaded, from its manifest (set by
+    /// the game, not saved): `shader_packs` holds no titles until its page was opened.
+    pub running_pack: Option<String>,
+    /// Whether the currently loaded resource packs override or filter leaf assets (set by the
+    /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
+    pub packs_override_leaves: Option<bool>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -233,6 +298,7 @@ impl Default for Settings {
             particles: 0,
             entity_distance: 1.0,
             entity_shadows: true,
+            better_grass: BetterGrassMode::Auto,
             biome_blend: 2,
             graphics_preset: "fancy".into(),
             mipmap_levels: 4,
@@ -287,20 +353,30 @@ impl Default for Settings {
             horizon: Default::default(),
             startup_api: Default::default(),
             video_modes: Vec::new(),
+            fullbright_held: false,
             controller: Default::default(),
-            touch: Default::default(),
-            keypad: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
             shader_options: None,
-            polytone_config: None,
+            running_pack: None,
+            packs_override_leaves: None,
         }
     }
 }
 fn put_f(f: &mut OptionsFile, key: &str, v: f32) {
     if v != f.double(key) as f32 {
         f.set(key, V::Double(f64::from(v)));
+    }
+}
+/// A `Scaled` option's `f32` typed value, snapped to its step in `f64` before
+/// writing: writing the raw `f32` conversion lets the validator's truncation
+/// drop a step whenever the `f32` sits just below the exact decimal
+/// (`0.35f32 * 20` is `6.9999…`, saved back as `0.30`).
+fn put_scaled(f: &mut OptionsFile, key: &str, v: f32, k: f64) {
+    let snapped = (f64::from(v) * k).round() / k;
+    if snapped != f.double(key) {
+        f.set(key, V::Double(snapped));
     }
 }
 fn put_i(f: &mut OptionsFile, key: &str, v: i32) {
@@ -324,6 +400,44 @@ fn put_s(f: &mut OptionsFile, key: &str, v: &str) {
     }
 }
 impl Settings {
+    /// `PackSelectionModel.commit`: the High Contrast option is that pack
+    /// (vanilla has no separate switch), so this keeps the two from
+    /// disagreeing when the pack list is changed elsewhere.
+    pub fn set_resource_packs(&mut self, ids: Vec<String>) {
+        self.high_contrast = ids.iter().any(|id| id == "high_contrast");
+        self.resource_packs = ids;
+    }
+
+    /// `Options.highContrast`: the built-in pack follows the option, in either
+    /// direction. Returns whether the selection changed.
+    pub fn sync_high_contrast_pack(&mut self) -> bool {
+        let on = self.resource_packs.iter().any(|id| id == "high_contrast");
+        if on == self.high_contrast {
+            return false;
+        }
+        self.resource_packs.retain(|id| id != "high_contrast");
+        if self.high_contrast {
+            self.resource_packs.push("high_contrast".into());
+        }
+        // The built-in pack is compatible: it never belongs on the
+        // incompatible list, in either direction of the switch.
+        let mut incompatible = self.file.list("incompatibleResourcePacks");
+        incompatible.retain(|id| id != "high_contrast");
+        self.file
+            .set("incompatibleResourcePacks", V::List(incompatible));
+        true
+    }
+
+    /// `Options.directionalAudio`: saved in the options file by the Sound page.
+    pub fn directional_audio(&self) -> bool {
+        self.file.bool("directionalAudio")
+    }
+
+    /// The saved preference; the active pack determines whether `Auto` enables Better Grass.
+    pub fn better_grass_mode(&self) -> BetterGrassMode {
+        self.better_grass
+    }
+
     /// The index in `video_modes` of the preferred fullscreen mode, -1 (the desktop's own mode)
     /// when none is set or the monitor lacks it: `Monitor.indexOfMode`.
     pub fn video_mode_index(&self) -> i32 {
@@ -334,51 +448,86 @@ impl Settings {
             .and_then(|mode| self.video_modes.iter().position(|m| *m == mode))
             .map_or(-1, |i| i as i32)
     }
+    /// Loads only the crates' settings stores (`horizon_hooks::settings`) from the files next to
+    /// `path`, into the seat whose turn it is (`horizon_hooks::seat`): a splitscreen player whose
+    /// settings were made from P1's rather than loaded.
+    pub fn load_stores(path: &Path) {
+        let dir = path.parent();
+        horizon_hooks::settings::engine::load(&mut |file| fs::read_to_string(dir?.join(file)).ok());
+        // The controller's lines end their load: the settings made from P1's already hold them.
+        crate::gamepad::store::loaded();
+    }
     pub fn load(path: &Path) -> Self {
-        let horizon = path
+        let mut horizon = path
             .parent()
             .map(crate::graphics::Graphics::load)
             .unwrap_or_default();
         crate::mipmap::set_dither_cutouts(horizon.dither_cutout_mips);
-        let controller = path
-            .parent()
-            .map(crate::gamepad::PadSettings::load)
-            .unwrap_or_default();
+        if let Some(dir) = path.parent() {
+            let (key, _) = crate::shader_pack_list::resolve(
+                &crate::logging::shared_dir(dir).join(crate::shader_pack_list::DIR),
+                &horizon.shader_pack,
+            );
+            if key != horizon.shader_pack {
+                horizon.shader_pack = key;
+                horizon.save(dir);
+            }
+        }
         let extras_text = path
             .parent()
             .and_then(|dir| fs::read_to_string(dir.join(crate::extras::FILE)).ok())
             .unwrap_or_default();
-        let extras = crate::extras::Extras::parse(&extras_text);
+        let mut extras = crate::extras::Extras::parse(&extras_text);
+        // The settings stores of the crates above the engine: their lines of this file, or of
+        // their own (docs/layers.md, "Platform registries").
+        horizon_hooks::settings::engine::load(&mut |file| match path.parent() {
+            _ if file == crate::extras::FILE => Some(extras_text.clone()),
+            Some(dir) => fs::read_to_string(dir.join(file)).ok(),
+            None => None,
+        });
+        // `horizon-controller.txt`, through its store, as the seat whose turn it is.
+        let controller = crate::gamepad::store::loaded();
         // The enabled mods are the game folder's, shared by its players (`--player-dir`).
         let mods = path
             .parent()
             .map(|dir| crate::mod_list::ModList::load(&crate::logging::shared_dir(dir)))
             .unwrap_or_default();
-        let keypad = crate::keypad::Settings::load(&path.with_file_name("horizon-keypad.json"));
-        let touch = crate::touch::Settings::load_from(&path.with_file_name("horizon-touch.json"));
-        let settings = match fs::read(path) {
+        let mut settings = match fs::read(path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
+                extras.read_old_options(&extras_text, &text);
+                let parsed = Self::parse(&text);
+                if horizon.api == crate::graphics::GraphicsApi::Auto {
+                    horizon.api = parsed.horizon.api;
+                }
                 Self {
                     horizon,
                     controller,
-                    touch,
-                    keypad,
                     extras,
                     mods,
-                    ..Self::parse(&text)
+                    ..parsed
                 }
             }
             Err(_) => Self {
                 horizon,
                 controller,
-                touch,
-                keypad,
                 extras,
                 mods,
                 ..Self::default()
             },
         };
+        settings.better_grass = settings.extras.better_grass;
+        // Horizon's own key bindings live in horizon-extras.txt, not in options.txt.
+        let emote = settings.extras.emote_key.clone();
+        settings.keys.set("key.emote", &emote);
+        let fullbright = settings.extras.fullbright_key.clone();
+        settings.keys.set("key.fullbright", &fullbright);
+        // The loaded set is the active one: `keybind` text components show its keys.
+        settings.keys.sync_action_bindings();
+        // `Options.load`: `sharePresence` decides what the friends service posts.
+        crate::social::set_share_presence(crate::social::SharePresence::of(
+            settings.file.int("sharePresence").clamp(0, 2) as u8,
+        ));
         settings.describe_for_crashes();
         // Options.load: the backend asked for at startup, what a restart is measured from.
         Self {
@@ -456,6 +605,7 @@ impl Settings {
             particles: f.int("particles") as u8,
             entity_distance: f.double("entityDistanceScaling") as f32,
             entity_shadows: f.bool("entityShadows"),
+            better_grass: BetterGrassMode::Auto,
             biome_blend: f.int("biomeBlendRadius"),
             graphics_preset: f.name("graphicsPreset"),
             mipmap_levels: f.int("mipmapLevels"),
@@ -482,17 +632,28 @@ impl Settings {
             operator_items_tab: f.bool("operatorItemsTab"),
             quit_shortcuts: f.bool("quitShortcuts"),
             ctrl_click_emulates_right_click: f.bool("ctrlClickEmulatesRightClick"),
-            horizon: Default::default(),
-            startup_api: Default::default(),
+            horizon: crate::graphics::Graphics {
+                api: match f.name("preferredGraphicsBackend").as_str() {
+                    "opengl" => crate::graphics::GraphicsApi::OpenGl,
+                    "vulkan" => crate::graphics::GraphicsApi::Vulkan,
+                    _ => crate::graphics::GraphicsApi::Auto,
+                },
+                ..Default::default()
+            },
+            startup_api: match f.name("preferredGraphicsBackend").as_str() {
+                "opengl" => crate::graphics::GraphicsApi::OpenGl,
+                "vulkan" => crate::graphics::GraphicsApi::Vulkan,
+                _ => crate::graphics::GraphicsApi::Auto,
+            },
             video_modes: Vec::new(),
+            fullbright_held: false,
             controller: Default::default(),
-            touch: Default::default(),
-            keypad: Default::default(),
             extras: Default::default(),
             mods: Default::default(),
             shader_packs: Vec::new(),
             shader_options: None,
-            polytone_config: None,
+            running_pack: None,
+            packs_override_leaves: None,
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),
@@ -560,13 +721,22 @@ impl Settings {
         put_name(&mut f, "renderClouds", &self.clouds);
         put_i(&mut f, "cloudRange", self.cloud_range);
         put_i(&mut f, "particles", i32::from(self.particles));
-        put_f(&mut f, "entityDistanceScaling", self.entity_distance);
+        put_scaled(&mut f, "entityDistanceScaling", self.entity_distance, 4.0);
         put_b(&mut f, "entityShadows", self.entity_shadows);
         put_i(&mut f, "biomeBlendRadius", self.biome_blend);
         put_name(&mut f, "graphicsPreset", &self.graphics_preset);
+        put_name(
+            &mut f,
+            "preferredGraphicsBackend",
+            match self.horizon.api {
+                crate::graphics::GraphicsApi::OpenGl => "opengl",
+                crate::graphics::GraphicsApi::Vulkan => "vulkan",
+                _ => "default",
+            },
+        );
         put_i(&mut f, "mipmapLevels", self.mipmap_levels);
         put_i(&mut f, "weatherRadius", self.weather_radius);
-        put_f(&mut f, "chunkSectionFadeInTime", self.chunk_fade);
+        put_scaled(&mut f, "chunkSectionFadeInTime", self.chunk_fade, 20.0);
         put_b(&mut f, "vignette", self.vignette);
         put_b(&mut f, "showAutosaveIndicator", self.autosave_indicator);
         put_b(&mut f, "cutoutLeaves", self.cutout_leaves);
@@ -626,10 +796,11 @@ impl Settings {
         put_b(&mut f, "reducedDebugInfo", self.reduced_debug_info);
         put_b(&mut f, "highContrast", self.high_contrast);
         put_b(&mut f, "showSubtitles", self.show_subtitles);
-        put_f(
+        put_scaled(
             &mut f,
             "notificationDisplayTime",
             self.notification_display_time,
+            10.0,
         );
         put_name(
             &mut f,
@@ -651,17 +822,43 @@ impl Settings {
     pub fn with_option(&self, key: &str, value: &str) -> Result<Self, String> {
         let mut file = self.to_file();
         file.set_text(key, value)?;
-        Ok(Self {
-            keypad: self.keypad.clone(),
-            horizon: self.horizon.clone(),
-            #[cfg(target_os = "android")]
-            touch: self.touch.clone(),
+        let parsed = Self::from_file(file);
+        let mut horizon = self.horizon.clone();
+        if key == "preferredGraphicsBackend" {
+            horizon.api = parsed.horizon.api;
+        }
+        let mut next = Self {
+            horizon,
             controller: self.controller.clone(),
             extras: self.extras.clone(),
+            better_grass: self.better_grass,
             mods: self.mods.clone(),
             video_modes: self.video_modes.clone(),
-            ..Self::from_file(file)
-        })
+            startup_api: self.startup_api,
+            fullbright_held: self.fullbright_held,
+            shader_packs: self.shader_packs.clone(),
+            shader_options: self.shader_options.clone(),
+            running_pack: self.running_pack.clone(),
+            packs_override_leaves: self.packs_override_leaves,
+            ..parsed
+        };
+        // Horizon's own bindings aren't in options.txt.
+        next.keys.set("key.emote", self.keys.get("key.emote"));
+        next.keys
+            .set("key.fullbright", self.keys.get("key.fullbright"));
+        next.keys.sync_action_bindings();
+        Ok(next)
+    }
+    /// `KeyMapping.setKey` on the live options: a `keybind` text component shows the key
+    /// from now on (`key_display::display_name`).
+    pub fn bind_key(&mut self, name: &str, key: &str) {
+        self.keys.set(name, key);
+        self.keys.sync_action_bindings();
+    }
+    /// The key bindings screen's Reset All: every mapping back to its default.
+    pub fn reset_bindings(&mut self) {
+        self.keys.reset_all();
+        self.keys.sync_action_bindings();
     }
     /// The `options.txt` text (Options.save).
     pub fn serialize(&self) -> String {
@@ -669,14 +866,36 @@ impl Settings {
     }
     pub fn save(&self, path: &Path) {
         self.describe_for_crashes();
-        let _ = fs::write(path, self.serialize());
+        let mut keep_options = false;
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
-            self.controller.save(dir);
-            let _ = self.keypad.save(&dir.join("horizon-keypad.json"));
-            #[cfg(target_os = "android")]
-            let _ = self.touch.save_to(&dir.join("horizon-touch.json"));
-            self.extras.save(dir);
+            // Written by its store below, with the other stores' own files.
+            crate::gamepad::store::keep(&self.controller);
+            let mut extras = self.extras.clone();
+            extras.better_grass = self.better_grass;
+            extras.emote_key = self.keys.get("key.emote").to_owned();
+            extras.fullbright_key = self.keys.get("key.fullbright").to_owned();
+            if let Err(e) = extras.save(dir) {
+                log::warn!("Horizon: {} is not saved: {e}", crate::extras::FILE);
+                // A setting that moved there from options.txt has only its old line left.
+                keep_options = match fs::read(path) {
+                    Ok(text) => {
+                        crate::extras::Extras::in_old_options(&String::from_utf8_lossy(&text))
+                    }
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                };
+            }
+        }
+        if !keep_options && let Err(e) = settings_file::write(path, &self.serialize()) {
+            log::warn!("Horizon: options.txt is not saved: {e}");
+        }
+        if let Some(dir) = path.parent() {
+            let mut write = |path: &Path, text: &str| {
+                if let Err(e) = settings_file::write(path, text) {
+                    log::warn!("Horizon: {} is not saved: {e}", path.display());
+                }
+            };
+            horizon_hooks::settings::engine::save_own(dir, &[crate::extras::FILE], &mut write);
             self.mods.save(&crate::logging::shared_dir(dir));
         }
     }
@@ -745,9 +964,10 @@ pub enum Opt {
     InvertY,
     AllowCursorChanges,
     Volume(usize),
+    /// Setting `.1` of the native mod in row `.0` of Options > Mods, a range on a slider.
+    ModSetting(u16, u16),
     SoundDevice,
     GuiScale,
-    DebugGuiScale,
     ViewBobbing,
     Gamma,
     MaxFps,
@@ -759,6 +979,7 @@ pub enum Opt {
     Particles,
     EntityDistance,
     EntityShadows,
+    BetterGrass,
     BiomeBlend,
     Preset,
     Mipmaps,
@@ -814,55 +1035,58 @@ pub enum Opt {
     MonochromeLogo,
     PanoramaSpeed,
     HideSplashTexts,
+    AllowModScreenReplacement,
     NarratorHotkey,
     RotateWithMinecarts,
     HighContrastBlockOutlines,
     ForceUnicode,
     JapaneseGlyphs,
     /// Horizon's controller settings (`horizon-controller.txt`).
-    TouchMode,
-    TouchAnalog,
-    TouchCircleSize,
-    TouchAttackSide,
-    TouchHorizontalMargin,
-    TouchVerticalMargin,
-    TouchSensitivity,
-    TouchSensitivityHorizontal,
-    TouchSensitivityVertical,
-    TouchOffhand,
-    TouchShield,
-    TouchButtonScale,
-    TouchInteract,
-    TouchLeftHand,
-    TouchSprintButton,
-    TouchSprintToggle,
-    TouchInventoryControls,
-    TouchMouseSensitivity,
-    TouchCrosshairGestures,
-    TouchAttackButtonLook,
-    TouchDynamicJoystick,
-    TouchDynamicAreaX,
-    TouchDynamicAreaY,
-    AndroidGyroscope,
-    AndroidGyroSensitivity,
-    AndroidInputMode,
-    TouchSwapJumpSneak,
-    TouchAutoSprint,
     PadEnabled,
     PadVibration,
+    /// How hard the handles (and the pad's own rumble actuators) buzz
+    /// (`PadSettings::vibration_strength`).
+    PadVibrationStrength,
+    /// How hard an Xbox pad's impulse triggers buzz (`PadSettings::impulse_strength`).
+    PadImpulseStrength,
+    PadPlayInBackground,
     PadAdaptiveTriggers,
     PadLightbar,
     PadLookSensitivity,
+    /// The right stick as a compass: its angle turns the view at once and its
+    /// tilt pitches it (`flickstick`).
+    PadFlickStick,
+    /// How far a flick turns (`PadSettings::flick_stick_sensitivity`).
+    PadFlickStickSensitivity,
+    PadPointerSpeed,
+    PadScrollSpeed,
+    PadRepeatDelay,
+    PadRepeatInterval,
     PadInvertX,
     PadInvertY,
+    PadCraftOnServers,
     PadToggleSneak,
     PadMoveDeadzone,
     PadLookDeadzone,
+    PadTriggerThreshold,
     PadGlyphs,
-    PadMenuNav,
+    /// A Nintendo pad's face buttons by place or by letter (`PadSettings::nintendo_letters`).
+    PadNintendoButtons,
     PadKeyboard,
+    PadGameplayGuide,
+    /// The radial menu's opener held or pressed once (`PadSettings::radial_mode`).
+    PadRadialMode,
+    /// The stick the radial menu selects with (`PadSettings::radial_stick`).
+    PadRadialStick,
     /// `options.modelPart.*`: one skin layer (index into `options_file::MODEL_PARTS`).
     ModelPart(usize),
+    /// A slider of a page a crate registered (`horizon_hooks::pages`): (page, row).
+    Page(usize, usize),
+    /// 3D skin layers: the player's outer layer as extruded slabs.
+    SkinLayers3d,
+    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429):
+    /// the value lives in `extras`, shown on Controls on macOS only.
+    MacosShiftHotbarScrollFix,
     MainHand,
     AllowServerListing,
     RealmsNotifications,
@@ -882,131 +1106,15 @@ pub enum Opt {
     MaxAnisotropy,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn the_narrator_reads_its_status_and_the_voice_under_master() {
-        let s = Settings::parse("narrator:2\nsoundCategory_master:0.5\nsoundCategory_voice:0.5\n");
-        assert_eq!(s.narrator(), horizon_narrator::Status::Chat);
-        assert_eq!(s.final_volume("voice"), 0.25);
-        assert_eq!(s.final_volume("master"), 0.5);
-        let mut s = s;
-        s.set_narrator(horizon_narrator::Status::Off);
-        assert_eq!(
-            Settings::parse(&s.serialize()).narrator(),
-            horizon_narrator::Status::Off
-        );
-    }
-    #[test]
-    fn an_option_set_keeps_horizon_files() {
-        let mut s = Settings::parse("fov:70\n");
-        s.mods.enabled.insert("zoom".into());
-        s.extras.minimap = true;
-        s.horizon.fog = !s.horizon.fog;
-        s.controller.vibration = !s.controller.vibration;
-        let set = s.with_option("fov", "90").unwrap();
-        assert_eq!(set.fov, 90.0);
-        assert_eq!(set.mods, s.mods);
-        assert_eq!(set.extras, s.extras);
-        assert_eq!(set.horizon, s.horizon);
-        assert_eq!(set.controller, s.controller);
-        assert!(s.with_option("fov", "200").is_err());
-    }
-    #[test]
-    fn gui_scale_survives_temporary_small_framebuffer() {
-        for requested in [0, 1, 2, 6] {
-            let settings = Settings::parse(&format!("guiScale:{requested}\n"));
-            // Hyprland's initial surface can be smaller than the fullscreen one.
-            for (framebuffer, maximum) in [([715, 860], 2), ([3400, 1913], 7)] {
-                let effective = crate::window::calculate_scale(
-                    framebuffer,
-                    settings.gui_scale as i32,
-                    settings.force_unicode,
-                );
-                assert_eq!(
-                    effective,
-                    if requested == 0 {
-                        maximum
-                    } else {
-                        (requested as i32).min(maximum)
-                    }
-                );
-                let saved = Settings::parse(&settings.serialize());
-                assert_eq!(saved.gui_scale, requested);
-            }
+impl Settings {
+    /// GUI scaling inputs for this settings owner.
+    pub fn gui_scale_inputs(&self) -> crate::hud::GuiScale {
+        crate::hud::GuiScale {
+            requested: self.gui_scale,
+            unicode: self.force_unicode,
         }
-    }
-
-    #[test]
-    fn round_trips_vanilla_options_txt() {
-        let text = "version:4000\nfov:0.5\nrenderDistance:16\nmaxFps:260\nrenderClouds:\"fast\"\nkey_key.jump:key.keyboard.j\nsoundCategory_music:0.25\nresourcePacks:[\"vanilla\",\"file/x.zip\"]\nlang:fr_fr\nsomeFutureOption:42\n";
-        let s = Settings::parse(text);
-        assert_eq!(s.fov, 90.0);
-        assert_eq!(s.render_distance, 16);
-        assert_eq!(s.max_fps, 260);
-        assert_eq!(s.clouds, "fast");
-        assert_eq!(s.keys.get("key.jump"), "key.keyboard.j");
-        assert_eq!(s.volume("music"), 0.25);
-        assert_eq!(s.resource_packs, ["vanilla", "file/x.zip"]);
-        assert_eq!(s.language, "fr_fr");
-        let out = s.serialize();
-        assert!(out.starts_with("version:"));
-        assert!(out.contains("\nkey_key.jump:key.keyboard.j\n"));
-        // Options.save writes only the options it knows.
-        assert!(!out.contains("someFutureOption"));
-        assert!(out.contains("\nrenderClouds:\"fast\"\n"));
-        let again = Settings::parse(&out);
-        assert_eq!(again.fov, 90.0);
-        assert_eq!(again.keys.get("key.jump"), "key.keyboard.j");
-    }
-    #[test]
-    fn client_information_maps_the_stored_main_hand() {
-        // The Skin Customization option is stored by name; ClientInformation
-        // sends HumanoidArm (LEFT = 0, RIGHT = 1).
-        for (stored, arm) in [("left", 0), ("right", 1)] {
-            let s = Settings::parse(&format!("mainHand:{stored}\n"));
-            assert_eq!(s.client_information(10).main_hand, arm);
-            assert!(s.serialize().contains(&format!("mainHand:\"{stored}\"")));
-        }
-        assert_eq!(Settings::default().client_information(10).main_hand, 1);
-    }
-    #[test]
-    fn no_options_txt_paces_frames_like_an_empty_one() {
-        let (fresh, empty) = (Settings::default(), Settings::parse(""));
-        assert_eq!(fresh.max_fps, 120);
-        assert_eq!(fresh.max_fps, empty.max_fps);
-        assert_eq!(fresh.vsync, empty.vsync);
-        assert_eq!(fresh.inactivity_fps_limit, empty.inactivity_fps_limit);
-        assert_eq!(fresh.render_distance, empty.render_distance);
-        assert_eq!(fresh.simulation_distance, empty.simulation_distance);
-    }
-    #[test]
-    fn subtitle_options() {
-        let s = Settings::parse("showSubtitles:true\nnotificationDisplayTime:2.5\n");
-        assert!(s.show_subtitles);
-        assert_eq!(s.notification_display_time, 2.5);
-        let again = Settings::parse(&s.serialize());
-        assert!(again.show_subtitles);
-        assert_eq!(again.notification_display_time, 2.5);
-        let d = Settings::parse("");
-        assert!(!d.show_subtitles);
-        assert_eq!(d.notification_display_time, 1.0);
-        // Codec.doubleRange(0.5, 10.0) rejects other values; the default stays.
-        assert_eq!(
-            Settings::parse("notificationDisplayTime:50\n").notification_display_time,
-            1.0
-        );
-    }
-    #[test]
-    fn sound_device_option() {
-        let s = Settings::parse("soundDevice:\"Headphones\"\n");
-        assert_eq!(s.sound_device, "Headphones");
-        let serialized = s.serialize();
-        assert!(serialized.contains("soundDevice:\"Headphones\""));
-        let again = Settings::parse(&serialized);
-        assert_eq!(again.sound_device, "Headphones");
-        let empty = Settings::parse("");
-        assert_eq!(empty.sound_device, "");
     }
 }
+
+#[cfg(test)]
+mod tests;

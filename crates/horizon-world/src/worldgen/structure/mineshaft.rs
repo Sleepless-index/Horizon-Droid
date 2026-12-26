@@ -1,25 +1,26 @@
 //! Mineshafts: MineshaftStructure and MineshaftPieces.
-use super::{
-    BoundingBox,
-    legacy::{LegacyPiece, PieceContext, PieceFrame, Result, solid_render},
-};
-use crate::nbt::Tag;
+use crate::datafix::dynamic::as_number;
 use crate::worldgen::biome::BiomeId;
+use horizon_core::nbt::Tag;
 use horizon_core::{geometry::Direction, random::RandomSource};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
+use {
+    super::legacy::{LegacyPiece, PieceContext, PieceFrame, Result, solid_render},
+    horizon_core::bounding_box::BoundingBox,
+};
 
 /// MineshaftStructure.Type: wood, planks, fence, and the blocks pieces keep.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Wood {
     log: &'static str,
     planks: &'static str,
     fence: &'static str,
     keep: &'static [&'static str],
 }
-pub const NORMAL: Wood = Wood {
+pub static NORMAL: Wood = Wood {
     log: "minecraft:oak_log",
     planks: "minecraft:oak_planks",
     fence: "minecraft:oak_fence",
@@ -30,7 +31,7 @@ pub const NORMAL: Wood = Wood {
         "minecraft:iron_chain",
     ],
 };
-pub const MESA: Wood = Wood {
+pub static MESA: Wood = Wood {
     log: "minecraft:dark_oak_log",
     planks: "minecraft:dark_oak_planks",
     fence: "minecraft:dark_oak_fence",
@@ -62,7 +63,7 @@ pub struct MineshaftPiece {
     kind: Kind,
     frame: PieceFrame,
     depth: i32,
-    wood: Wood,
+    wood: &'static Wood,
     blocking: Arc<BTreeSet<BiomeId>>,
 }
 
@@ -347,7 +348,7 @@ pub fn generate(
         [west, 50, north],
         [west + 7 + int(r, 6), 54 + int(r, 6), north + 7 + int(r, 6)],
     );
-    let wood = if mesa { MESA } else { NORMAL };
+    let wood = if mesa { &MESA } else { &NORMAL };
     let mut frame = PieceFrame::new(room, None);
     frame.keep = wood.keep;
     let mut builder = Builder {
@@ -523,7 +524,6 @@ impl MineshaftPiece {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn corridor(
         &self,
         c: &mut PieceContext<'_>,
@@ -730,13 +730,118 @@ impl MineshaftPiece {
         }
         Ok(())
     }
+
+    /// `MineshaftPieces.MineShaftPiece(StructurePieceType, CompoundTag)` and
+    /// the subclasses' tag constructors, which only read their own fields: the
+    /// box is rebuilt by `saved_legacy::read_frame`.
+    pub(crate) fn from_saved(
+        id: &str,
+        tag: &Tag,
+        frame: PieceFrame,
+        depth: i32,
+        blocking: Arc<BTreeSet<BiomeId>>,
+    ) -> Option<Self> {
+        // MineshaftStructure.Type.byId: everything but MESA (1) is NORMAL.
+        let wood = if super::saved_legacy::int(tag, "MST") == 1 {
+            &MESA
+        } else {
+            &NORMAL
+        };
+        let int = |key| super::saved_legacy::int(tag, key);
+        let flag = |key| super::saved_legacy::flag(tag, key);
+        let kind = match id {
+            "msroom" => {
+                // A failed codec read defaults to no entrances, as does a missing tag.
+                let entrances = tag
+                    .get("Entrances")
+                    .and_then(|tag| match tag {
+                        Tag::List(items) => items
+                            .iter()
+                            .map(super::saved_legacy::read_box)
+                            .collect::<Option<Vec<_>>>(),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                Kind::Room(entrances)
+            }
+            "mscorridor" => Kind::Corridor {
+                rails: flag("hr"),
+                spider: flag("sc"),
+                placed_spider: Mutex::new(flag("hps")),
+                sections: int("Num"),
+            },
+            "mscrossing" => Kind::Crossing {
+                two_floored: flag("tf"),
+                // `read("D", LEGACY_ID_CODEC_2D).orElse(SOUTH)`.
+                direction: match tag.get("D").and_then(as_number) {
+                    Some(n) => super::saved_legacy::direction_2d(i32::from(n.byte_value())),
+                    None => Direction::South,
+                },
+            },
+            "msstairs" => Kind::Stairs,
+            _ => return None,
+        };
+        let mut frame = frame;
+        frame.keep = wood.keep;
+        Some(MineshaftPiece {
+            kind,
+            frame,
+            depth,
+            wood,
+            blocking,
+        })
+    }
+
+    /// One piece of each kind and wood, with distinct field values, for the
+    /// saved-piece round trip.
+    #[cfg(test)]
+    pub(crate) fn saved_test_pieces(blocking: Arc<BTreeSet<BiomeId>>) -> Vec<Box<dyn LegacyPiece>> {
+        let mut out = Vec::new();
+        for (i, wood) in [&NORMAL, &MESA].into_iter().enumerate() {
+            let kinds = [
+                Kind::Room(vec![
+                    BoundingBox::new([1, 2, 3], [4, 5, 6]),
+                    BoundingBox::new([-1, -2, -3], [0, 0, 0]),
+                ]),
+                Kind::Corridor {
+                    rails: i == 0,
+                    spider: i == 1,
+                    sections: 3 + i as i32,
+                    placed_spider: Mutex::new(i == 1),
+                },
+                Kind::Crossing {
+                    direction: [Direction::North, Direction::East][i],
+                    two_floored: i == 1,
+                },
+                Kind::Stairs,
+            ];
+            for (j, kind) in kinds.into_iter().enumerate() {
+                let orientation = (j != 0).then(|| [Direction::South, Direction::West][j % 2]);
+                let mut frame = PieceFrame::new(
+                    BoundingBox::new([10 * i as i32 + j as i32, 50, -20], [13, 53, -15]),
+                    orientation,
+                );
+                frame.keep = wood.keep;
+                let piece: Box<dyn LegacyPiece> = Box::new(MineshaftPiece {
+                    kind,
+                    frame,
+                    depth: j as i32,
+                    wood,
+                    blocking: blocking.clone(),
+                });
+                out.push(piece);
+            }
+        }
+        out
+    }
 }
+
 impl LegacyPiece for MineshaftPiece {
     fn bounding_box(&self) -> BoundingBox {
         self.frame.bounding_box
     }
-    fn save(&self) -> Option<crate::nbt::Compound> {
-        use crate::nbt::Tag;
+    fn save(&self) -> Option<horizon_core::nbt::Compound> {
+        use horizon_core::nbt::Tag;
         let flag = |b: bool| Tag::Byte(i8::from(b));
         let mut tag = super::legacy::piece_tag(
             self.type_name(),

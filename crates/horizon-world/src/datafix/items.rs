@@ -2,10 +2,10 @@
 //! (1.20.5) and `ParticleUnflatteningFix`.
 use super::dynamic::{
     as_bool, as_bool_opt, as_double, as_int, as_long, as_number, as_str, as_string, empty_map,
-    int_list, is_empty_map, namespaced, remove, rename, set, stream, string,
+    ensure_namespaced, int_list, is_empty_map, namespaced, remove, rename, set, stream, string,
 };
 use super::json;
-use crate::nbt::{JavaString, Tag};
+use horizon_core::nbt::{JavaString, Tag};
 
 /// `V704.ITEM_TO_BLOCKENTITY`.
 const ITEM_TO_BLOCK_ENTITY: &[(&str, &str)] = &[
@@ -265,7 +265,8 @@ pub(super) fn add_names_at(stack: &mut Tag, k: super::schema::Key) {
         let found = if k >= key(704, 0) {
             ITEM_TO_BLOCK_ENTITY.iter().find(|(i, _)| *i == item)
         } else {
-            super::flat_tables::ITEM_TO_BLOCK_ENTITY_V99
+            super::tables::tables()
+                .item_to_block_entity_v99
                 .iter()
                 .find(|(i, _)| *i == item)
         };
@@ -556,7 +557,7 @@ fn fix_stack(s: &mut Stack) {
     if s.is("minecraft:filled_map") {
         s.move_to_component("map", "minecraft:map_id");
         let decorations = stream(s.remove_tag("Decorations").as_ref());
-        let mut map = crate::nbt::Compound::new();
+        let mut map = horizon_core::nbt::Compound::new();
         for d in decorations {
             let (id, value) = fix_map_decoration(&d);
             // Collectors.toMap(..., (first, second) -> first): the first stays.
@@ -676,7 +677,7 @@ fn fix_block_state_tag(v: Tag) -> Tag {
     let Tag::Compound(map) = v else {
         return v;
     };
-    let mut out = crate::nbt::Compound::new();
+    let mut out = horizon_core::nbt::Compound::new();
     for (k, value) in map {
         let name = k.to_string_lossy();
         if BOOLEAN_BLOCK_STATE_PROPERTIES.contains(&name.as_str())
@@ -1164,7 +1165,7 @@ pub(super) fn unflatten_particle(description: &str) -> Tag {
         Some((a, b)) => (a, Some(b)),
         None => (description, None),
     };
-    let id = namespaced(first);
+    let id = ensure_namespaced(first);
     let mut result = Tag::compound([("type", string(&id))]);
     let Some(contents) = rest else {
         return result;
@@ -1174,14 +1175,8 @@ pub(super) fn unflatten_particle(description: &str) -> Tag {
             let mut stack = Tag::compound([("Count", Tag::Int(1))]);
             match contents.find('{') {
                 None => set(&mut stack, "id", string(contents)),
-                Some(i) => {
-                    set(&mut stack, "id", string(&contents[..i]));
-                    if let Ok((tag, used)) = crate::nbt::parse_snbt(&contents[i..])
-                        && used == contents[i..].len()
-                    {
-                        set(&mut stack, "tag", tag);
-                    }
-                }
+                // 26.4 no longer parses the item's tag.
+                Some(i) => set(&mut stack, "id", string(&contents[..i])),
             }
             set(&mut result, "item", stack);
         }
@@ -1191,9 +1186,13 @@ pub(super) fn unflatten_particle(description: &str) -> Tag {
         | "minecraft:dust_pillar" => {
             let mut state = empty_map();
             match contents.find('[') {
-                None => set(&mut state, "Name", string(&namespaced(contents))),
+                None => set(&mut state, "Name", string(&ensure_namespaced(contents))),
                 Some(i) => {
-                    set(&mut state, "Name", string(&namespaced(&contents[..i])));
+                    set(
+                        &mut state,
+                        "Name",
+                        string(&ensure_namespaced(&contents[..i])),
+                    );
                     let props = parse_block_properties(&contents[i..]);
                     if let Some(Tag::Compound(p)) = &props
                         && !p.is_empty()

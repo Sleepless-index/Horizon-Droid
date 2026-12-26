@@ -7,7 +7,7 @@ use horizon_client_core::{
     scoreboard,
     text::Text,
 };
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 /// `CommandBlockEntity.Mode`, in declaration order (the edit screen's mode
 /// button cycles through it).
@@ -121,8 +121,8 @@ impl CommandBlock {
             condition_met: flag("conditionMet", false),
         }
     }
-    /// `CommandBlockEntity.saveAdditional`. The last output is written as a
-    /// plain string component.
+    /// `CommandBlockEntity.saveAdditional`. The last output is the component
+    /// itself (`ComponentSerialization.CODEC`), styles and click events kept.
     pub fn save(&self) -> Vec<(&'static str, Tag)> {
         let mut out = vec![
             ("Command", Tag::String(self.command.as_str().into())),
@@ -135,7 +135,7 @@ impl CommandBlock {
         if self.track_output
             && let Some(last) = &self.last_output
         {
-            out.push(("LastOutput", Tag::String(last.plain().as_str().into())));
+            out.push(("LastOutput", scoreboard::component_tag(&last.component())));
         }
         out.push((
             "UpdateLastExecution",
@@ -195,6 +195,14 @@ pub fn power_schedules(mode: Mode, was_powered: bool, powered: bool, auto: bool)
     powered && !was_powered && !auto && mode != Mode::Sequence
 }
 
+/// `CommandBlockEntity.setAutomatic`, reached from `loadAdditional` with a
+/// level and from placing a block whose item carried block entity data: a
+/// block that turned automatic, is not powered and is no chain block
+/// schedules its first tick.
+pub fn automatic_first_tick(was_auto: bool, auto: bool, powered: bool, mode: Mode) -> bool {
+    !was_auto && auto && !powered && mode != Mode::Sequence
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +227,16 @@ mod tests {
         assert!(repeats(Mode::Auto, false, true));
         assert!(!repeats(Mode::Auto, false, false));
         assert!(!repeats(Mode::Redstone, true, true));
+    }
+
+    #[test]
+    fn only_newly_automatic_unpowered_non_chain_blocks_get_a_first_tick() {
+        assert!(automatic_first_tick(false, true, false, Mode::Redstone));
+        assert!(automatic_first_tick(false, true, false, Mode::Auto));
+        assert!(!automatic_first_tick(false, true, false, Mode::Sequence));
+        assert!(!automatic_first_tick(false, true, true, Mode::Auto));
+        assert!(!automatic_first_tick(true, true, false, Mode::Auto));
+        assert!(!automatic_first_tick(false, false, false, Mode::Auto));
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn write(c: &PalettedContainer) -> Vec<u8> {
             varint(&mut out, p);
         }
     }
-    for w in words {
+    for w in words.iter() {
         out.extend(w.to_be_bytes());
     }
     out
@@ -61,8 +61,10 @@ fn read(strategy: Strategy, bytes: &[u8]) -> PalettedContainer {
         Vec::new()
     };
     let words = bytes[at..]
-        .chunks_exact(8)
-        .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_be_bytes(*c))
         .collect();
     PalettedContainer::from_wire(strategy, bits, palette, words).unwrap()
 }
@@ -84,10 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::BufWriter::new(fs::File::create(&args[2])?);
     for line in fs::read_to_string(&args[1])?.lines() {
         let t: Vec<&str> = line.split_whitespace().collect();
-        let strategy = if t[1] == "blocks" {
-            Strategy::blocks(16)
-        } else {
-            Strategy::biomes(7)
+        let strategy = match t[1] {
+            "blocks" => Strategy::blocks(16),
+            // 26.4: biomes are per-block; the 64-entry quart container is noise biomes.
+            "noise" => Strategy::biomes(7),
+            _ => Strategy::block_biomes(7),
         };
         let mut c = PalettedContainer::new(strategy, t[2].parse()?);
         let every: usize = t[3].parse()?;

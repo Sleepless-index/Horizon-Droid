@@ -1,7 +1,7 @@
 # Port ledger
 
-`tools/port_ledger.py` lists every vanilla method next to the Horizon functions that port it, both ways, and
-points at the places where a port exists but isn't wired like vanilla. It answers the questions every parity
+`tools/port_ledger.py` lists every vanilla method beside the Horizon function that ports it, in both
+directions, and points at ports that exist but aren't wired like vanilla. It answers the questions every parity
 fix starts with, without searching:
 
 - where is vanilla's `Class.method` in Horizon (`where`), and which vanilla method does this Rust function
@@ -18,7 +18,7 @@ Rust function with its line span.
 python3 tools/port_ledger.py build                                   # about 20 s; again after pulling
 python3 tools/port_ledger.py where KineticWeapon.damageEntities       # its ports, callees, callers, gaps
 python3 tools/port_ledger.py where ShulkerBulletRenderer              # every method of a class, with status
-python3 tools/port_ledger.py what crates/horizon-client/src/game/spear.rs:150
+python3 tools/port_ledger.py what crates/horizon-client/src/game/items/spear.rs:150
 python3 tools/port_ledger.py class IronGolem                          # method by method: where, or missing
 python3 tools/port_ledger.py issue 3123                               # a GitHub issue (or the report's text)
 python3 tools/port_ledger.py check --base origin/main                 # what this branch touches
@@ -27,6 +27,7 @@ python3 tools/port_ledger.py gaps --kind seam                         # see the 
 python3 tools/port_ledger.py report                                   # .local/port-ledger/report.{md,html}
 python3 tools/port_ledger.py diff old/ledger.json                     # against another build
 python3 tools/port_ledger.py todo --package world/entity/animal       # the next methods with no answer
+python3 tools/port_ledger.py map-check --rust-only                    # verify verdict-map Rust targets without a built ledger
 ```
 
 `--json` on any query gives machine output for agents.
@@ -85,13 +86,14 @@ type where it is known (`self`, a parameter, a `let`, a struct field, a trait to
 
 | Kind | Means | Example it found |
 |---|---|---|
-| `seam` | A vanilla method ported on two paths (the in-frame game, the server-client side in `game/remote*.rs`, the server in `game/lan*.rs` and `src/lan/`), where one path reaches the port of a callee and the other doesn't. Single player runs on the server thread, so this is where most player-visible bugs sit; a gap on the old in-frame path sorts last. | `remote_use` ported `Minecraft.startUseItem` without `LocalPlayer.itemUsed`: the held block never dipped after a placement on a server |
+| `seam` | A vanilla method ported on more than one path (the shared game code the server runs for its players, the server-client side in `game/remote*.rs`, the server's network side in `game/lan*.rs` and `src/lan/`), where one path reaches the port of a callee and another doesn't. Single player runs on the server thread, so this is where most player-visible bugs sit. | `remote_use` ported `Minecraft.startUseItem` without `LocalPlayer.itemUsed`: the held block never dipped after a placement on a server |
 | `client` | A vanilla method with an effect only the client's copy of the world shows (`addParticle`, `playLocalSound`, `itemUsed`, an `isClientSide()` branch), whose port nothing in `game/remote*.rs` reaches. | `AbstractHorse.handleEating`'s happy-villager particle, drawn only on the server's level |
 | `drift` | A port that never names a sound, particle, item, block, effect or game event its vanilla method uses, or lacks one of its rare numbers. Names count however Rust spells them (`Sound::AnvilLand`, `"block.anvil.land"`). | `throw_ender_eye`, the port of `EnderEyeItem.use`, names neither the `used_ender_eye` trigger nor the `projectile_shoot` game event (a lead, not yet checked) |
+| `float` | A vanilla method widens a float literal to double (`vec.add(0.0, -0.04F, 0.0)`: javac folds it to -0.03999999910593033) and its port spells the literal as a double (`-0.04`) and nowhere as the float (`f64::from(0.04_f32)`, `0.04_f32 as f64`, or the widened value written out). The difference is in the eighth digit: invisible in play, but every exact parity trace that reaches it diverges, and it compounds per tick in motion. | `Blaze.customServerAiStep` rises by `(0.3F - y) * 0.3F`; `blaze_server_ai_step` used `(0.3 - y) * 0.3` |
 | `class` | A whole class nothing ports while most of its package is ported. Renderers, sound instances and goals are reached by registration, so no call graph shows them. | `ShulkerBulletRenderer`, `ElytraOnPlayerSoundInstance` |
 | `callee` | A ported method whose ported callee its port never reaches. Noisier: a port may get the value as an argument instead. | `Projectile.shootFromRotation` without `Entity.getKnownMovement`: throws added a stale server velocity; `ServerPlayer.getKnownMovement` without `getVehicle`: a spear's charge ignored the horse |
-| `stale` | A citation whose class or method the pinned version doesn't have (renamed, removed, or a typo). | |
-| `map` | A verdict-map row whose class, method or Rust fn doesn't exist, or whose verdict isn't one of the above. | |
+| `stale` | A citation whose own vanilla class exists but whose method doesn't (renamed, removed, or a typo). A class the pinned version has never heard of (JDK, JOML, Horizon's own) is skipped. | |
+| `map` | A verdict-map row whose class, method or Rust fn doesn't exist, or whose verdict isn't one of the above. `map-check --rust-only` checks the Rust side standalone in CI. | |
 | `unported` | (`gaps --kind unported`) Vanilla methods with no port, ranked by how many vanilla methods call them. | |
 
 Calls to maths, geometry, randomness and text (`Mth`, `AABB`, `Vec3`, `RandomSource`, `Component`) never make
@@ -118,10 +120,38 @@ Verdicts: `port` (the fn that does the method's job), `inline` (the bigger fn it
 a class row `home` with the class's files. `where` names a fn by file, impl type and name, not by line, so rows
 survive edits around them; a row whose class, method or fn doesn't exist shows up as a `map` gap.
 
+`python3 tools/port_ledger.py map-check --rust-only` checks the Rust side of `tools/port_map/*.tsv`
+standalone, without a built ledger: every `port`/`inline` row's file must exist and declare the named
+function (respecting the `Owner::fn` impl or trait owner when given; `file::fn` matches any function of that
+name in the file), and every `home` file must exist. CI runs it on every PR. Existing stale rows that have
+not been repointed yet live in `tools/port_map/known-stale.txt`, which only shrinks: listed rows warn and
+pass, unlisted failures exit non-zero, and baseline entries that now pass or were removed fail too so fixed
+rows are removed from the list.
+
 `todo [--package P] [--limit N] [--after CLASS]` prints the next batch of methods with no answer, whole classes
 at a time, with each class's Java source, home files, and Rust functions in them with similar names: the input
 for whoever (or whichever agent) writes the next batch file. Set `PORT_LEDGER_OUT` to build into another
 directory, so several people can check their own rows at once.
+
+## From a parity trace to the code: `blame`
+
+A parity harness that traces an entity tick by tick (`test_mob_ai_parity.py`: position `p`, motion `v`,
+rotations `r`, `g`, `hp`, `target`, `in`, `move`, `look`) tells where a run first differs from vanilla, not which
+code computed the differing value. `blame ENTITY FIELD...` answers that from the bytecode: the vanilla methods
+an entity's tick runs (its class's `tick` with overrides resolved, and the goals its `registerGoals` builds)
+that write the field, directly or through its setter, the entity's own class first, each with its Rust port and
+the ledger's gaps on it:
+
+```sh
+python3 tools/port_ledger.py blame blaze v      # what writes a blaze's deltaMovement, and where Horizon does it
+```
+
+`test_mob_ai_parity.py` prints these under each mob's first divergence when a ledger has been built (and the
+port of the vanilla frame that drew a random number, when the first difference is a draw). With `--writers` the
+oracle runs under a JFR method trace of the fields' setters (JDK 25), so the list starts with what vanilla
+actually ran: first the methods that set the field at the divergent tick and not at the tick before, then the
+rest that set it that tick. On #542 put back (FloatGoal users not marked as floaters) that puts
+`Mob.jumpInLiquid -> jump_in_liquid` second, after the `LivingEntity.jumpInLiquid` it overrides.
 
 ## Parity harness coverage
 

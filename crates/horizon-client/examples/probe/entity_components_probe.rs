@@ -23,6 +23,9 @@ impl World for Empty {
     fn dimension(&self) -> &str {
         "minecraft:overworld"
     }
+    fn weather(&self) -> (bool, bool) {
+        (false, false)
+    }
     fn biome(&self, _: [i32; 3]) -> String {
         "minecraft:plains".into()
     }
@@ -57,6 +60,11 @@ fn species(id: &str) -> Species {
         "minecraft:pig" => Species::Pig,
         "minecraft:cow" => Species::Cow,
         "minecraft:chicken" => Species::Chicken,
+        "minecraft:parrot" => Species::Parrot,
+        "minecraft:rabbit" => Species::Rabbit,
+        "minecraft:fox" => Species::Fox,
+        "minecraft:axolotl" => Species::Axolotl,
+        "minecraft:salmon" => Species::Salmon,
         other => panic!("no species for {other}"),
     }
 }

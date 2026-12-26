@@ -174,10 +174,8 @@ pub struct GhostView {
 /// What the recipe book shows.
 pub struct Screen<'a> {
     pub book: BookType,
-    /// GUI size and `widthTooNarrow`.
-    pub width: i32,
-    pub height: i32,
-    pub narrow: bool,
+    /// Absolute book corner, shared with input. Overlay and ghost coordinates stay absolute.
+    pub origin: (i32, i32),
     pub mouse: (i32, i32),
     /// `slotSelectTime.currentIndex()`.
     pub index: usize,
@@ -200,8 +198,7 @@ pub struct Screen<'a> {
 impl Screen<'_> {
     /// `RecipeBookComponent.getXOrigin` and `getYOrigin`.
     pub fn origin(&self) -> (i32, i32) {
-        let offset = if self.narrow { 0 } else { 86 };
-        ((self.width - 147) / 2 - offset, (self.height - 166) / 2)
+        self.origin
     }
     fn hovered(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         let (mx, my) = self.mouse;
@@ -239,17 +236,18 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
         },
         IDENTITY,
     );
-    search_box(s, xo + 25, yo + 13, &mut put);
-    // updateTabs.
-    let offset = if s.narrow { 0 } else { 86 };
-    let tab_x = (s.width - 147) / 2 - offset - 30;
-    let tab_y = (s.height - 166) / 2 + 3;
+    // RecipeBookComponent extracts its children (tab bar, search box, filter
+    // button, page) without the mouse while the overlay is open.
+    let mouse_active = s.overlay.is_none();
+    // updateTabs: the tab bar is the first child.
+    let tab_x = xo - 30;
+    let tab_y = yo + 3;
     for (n, tab) in s.tabs.iter().enumerate() {
         let (x, y) = (tab_x, tab_y + 27 * n as i32);
         let mut pose = IDENTITY;
         if tab.anim > 0.0 {
             let squeeze = squeeze(tab.anim);
-            let (cx, cy) = ((x + 8) as f32, (y + 12) as f32);
+            let (cx, cy) = (x as f32 + 35.0 / 2.0, y as f32 + 27.0 / 2.0);
             pose = translate(scale(translate(pose, cx, cy), 1.0, squeeze), -cx, -cy);
         }
         let sprite = if tab.selected {
@@ -273,9 +271,16 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
             None => put(fake(&tab.icons.0, x + 9 + left), pose),
         }
     }
+    search_box(
+        s,
+        xo + 25,
+        yo + 13,
+        mouse_active && s.hovered(xo + 25, yo + 13, 81, 14),
+        &mut put,
+    );
     // The craftable filter.
     let (fx, fy) = (xo + 110, yo + 12);
-    let hover = s.hovered(fx, fy, 26, 16);
+    let hover = mouse_active && s.hovered(fx, fy, 26, 16);
     let prefix = if s.book == BookType::Crafting {
         "recipe_book/"
     } else {
@@ -346,6 +351,13 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
             pose = translate(scale(translate(pose, cx, cy), squeeze, squeeze), -cx, -cy);
         }
         put(sprite_call(sprite, x, y, 25, 25), pose);
+        let highlighted = mouse_active && s.hovered(x, y, 25, 25);
+        if highlighted {
+            put(
+                sprite_call("recipe_book/slot_highlight_back", x, y, 25, 25),
+                pose,
+            );
+        }
         let stack = display_stack(&b.entries, s.index);
         let mut offset = 4;
         if many && same_result_display(&b.entries) {
@@ -369,29 +381,34 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
             },
             pose,
         );
-        if s.hovered(x, y, 25, 25) {
+        if highlighted {
+            put(
+                sprite_call("recipe_book/slot_highlight_front", x, y, 25, 25),
+                pose,
+            );
             hovered = Some((stack, many));
         }
     }
+    // The page's children draw the back button before the forward one.
     let arrows = [
-        (
-            s.pages > 1 && s.page + 1 < s.pages,
-            xo + 93,
-            "recipe_book/page_forward",
-            "gui.recipebook.next_page",
-        ),
         (
             s.pages > 1 && s.page > 0,
             xo + 38,
             "recipe_book/page_backward",
             "gui.recipebook.previous_page",
         ),
+        (
+            s.pages > 1 && s.page + 1 < s.pages,
+            xo + 93,
+            "recipe_book/page_forward",
+            "gui.recipebook.next_page",
+        ),
     ];
     for (visible, x, sprite, key) in arrows {
         if !visible {
             continue;
         }
-        let hover = s.hovered(x, yo + 137, 12, 17);
+        let hover = mouse_active && s.hovered(x, yo + 137, 12, 17);
         let id = if hover {
             format!("{sprite}_highlighted")
         } else {
@@ -421,17 +438,35 @@ pub fn draw(s: &Screen) -> Vec<Drawn> {
     out
 }
 
-/// `GhostSlots.extractRenderState` for a container whose corner is `(left, top)`.
+/// `GhostSlots.extractRenderState` for a container whose corner is `(left, top)`:
+/// the offset is added to the slot coordinates, with no pose translation.
 pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView]) -> Vec<Drawn> {
     let mut out = Vec::new();
     let mut put = |call: Call, pose: [f32; 6]| out.push(Drawn { call, pose });
-    let pose = translate(IDENTITY, left as f32, top as f32);
     for g in ghosts.iter().filter(|g| !g.items.is_empty()) {
-        let (x, y) = (g.x, g.y);
+        let (x, y) = (g.x.saturating_add(left), g.y.saturating_add(top));
         if g.result && big {
-            put(fill(x - 4, y - 4, x + 20, y + 20, 822_018_048), pose);
+            put(
+                fill(
+                    x.saturating_sub(4),
+                    y.saturating_sub(4),
+                    x.saturating_add(20),
+                    y.saturating_add(20),
+                    822_018_048,
+                ),
+                IDENTITY,
+            );
         } else {
-            put(fill(x, y, x + 16, y + 16, 822_018_048), pose);
+            put(
+                fill(
+                    x,
+                    y,
+                    x.saturating_add(16),
+                    y.saturating_add(16),
+                    822_018_048,
+                ),
+                IDENTITY,
+            );
         }
         let stack = g.items[index % g.items.len()].clone();
         put(
@@ -441,9 +476,18 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
                 x,
                 y,
             },
-            pose,
+            IDENTITY,
         );
-        put(fill(x, y, x + 16, y + 16, 822_083_583), pose);
+        put(
+            fill(
+                x,
+                y,
+                x.saturating_add(16),
+                y.saturating_add(16),
+                822_083_583,
+            ),
+            IDENTITY,
+        );
         if g.result {
             put(
                 Call::Item {
@@ -452,7 +496,7 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
                     x,
                     y,
                 },
-                pose,
+                IDENTITY,
             );
         }
     }
@@ -502,10 +546,10 @@ fn same_result_display(entries: &[Vec<ItemStack>]) -> bool {
 }
 
 /// `EditBox.extractWidgetRenderState` for the recipe book's search box.
-fn search_box(s: &Screen, x: i32, y: i32, put: &mut impl FnMut(Call, [f32; 6])) {
+fn search_box(s: &Screen, x: i32, y: i32, hovered: bool, put: &mut impl FnMut(Call, [f32; 6])) {
     let b = s.search;
     let (w, h) = (81, 9 + 5);
-    let sprite = if b.focused {
+    let sprite = if b.focused || hovered {
         "widget/text_field_highlighted"
     } else {
         "widget/text_field"
@@ -680,12 +724,26 @@ fn overlay(s: &Screen, o: &OverlayView, put: &mut impl FnMut(Call, [f32; 6])) {
         );
         put(sprite_call(&id, bx, by, 24, 24), IDENTITY);
         let (gx, gy) = ((bx + 2) as f32, (by + 2) as f32);
+        // Vanilla's three cells occupy 20 pixels (two 7-pixel steps and
+        // a 6-pixel item). Larger custom grids share those same inner bounds.
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (0.0_f32, 0.0_f32, 2.0_f32, 2.0_f32);
+        for (cx, cy, _) in &r.cells {
+            min_x = min_x.min(*cx as f32);
+            min_y = min_y.min(*cy as f32);
+            max_x = max_x.max(*cx as f32);
+            max_y = max_y.max(*cy as f32);
+        }
+        let fit = (20.0 / ((max_x - min_x) * 7.0 + 6.0)).min(20.0 / ((max_y - min_y) * 7.0 + 6.0));
         for (cx, cy, items) in &r.cells {
             let pose = translate(
                 scale(
-                    translate(IDENTITY, gx + (3 + cx * 7) as f32, gy + (3 + cy * 7) as f32),
-                    0.375,
-                    0.375,
+                    translate(
+                        IDENTITY,
+                        gx + (3.0 + (*cx as f32 - min_x) * 7.0) * fit,
+                        gy + (3.0 + (*cy as f32 - min_y) * 7.0) * fit,
+                    ),
+                    0.375 * fit,
+                    0.375 * fit,
                 ),
                 -8.0,
                 -8.0,
@@ -706,11 +764,13 @@ fn overlay(s: &Screen, o: &OverlayView, put: &mut impl FnMut(Call, [f32; 6])) {
 /// The ingredient cells a recipe shows in the overlay
 /// (`OverlayCraftingRecipeButton` / `OverlaySmeltingRecipeButton.calculateIngredientsPositions`).
 pub fn overlay_cells(book: &Book, entry: &Entry) -> Vec<(i32, i32, Vec<ItemStack>)> {
-    let stacks = |ingredient| -> Vec<ItemStack> {
-        book.items_of(ingredient)
-            .iter()
-            .map(|i| ItemStack::new(i, 1))
-            .collect()
+    let stacks = |ingredient: &crate::crafting::Ingredient| -> Vec<ItemStack> {
+        ingredient.shown.clone().unwrap_or_else(|| {
+            book.items_of(ingredient)
+                .iter()
+                .map(|i| ItemStack::new(i, 1))
+                .collect()
+        })
     };
     let mut out = Vec::new();
     match &entry.display {
@@ -732,3 +792,7 @@ pub fn overlay_cells(book: &Book, entry: &Entry) -> Vec<(i32, i32, Vec<ItemStack
     out.retain(|c| !c.2.is_empty());
     out
 }
+
+#[cfg(test)]
+#[path = "recipe_book_screen/overlay_tests.rs"]
+mod overlay_tests;

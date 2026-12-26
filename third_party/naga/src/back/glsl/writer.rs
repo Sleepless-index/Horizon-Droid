@@ -534,6 +534,7 @@ impl<'a, W: Write> Writer<'a, W> {
             | TypeInner::Sampler { .. }
             | TypeInner::AccelerationStructure { .. }
             | TypeInner::RayQuery { .. }
+            | TypeInner::HitObject
             | TypeInner::BindingArray { .. }
             | TypeInner::CooperativeMatrix { .. } => {
                 return Err(Error::Custom(format!("Unable to write type {inner:?}")))
@@ -596,12 +597,7 @@ impl<'a, W: Write> Writer<'a, W> {
             Ic::Sampled { kind, multi: true } => ("sampler", S { kind, width: 4 }, "MS", ""),
             Ic::Sampled { kind, multi: false } => ("sampler", S { kind, width: 4 }, "", ""),
             Ic::Depth { multi: true } => ("sampler", float, "MS", ""),
-            Ic::Depth { multi: false } => {
-                let has_cmp = self.module.types.iter().any(|(_, ty)| {
-                    matches!(ty.inner, TypeInner::Sampler { comparison: true })
-                });
-                ("sampler", float, "", if has_cmp { "Shadow" } else { "" })
-            }
+            Ic::Depth { multi: false } => ("sampler", float, "", "Shadow"),
             Ic::Storage { format, .. } => ("image", format.into(), "", ""),
             Ic::External => unimplemented!(),
         };
@@ -935,6 +931,41 @@ impl<'a, W: Write> Writer<'a, W> {
                     _ => {}
                 }
             }
+
+            if let Expression::Binary {
+                op: crate::BinaryOperator::Modulo,
+                left,
+                right,
+            } = *expr
+            {
+                // Integer `%` is lowered to `left - right * (left / right)` in
+                // write_expr (`BinaryOperation::ModuloInt`), which references each
+                // operand twice, so bake both to avoid re-evaluating them.
+                if let Some(crate::ScalarKind::Sint | crate::ScalarKind::Uint) = inner.scalar_kind()
+                {
+                    self.need_bake_expressions.insert(left);
+                    self.need_bake_expressions.insert(right);
+                }
+            }
+
+            if let Expression::Select {
+                condition,
+                accept,
+                reject,
+            } = *expr
+            {
+                // Componentwise `select` below names each operand once per component.
+                if !self.options.version.supports_integer_mix()
+                    && !matches!(inner.scalar_kind(), Some(crate::ScalarKind::Float))
+                {
+                    let cond_inner = info[condition].ty.inner_with(&self.module.types);
+                    if let TypeInner::Vector { .. } = *cond_inner {
+                        self.need_bake_expressions.insert(condition);
+                        self.need_bake_expressions.insert(accept);
+                        self.need_bake_expressions.insert(reject);
+                    }
+                }
+            }
         }
 
         for statement in func.body.iter() {
@@ -999,11 +1030,7 @@ impl<'a, W: Write> Writer<'a, W> {
                 "_immediates_binding_{}",
                 shader_stage_to_str(self.entry_point.stage)
             )?,
-            (&None, _) => write!(
-                self.out,
-                "{}",
-                &self.names[&NameKey::GlobalVariable(handle)]
-            )?,
+            (&None, _) => write!(self.out, "{}", self.names[&NameKey::GlobalVariable(handle)])?,
         }
 
         Ok(())
@@ -1069,15 +1096,11 @@ impl<'a, W: Write> Writer<'a, W> {
                 match built_in {
                     crate::BuiltIn::Position { invariant: true } => {
                         match (self.options.version, self.entry_point.stage) {
-                            (
-                                Version::Embedded {
-                                    version: 300,
-                                    is_webgl: true,
-                                },
-                                ShaderStage::Fragment,
-                            ) => {
-                                // `invariant gl_FragCoord` is not allowed in WebGL2 and possibly
-                                // OpenGL ES in general (waiting on confirmation).
+                            (Version::Embedded { .. }, ShaderStage::Fragment) => {
+                                // `invariant gl_FragCoord` is illegal in all OpenGL ES versions:
+                                // `invariant` may only qualify writable variables, and
+                                // `gl_FragCoord` is read-only in the fragment stage
+                                // (GLSL ES 3.00 spec §4.6.1, same language through 3.20).
                                 //
                                 // See https://github.com/KhronosGroup/WebGL/issues/3518
                             }
@@ -1307,7 +1330,7 @@ impl<'a, W: Write> Writer<'a, W> {
 
             // Write the argument name
             // The leading space is important
-            write!(this.out, " {}", &this.names[&ctx.argument_key(i as u32)])?;
+            write!(this.out, " {}", this.names[&ctx.argument_key(i as u32)])?;
 
             // Write array size
             match this.module.types[arg.ty].inner {
@@ -1563,7 +1586,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     write!(
                         self.out,
                         " {}",
-                        &self.names[&NameKey::StructMember(handle, idx as u32)]
+                        self.names[&NameKey::StructMember(handle, idx as u32)]
                     )?;
                     // Write [size]
                     self.write_array_size(base, size)?;
@@ -1581,7 +1604,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     writeln!(
                         self.out,
                         " {};",
-                        &self.names[&NameKey::StructMember(handle, idx as u32)]
+                        self.names[&NameKey::StructMember(handle, idx as u32)]
                     )?;
                 }
             }
@@ -1635,8 +1658,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     } = ctx.expressions[handle]
                     {
                         if let TypeInner::Image {
-                            class:
-                                crate::ImageClass::Sampled { .. } | crate::ImageClass::Depth { .. },
+                            class: crate::ImageClass::Sampled { .. },
                             ..
                         } = *ctx.resolve_type(image, &self.module.types)
                         {
@@ -1895,9 +1917,8 @@ impl<'a, W: Write> Writer<'a, W> {
                                             let return_struct = "_tmp_return";
                                             write!(
                                                 self.out,
-                                                "{} {} = ",
-                                                &self.names[&NameKey::Type(result.ty)],
-                                                return_struct
+                                                "{ty} {return_struct} = ",
+                                                ty = self.names[&NameKey::Type(result.ty)],
                                             )?;
                                             self.write_expr(value, ctx)?;
                                             writeln!(self.out, ";")?;
@@ -1935,7 +1956,7 @@ impl<'a, W: Write> Writer<'a, W> {
                                         writeln!(
                                             self.out,
                                             ".{};",
-                                            &self.names
+                                            self.names
                                                 [&NameKey::StructMember(result.ty, index as u32)]
                                         )?;
                                         write!(self.out, "{level}")?;
@@ -2058,7 +2079,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     write!(self.out, " = ")?;
                     self.named_expressions.insert(expr, name);
                 }
-                write!(self.out, "{}(", &self.names[&NameKey::Function(function)])?;
+                write!(self.out, "{}(", self.names[&NameKey::Function(function)])?;
                 let arguments: Vec<_> = arguments
                     .iter()
                     .enumerate()
@@ -2118,22 +2139,31 @@ impl<'a, W: Write> Writer<'a, W> {
                         write!(self.out, ", ")?;
                         if let crate::AtomicFunction::Subtract = *fun {
                             // Emulate `atomicSub` with `atomicAdd` by negating the value.
-                            write!(self.out, "-")?;
+                            //
+                            // Use a space to avoid accidentally producing a prefix increment
+                            // (`--`).
+                            write!(self.out, "- ")?;
                         }
                         self.write_expr(value, ctx)?;
                         writeln!(self.out, ");")?;
                     }
                 }
             }
-            // Stores a value into an image.
             Statement::ImageAtomic {
                 image,
                 coordinate,
                 array_index,
                 fun,
                 value,
+                result,
             } => {
                 write!(self.out, "{level}")?;
+                if let Some(result) = result {
+                    let name = Baked(result).to_string();
+                    self.write_type(ctx.info[result].ty.handle().unwrap())?;
+                    write!(self.out, " {name} = ")?;
+                    self.named_expressions.insert(result, name);
+                }
                 self.write_image_atomic(ctx, image, coordinate, array_index, fun, value)?
             }
             Statement::RayQuery { .. } => unreachable!(),
@@ -2272,8 +2302,32 @@ impl<'a, W: Write> Writer<'a, W> {
                 }
                 writeln!(self.out, ");")?;
             }
+            Statement::SubgroupBallotFindBit {
+                order,
+                argument,
+                result,
+            } => {
+                write!(self.out, "{level}")?;
+                let res_name = Baked(result).to_string();
+                let res_ty = ctx.info[result].ty.inner_with(&self.module.types);
+                self.write_value_type(res_ty)?;
+                write!(self.out, " {res_name} = ")?;
+                self.named_expressions.insert(result, res_name);
+
+                match order {
+                    crate::BallotFindBitOrder::Lsb => {
+                        write!(self.out, "subgroupBallotFindLSB(")?;
+                    }
+                    crate::BallotFindBitOrder::Msb => {
+                        write!(self.out, "subgroupBallotFindMSB(")?;
+                    }
+                }
+                self.write_expr(argument, ctx)?;
+                writeln!(self.out, ");")?;
+            }
             Statement::CooperativeStore { .. } => unimplemented!(),
-            Statement::RayPipelineFunction(_) => unimplemented!(),
+            Statement::RayPipelineFunction(_) | Statement::HitObject { .. } => unimplemented!(),
+            Statement::DebugPrintf { .. } => unimplemented!(),
         }
 
         Ok(())
@@ -2478,7 +2532,7 @@ impl<'a, W: Write> Writer<'a, W> {
                         write!(
                             self.out,
                             ".{}",
-                            &self.names[&NameKey::StructMember(ty, index)]
+                            self.names[&NameKey::StructMember(ty, index)]
                         )?
                     }
                     ref other => return Err(Error::Custom(format!("Cannot index {other:?}"))),
@@ -2498,7 +2552,7 @@ impl<'a, W: Write> Writer<'a, W> {
             }
             // Function arguments are written as the argument name
             Expression::FunctionArgument(pos) => {
-                write!(self.out, "{}", &self.names[&ctx.argument_key(pos)])?
+                write!(self.out, "{}", self.names[&ctx.argument_key(pos)])?
             }
             // Global variables need some special work for their name but
             // `get_global_name` does the work for us
@@ -2767,25 +2821,8 @@ impl<'a, W: Write> Writer<'a, W> {
                                 write!(self.out, "textureSize(")?;
                                 self.write_expr(image, ctx)?;
                                 if let Some(expr) = level {
-                                    let cast_to_int = matches!(
-                                        *ctx.resolve_type(expr, &self.module.types),
-                                        TypeInner::Scalar(crate::Scalar {
-                                            kind: crate::ScalarKind::Uint,
-                                            ..
-                                        })
-                                    );
-
                                     write!(self.out, ", ")?;
-
-                                    if cast_to_int {
-                                        write!(self.out, "int(")?;
-                                    }
-
-                                    self.write_expr(expr, ctx)?;
-
-                                    if cast_to_int {
-                                        write!(self.out, ")")?;
-                                    }
+                                    self.write_expr_as_int(expr, ctx)?;
                                 } else if !multi {
                                     // All textureSize calls requires an lod argument
                                     // except for multisampled samplers
@@ -2884,6 +2921,9 @@ impl<'a, W: Write> Writer<'a, W> {
                         | Bo::Equal
                         | Bo::NotEqual => BinaryOperation::VectorCompare,
                         Bo::Modulo if scalar.kind == Sk::Float => BinaryOperation::Modulo,
+                        Bo::Modulo if scalar.kind == Sk::Sint || scalar.kind == Sk::Uint => {
+                            BinaryOperation::ModuloInt
+                        }
                         Bo::And if scalar.kind == Sk::Bool => {
                             op = crate::BinaryOperator::LogicalAnd;
                             BinaryOperation::VectorComponentWise
@@ -2899,6 +2939,11 @@ impl<'a, W: Write> Writer<'a, W> {
                             Bo::Modulo => BinaryOperation::Modulo,
                             _ => BinaryOperation::Other,
                         },
+                        (Some(Sk::Sint | Sk::Uint), _) | (_, Some(Sk::Sint | Sk::Uint))
+                            if op == Bo::Modulo =>
+                        {
+                            BinaryOperation::ModuloInt
+                        }
                         (Some(Sk::Bool), Some(Sk::Bool)) => match op {
                             Bo::InclusiveOr => {
                                 op = crate::BinaryOperator::LogicalOr;
@@ -2956,18 +3001,11 @@ impl<'a, W: Write> Writer<'a, W> {
 
                         write!(self.out, ")")?;
                     }
-                    // TODO: handle undefined behavior of BinaryOperator::Modulo
-                    //
-                    // sint:
-                    // if right == 0 return 0
-                    // if left == min(type_of(left)) && right == -1 return 0
-                    // if sign(left) == -1 || sign(right) == -1 return result as defined by WGSL
-                    //
-                    // uint:
-                    // if right == 0 return 0
-                    //
-                    // float:
-                    // if right == 0 return ? see https://github.com/gpuweb/gpuweb/issues/2798
+                    // Signed/unsigned integer `%` with a negative operand is handled by
+                    // `BinaryOperation::ModuloInt` below. Remaining TODO: the degenerate
+                    // div-by-zero / `INT_MIN % -1` cases (this backend also leaves integer
+                    // `/` unguarded), and float `% 0` (see
+                    // https://github.com/gpuweb/gpuweb/issues/2798).
                     BinaryOperation::Modulo => {
                         write!(self.out, "(")?;
 
@@ -2983,6 +3021,23 @@ impl<'a, W: Write> Writer<'a, W> {
                         write!(self.out, ")")?;
 
                         write!(self.out, ")")?;
+                    }
+                    BinaryOperation::ModuloInt => {
+                        // GLSL's `%` is undefined when either operand is negative.
+                        // Integer division truncates toward zero (which is well
+                        // defined), so reconstruct the remainder as `e1 - e2 * (e1 / e2)`.
+                        // This matches WGSL's truncated `%` for all operands; the
+                        // degenerate `x % 0` / `INT_MIN % -1` cases stay consistent
+                        // with this backend's unguarded integer `/`.
+                        write!(self.out, "(")?;
+                        self.write_expr(left, ctx)?;
+                        write!(self.out, " - ")?;
+                        self.write_expr(right, ctx)?;
+                        write!(self.out, " * (")?;
+                        self.write_expr(left, ctx)?;
+                        write!(self.out, " / ")?;
+                        self.write_expr(right, ctx)?;
+                        write!(self.out, "))")?;
                     }
                     BinaryOperation::Other => {
                         write!(self.out, "(")?;
@@ -3009,16 +3064,46 @@ impl<'a, W: Write> Writer<'a, W> {
                     false
                 };
 
-                // TODO: Boolean mix on desktop required GL_EXT_shader_integer_mix
                 if vec_select {
-                    // Glsl defines that for mix when the condition is a boolean the first element
-                    // is picked if condition is false and the second if condition is true
-                    write!(self.out, "mix(")?;
-                    self.write_expr(reject, ctx)?;
-                    write!(self.out, ", ")?;
-                    self.write_expr(accept, ctx)?;
-                    write!(self.out, ", ")?;
-                    self.write_expr(condition, ctx)?;
+                    let result_ty = ctx.resolve_type(accept, &self.module.types);
+                    let size = match *result_ty {
+                        TypeInner::Vector { size, .. } => size,
+                        _ => unreachable!(),
+                    };
+                    let is_float =
+                        matches!(result_ty.scalar_kind(), Some(crate::ScalarKind::Float));
+
+                    if is_float || self.options.version.supports_integer_mix() {
+                        // Glsl defines that for mix when the condition is a boolean the first
+                        // element is picked if condition is false and the second if condition
+                        // is true
+                        write!(self.out, "mix(")?;
+                        self.write_expr(reject, ctx)?;
+                        write!(self.out, ", ")?;
+                        self.write_expr(accept, ctx)?;
+                        write!(self.out, ", ")?;
+                        self.write_expr(condition, ctx)?;
+                        write!(self.out, ")")?;
+                    } else {
+                        // No integer `mix` before GLSL 4.50 / ES 3.10.
+                        self.write_value_type(result_ty)?;
+                        write!(self.out, "(")?;
+
+                        for i in 0..size as usize {
+                            if i != 0 {
+                                write!(self.out, ", ")?;
+                            }
+
+                            self.write_expr(condition, ctx)?;
+                            write!(self.out, ".{} ? ", back::COMPONENTS[i])?;
+                            self.write_expr(accept, ctx)?;
+                            write!(self.out, ".{} : ", back::COMPONENTS[i])?;
+                            self.write_expr(reject, ctx)?;
+                            write!(self.out, ".{}", back::COMPONENTS[i])?;
+                        }
+
+                        write!(self.out, ")")?;
+                    }
                 } else {
                     write!(self.out, "(")?;
                     self.write_expr(condition, ctx)?;
@@ -3026,9 +3111,8 @@ impl<'a, W: Write> Writer<'a, W> {
                     self.write_expr(accept, ctx)?;
                     write!(self.out, " : ")?;
                     self.write_expr(reject, ctx)?;
+                    write!(self.out, ")")?;
                 }
-
-                write!(self.out, ")")?
             }
             // `Derivative` is a function call to a glsl provided function
             Expression::Derivative { axis, ctrl, expr } => {
@@ -3731,92 +3815,66 @@ impl<'a, W: Write> Writer<'a, W> {
                     write!(self.out, ")")?
                 }
             }
-            // `As` is always a call.
-            // If `convert` is true the function name is the type
-            // Else the function name is one of the glsl provided bitcast functions
-            Expression::As {
-                expr,
-                kind: target_kind,
-                convert,
-            } => {
+            // `As` is always a call, whose name is the target type.
+            Expression::As { expr, target } => {
                 let inner = ctx.resolve_type(expr, &self.module.types);
-                match convert {
-                    Some(width) => {
-                        // this is similar to `write_type`, but with the target kind
-                        let scalar = glsl_scalar(crate::Scalar {
-                            kind: target_kind,
-                            width,
-                        })?;
-                        match *inner {
-                            TypeInner::Matrix { columns, rows, .. } => write!(
-                                self.out,
-                                "{}mat{}x{}",
-                                scalar.prefix, columns as u8, rows as u8
-                            )?,
-                            TypeInner::Vector { size, .. } => {
-                                write!(self.out, "{}vec{}", scalar.prefix, size as u8)?
-                            }
-                            _ => write!(self.out, "{}", scalar.full)?,
-                        }
-
-                        write!(self.out, "(")?;
-                        self.write_expr(expr, ctx)?;
-                        write!(self.out, ")")?
+                // this is similar to `write_type`, but with the target scalar
+                let scalar = glsl_scalar(target)?;
+                match *inner {
+                    TypeInner::Matrix { columns, rows, .. } => write!(
+                        self.out,
+                        "{}mat{}x{}",
+                        scalar.prefix, columns as u8, rows as u8
+                    )?,
+                    TypeInner::Vector { size, .. } => {
+                        write!(self.out, "{}vec{}", scalar.prefix, size as u8)?
                     }
-                    None => {
-                        use crate::ScalarKind as Sk;
-
-                        let target_vector_type = match *inner {
-                            TypeInner::Vector { size, scalar } => Some(TypeInner::Vector {
-                                size,
-                                scalar: crate::Scalar {
-                                    kind: target_kind,
-                                    width: scalar.width,
-                                },
-                            }),
-                            _ => None,
-                        };
-
-                        let source_kind = inner.scalar_kind().unwrap();
-
-                        match (source_kind, target_kind, target_vector_type) {
-                            // No conversion needed
-                            (Sk::Sint, Sk::Sint, _)
-                            | (Sk::Uint, Sk::Uint, _)
-                            | (Sk::Float, Sk::Float, _)
-                            | (Sk::Bool, Sk::Bool, _) => {
-                                self.write_expr(expr, ctx)?;
-                                return Ok(());
-                            }
-
-                            // Cast to/from floats
-                            (Sk::Float, Sk::Sint, _) => write!(self.out, "floatBitsToInt")?,
-                            (Sk::Float, Sk::Uint, _) => write!(self.out, "floatBitsToUint")?,
-                            (Sk::Sint, Sk::Float, _) => write!(self.out, "intBitsToFloat")?,
-                            (Sk::Uint, Sk::Float, _) => write!(self.out, "uintBitsToFloat")?,
-
-                            // Cast between vector types
-                            (_, _, Some(vector)) => {
-                                self.write_value_type(&vector)?;
-                            }
-
-                            // There is no way to bitcast between Uint/Sint in glsl. Use constructor conversion
-                            (Sk::Uint | Sk::Bool, Sk::Sint, None) => write!(self.out, "int")?,
-                            (Sk::Sint | Sk::Bool, Sk::Uint, None) => write!(self.out, "uint")?,
-                            (Sk::Bool, Sk::Float, None) => write!(self.out, "float")?,
-                            (Sk::Sint | Sk::Uint | Sk::Float, Sk::Bool, None) => {
-                                write!(self.out, "bool")?
-                            }
-
-                            (Sk::AbstractInt | Sk::AbstractFloat, _, _)
-                            | (_, Sk::AbstractInt | Sk::AbstractFloat, _) => unreachable!(),
-                        };
-
-                        write!(self.out, "(")?;
-                        self.write_expr(expr, ctx)?;
-                        write!(self.out, ")")?;
-                    }
+                    _ => write!(self.out, "{}", scalar.full)?,
                 }
+
+                write!(self.out, "(")?;
+                self.write_expr(expr, ctx)?;
+                write!(self.out, ")")?
+            }
+            // `Bitcast` is a call to one of the glsl provided bitcast functions,
+            // or to a constructor when only the signedness of an integer changes.
+            Expression::Bitcast { expr, ty } => {
+                use crate::ScalarKind as Sk;
+
+                let inner = ctx.resolve_type(expr, &self.module.types);
+                let target = &self.module.types[ty].inner;
+
+                if inner == target {
+                    return self.write_expr(expr, ctx);
+                }
+
+                let unsupported =
+                    || Error::Custom(format!("GLSL cannot bitcast from {inner:?} to {target:?}"));
+                let (Some((src_size, src)), Some((dst_size, dst))) = (
+                    inner.vector_size_and_scalar(),
+                    target.vector_size_and_scalar(),
+                ) else {
+                    return Err(unsupported());
+                };
+                if src_size != dst_size {
+                    return Err(unsupported());
+                }
+
+                match (src.kind, dst.kind) {
+                    (Sk::Float, Sk::Sint) if src.width == 4 => write!(self.out, "floatBitsToInt")?,
+                    (Sk::Float, Sk::Uint) if src.width == 4 => write!(self.out, "floatBitsToUint")?,
+                    (Sk::Sint, Sk::Float) if src.width == 4 => write!(self.out, "intBitsToFloat")?,
+                    (Sk::Uint, Sk::Float) if src.width == 4 => write!(self.out, "uintBitsToFloat")?,
+                    // There is no way to bitcast between Uint/Sint in glsl. Use constructor conversion
+                    (Sk::Uint, Sk::Sint) | (Sk::Sint, Sk::Uint) => {
+                        self.write_value_type(target)?;
+                    }
+                    _ => return Err(unsupported()),
+                };
+
+                write!(self.out, "(")?;
+                self.write_expr(expr, ctx)?;
+                write!(self.out, ")")?;
             }
             // These expressions never show up in `Emit`.
             Expression::CallResult(_)
@@ -3834,8 +3892,39 @@ impl<'a, W: Write> Writer<'a, W> {
             // not supported yet
             Expression::RayQueryGetIntersection { .. }
             | Expression::RayQueryVertexPositions { .. }
+            | Expression::HitObjectQuery { .. }
             | Expression::CooperativeLoad { .. }
             | Expression::CooperativeMultiplyAdd { .. } => unreachable!(),
+        }
+
+        Ok(())
+    }
+
+    /// Writes `expr`, wrapped in `int(...)` if it is an unsigned scalar.
+    ///
+    /// GLSL image functions only take `int` levels and sample indices, while WGSL also
+    /// allows `u32`.
+    fn write_expr_as_int(
+        &mut self,
+        expr: Handle<crate::Expression>,
+        ctx: &back::FunctionCtx,
+    ) -> BackendResult {
+        let cast_to_int = matches!(
+            *ctx.resolve_type(expr, &self.module.types),
+            TypeInner::Scalar(crate::Scalar {
+                kind: crate::ScalarKind::Uint,
+                ..
+            })
+        );
+
+        if cast_to_int {
+            write!(self.out, "int(")?;
+        }
+
+        self.write_expr(expr, ctx)?;
+
+        if cast_to_int {
+            write!(self.out, ")")?;
         }
 
         Ok(())
@@ -3857,7 +3946,7 @@ impl<'a, W: Write> Writer<'a, W> {
             CLAMPED_LOD_SUFFIX
         )?;
         // Write the lod that will be clamped
-        self.write_expr(level_expr, ctx)?;
+        self.write_expr_as_int(level_expr, ctx)?;
         // Set the min value to 0 and start a call to `textureQueryLevels` to get
         // the maximum value
         write!(self.out, ", 0, textureQueryLevels(")?;
@@ -4111,7 +4200,12 @@ impl<'a, W: Write> Writer<'a, W> {
                 };
                 ("imageLoad", policy)
             }
-            crate::ImageClass::Depth { multi: _ } => ("texelFetch", self.policies.image_load),
+            // TODO: Is there even a function for this?
+            crate::ImageClass::Depth { multi: _ } => {
+                return Err(Error::Custom(
+                    "WGSL `textureLoad` from depth textures is not supported in GLSL".to_string(),
+                ))
+            }
             crate::ImageClass::External => unimplemented!(),
         };
 
@@ -4192,7 +4286,7 @@ impl<'a, W: Write> Writer<'a, W> {
             if let Some(level_expr) = level {
                 // Separate the image from the lod
                 write!(self.out, ", ")?;
-                self.write_expr(level_expr, ctx)?;
+                self.write_expr_as_int(level_expr, ctx)?;
             }
             // Close the `textureSize` call
             write!(self.out, ")")?;
@@ -4262,7 +4356,7 @@ impl<'a, W: Write> Writer<'a, W> {
             // the number of samples the image has.
             if let Some(sample_expr) = sample {
                 write!(self.out, ", clamp(")?;
-                self.write_expr(sample_expr, ctx)?;
+                self.write_expr_as_int(sample_expr, ctx)?;
                 // Set the min value to 0 and start the call to `textureSamples`
                 write!(self.out, ", 0, textureSamples(")?;
                 self.write_expr(image, ctx)?;
@@ -4271,63 +4365,40 @@ impl<'a, W: Write> Writer<'a, W> {
                 writeln!(self.out, ") - 1)")?;
             }
         } else if let Some(sample_or_level) = sample.or(level) {
-            // GLSL only support SInt on this field while WGSL support also UInt
-            let cast_to_int = matches!(
-                *ctx.resolve_type(sample_or_level, &self.module.types),
-                TypeInner::Scalar(crate::Scalar {
-                    kind: crate::ScalarKind::Uint,
-                    ..
-                })
-            );
-
             // If no bounds checking is need just add the sample or level argument
             // after the coordinates
             write!(self.out, ", ")?;
-
-            if cast_to_int {
-                write!(self.out, "int(")?;
-            }
-
-            self.write_expr(sample_or_level, ctx)?;
-
-            if cast_to_int {
-                write!(self.out, ")")?;
-            }
+            self.write_expr_as_int(sample_or_level, ctx)?;
         }
 
         // Close the image load function.
         write!(self.out, ")")?;
-        if matches!(class, crate::ImageClass::Depth { .. }) {
-            write!(self.out, ".x")?;
-        }
 
         // If we were using the `ReadZeroSkipWrite` policy we need to end the first branch
         // (which is taken if the condition is `true`) with a colon (`:`) and write the
         // second branch which is just a 0 value.
         if let proc::BoundsCheckPolicy::ReadZeroSkipWrite = policy {
-            if matches!(class, crate::ImageClass::Depth { .. }) {
-                write!(self.out, " : 0.0)")?;
-            } else {
-                // Get the kind of the output value.
-                let kind = match class {
-                    crate::ImageClass::Sampled { kind, .. } => kind,
-                    _ => unreachable!(),
-                };
+            // Get the kind of the output value.
+            let kind = match class {
+                // Only sampled images can reach here since storage images
+                // don't need bounds checks and depth images aren't implemented
+                crate::ImageClass::Sampled { kind, .. } => kind,
+                _ => unreachable!(),
+            };
 
-                // End the first branch
-                write!(self.out, " : ")?;
-                // Write the 0 value
-                write!(
-                    self.out,
-                    "{}vec4(",
-                    glsl_scalar(crate::Scalar { kind, width: 4 })?.prefix,
-                )?;
-                self.write_zero_init_scalar(kind)?;
-                // Close the zero value constructor
-                write!(self.out, ")")?;
-                // Close the parentheses surrounding our ternary
-                write!(self.out, ")")?;
-            }
+            // End the first branch
+            write!(self.out, " : ")?;
+            // Write the 0 value
+            write!(
+                self.out,
+                "{}vec4(",
+                glsl_scalar(crate::Scalar { kind, width: 4 })?.prefix,
+            )?;
+            self.write_zero_init_scalar(kind)?;
+            // Close the zero value constructor
+            write!(self.out, ")")?;
+            // Close the parentheses surrounding our ternary
+            write!(self.out, ")")?;
         }
 
         Ok(())

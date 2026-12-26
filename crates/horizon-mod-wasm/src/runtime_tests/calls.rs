@@ -1,0 +1,815 @@
+//! Calls cross by name (#18253): a mod links each call it makes by its name and signature, and
+//! the game compares the mod's table of calls with its own when it loads.
+use super::*;
+use horizon_mod_runtime::dispatch_failures::dispatch_failure_counter as failure_counter;
+
+const NEXT_LONG: (&str, &str) = ("StructureRandom", "next_long");
+
+/// A guest importing `imports` (wasm import names) and answering `CALLS` with `table`; every
+/// other export runs `body`.
+fn member(imports: &[&str], table: &[(String, u64, bool)], body: &str) -> Vec<u8> {
+    member_of(*mod_api::wire::LAYOUT, imports, table, body)
+}
+
+/// [`member`], answering core `layout`.
+fn member_of(layout: u64, imports: &[&str], table: &[(String, u64, bool)], body: &str) -> Vec<u8> {
+    let declared: String = imports
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            format!(r#"(import "horizon" "{name}" (func $call{i} (param i32 i32 i32 i32) (result i32)))"#)
+        })
+        .collect();
+    let mut bytes = Writer::new();
+    bytes.put(&table.to_vec());
+    let stores: String = bytes
+        .bytes()
+        .iter()
+        .enumerate()
+        .map(|(offset, byte)| format!("i32.const {} i32.const {byte} i32.store8 ", 4096 + offset))
+        .collect();
+    wat::parse_str(format!(
+        r#"(module
+      (@custom "dylink.0" "\01\04\00\00\00\00")
+      (import "env" "memory" (memory 1))
+      {declared}
+      (func (export "horizon_layout") (result i64) i64.const {layout})
+      (func (export "horizon_in") (param i32) (result i32) i32.const 512)
+      (global $calls (mut i32) (i32.const 0))
+      (func (export "horizon_hook") (param i32) (result i64)
+        local.get 0 i32.const {calls} i32.eq if (result i64)
+          {stores} i64.const {answer}
+        else
+          global.get $calls i32.const 1 i32.add global.set $calls {body}
+        end))"#,
+        calls = mod_api::wire::CALLS as i32,
+        answer = (4096u64 << 32) | bytes.bytes().len() as u64,
+    ))
+    .unwrap()
+}
+
+fn load(members: &[(&str, &[u8])]) -> Result<Vec<WasmMod>, Refusal> {
+    let members: Vec<_> = members
+        .iter()
+        .map(|(name, module)| Member { name, module })
+        .collect();
+    WasmMod::instantiate(&engine().unwrap(), DEFAULT_GROUP_MEMORY_MIB, &members, None)
+}
+
+/// [`load`] of one mod whose `uses.json` lists the calls `uses`.
+fn load_using(module: &[u8], uses: &[&str]) -> Result<WasmMod, Refusal> {
+    let uses = uses.iter().collect();
+    WasmMod::instantiate_using(
+        &engine().unwrap(),
+        DEFAULT_GROUP_MEMORY_MIB,
+        &[Member {
+            name: "test",
+            module,
+        }],
+        None,
+        Some(&uses),
+    )
+    .map(|mut mods| mods.remove(0))
+}
+
+/// Runs an export of `module`, with a structure random that must not be reached.
+fn run(module: &WasmMod, id: u32) -> Option<i64> {
+    let mut random = Random(|| panic!("a changed call reached the game"));
+    let mut frame = Frame::default();
+    frame.set_structure_random_mut(&mut random);
+    module.call(CallClass::Hook, frame, id, None, |_| {}, |r| r.take())
+}
+
+/// The game's own entry for `key`, as a mod built against this game answers it.
+fn entry(key: &str) -> (String, u64, bool) {
+    let (_, layout, export) = mod_api::call_layouts()
+        .into_iter()
+        .find(|(k, ..)| *k == key)
+        .unwrap_or_else(|| panic!("the game has no call {key}"));
+    (key.to_owned(), layout, export)
+}
+
+fn import(call: (&str, &str)) -> &'static str {
+    crate::calls::import_name(call.0, call.1).unwrap()
+}
+
+#[test]
+fn a_call_linked_by_name_reaches_the_games_method() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(NEXT_LONG);
+        let bytes = member(
+            &[name],
+            &[entry(crate::calls::key(name))],
+            "i32.const 0 i32.const 0 i32.const 2048 i32.const 8 call $call0 drop i64.const 8796093022216",
+        );
+        let module = load(&[("test", &bytes)]).unwrap().remove(0);
+        let mut random = Random(|| 41);
+        let mut frame = Frame::default();
+        frame.set_structure_random_mut(&mut random);
+        assert_eq!(
+            module.call(CallClass::Hook, frame, 7, None, |_| {}, |r| r.take::<i64>()),
+            Some(41)
+        );
+    })
+}
+
+#[test]
+fn old_wasm_clipboard_imports_are_refused_until_rebuilt() {
+    assert_eq!(
+        crate::boundary::WASM_DENIED_KEYS,
+        horizon_mod_package::manifest::WASM_DENIED_CALLS
+    );
+    crate::test_stack::on_guest_stack(|| {
+        for call in [
+            ("ClientHost", "clipboard_text"),
+            ("ClientHost", "set_clipboard_text"),
+        ] {
+            let name = import(call);
+            let key = crate::calls::key(name);
+            let bytes = member(&[name], &[entry(key)], "i64.const 0");
+            assert_eq!(
+                load(&[("old_widget", &bytes)])
+                    .err()
+                    .expect("clipboard import must be refused"),
+                Refusal::Denied {
+                    call: key.to_owned(),
+                }
+            );
+        }
+    })
+}
+
+#[test]
+fn a_call_whose_signature_changed_is_refused_naming_it() {
+    crate::test_stack::on_guest_stack(|| {
+        let bytes = member(
+            &["StructureRandom::next_long#0000000000000000"],
+            &[],
+            "unreachable",
+        );
+        let refusal = load(&[("test", &bytes)]).err().unwrap();
+        assert_eq!(
+            refusal,
+            Refusal::Call {
+                call: "StructureRandom::next_long".into(),
+                changed: true
+            }
+        );
+        assert!(refusal.to_string().contains("`StructureRandom::next_long`"));
+    })
+}
+
+#[test]
+fn a_call_the_game_no_longer_has_is_refused_naming_it() {
+    crate::test_stack::on_guest_stack(|| {
+        let bytes = member(
+            &["StructureRandom::next_gone#0000000000000000"],
+            &[],
+            "unreachable",
+        );
+        assert_eq!(
+            load(&[("test", &bytes)]).err().unwrap(),
+            Refusal::Call {
+                call: "StructureRandom::next_gone".into(),
+                changed: false
+            }
+        );
+    })
+}
+
+/// Linking matches the signature; a type the call reaches whose wire layout changed is caught by
+/// the table, before the mod runs anything.
+#[test]
+fn a_call_reaching_a_type_whose_layout_changed_is_refused_naming_it() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(NEXT_LONG);
+        let (key, layout, export) = entry(crate::calls::key(name));
+        let bytes = member(&[name], &[(key, layout ^ 1, export)], "unreachable");
+        assert_eq!(
+            load(&[("test", &bytes)]).err().unwrap(),
+            Refusal::Call {
+                call: "StructureRandom::next_long".into(),
+                changed: true
+            }
+        );
+    })
+}
+
+const CALLS_FIRST: &str =
+    "i32.const 0 i32.const 0 i32.const 2048 i32.const 8 call $call0 drop i64.const 8796093022216";
+
+/// Every mod imports its whole SDK. A changed call the mod's source never names doesn't refuse
+/// it; made anyway, it stops the mod before a byte of it is read.
+#[test]
+fn a_changed_call_the_mod_does_not_use_loads_and_stops_the_mod_if_made() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(NEXT_LONG);
+        let (key, layout, export) = entry(crate::calls::key(name));
+        let relaid = member(&[name], &[(key, layout ^ 1, export)], CALLS_FIRST);
+        let resigned = member(
+            &["StructureRandom::next_long#0000000000000000"],
+            &[],
+            CALLS_FIRST,
+        );
+        let gone = member(
+            &["StructureRandom::next_gone#0000000000000000"],
+            &[],
+            CALLS_FIRST,
+        );
+        for bytes in [relaid, resigned, gone] {
+            let module = load_using(&bytes, &["BookScreen::add_text"]).unwrap();
+            assert!(!module.is_stopped());
+            assert_eq!(run(&module, 7), None);
+            assert!(module.is_stopped());
+            assert!(matches!(
+                load_using(
+                    &bytes,
+                    &["StructureRandom::next_long", "StructureRandom::next_gone"]
+                ),
+                Err(Refusal::Call { .. })
+            ));
+        }
+    })
+}
+
+/// The clipboard stays out of reach: a mod that only links the calls loads, and an old widget
+/// that makes one stops the mod.
+#[test]
+fn a_denied_call_the_mod_does_not_use_never_reaches_the_game() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(("ClientHost", "set_clipboard_text"));
+        let bytes = member(&[name], &[entry(crate::calls::key(name))], CALLS_FIRST);
+        assert!(matches!(
+            load_using(&bytes, &["prelude::ScreensClientHost::set_clipboard_text"]),
+            Err(Refusal::Denied { .. })
+        ));
+        let module = load_using(&bytes, &["BookScreen::add_text"]).unwrap();
+        assert_eq!(run(&module, 7), None);
+        assert!(module.is_stopped());
+    })
+}
+
+/// A changed callback the mod doesn't have is answered as absent. One the mod did give the game
+/// is never called with bytes it would misread: the mod stops.
+#[test]
+fn a_changed_export_is_never_called() {
+    crate::test_stack::on_guest_stack(|| {
+        let id = |key: &str| {
+            let (owner, name) = key.split_once("::").unwrap();
+            crate::boundary::export_id(owner, name).unwrap()
+        };
+        for (key, stops) in [
+            ("Hooks::server_stopped", false),
+            ("CommandArgumentType::parse", true),
+        ] {
+            let (key, layout, export) = entry(key);
+            let bytes = member(&[], &[(key.clone(), layout ^ 1, export)], "unreachable");
+            let module = load_using(&bytes, &["BookScreen::add_text"]).unwrap();
+            assert_eq!(run(&module, id(&key)), None, "{key}");
+            assert_eq!(module.is_stopped(), stops, "{key}");
+            // A part it gives the game now is refused, not registered dead.
+            assert_eq!(module.check_prepared_hooks(&[]).is_err(), stops, "{key}");
+            assert!(load_using(&bytes, &[key.as_str()]).is_err(), "{key}");
+        }
+    })
+}
+
+/// A hook that crosses under another name than its Rust one is told apart by that name: the game
+/// calls neither one the mod has in another form nor one it lacks.
+#[test]
+fn a_renamed_export_is_known_changed_or_missing_by_its_wire_name() {
+    let uses = ["BookScreen::add_text"].iter().collect();
+    let table: Vec<_> = (mod_api::call_layouts().into_iter())
+        .map(|(key, hash, export)| (key.to_owned(), hash, export))
+        .collect();
+    let hashing = crate::calls::of_core(*mod_api::wire::LAYOUT).unwrap();
+    let (_, game) = hashing.revision_of(&table);
+    for (owner, rust, wire) in [
+        ("BlockPart", "neighbor_changed", "neighbor_changed_v1"),
+        ("BlockPart", "neighbor_changed_v2", "neighbor_changed"),
+        ("ItemPart", "use_animation", "use_animation_v1"),
+        ("ItemPart", "use_animation_v2", "use_animation"),
+    ] {
+        let id = crate::boundary::export_id(owner, rust).unwrap();
+        let key = format!("{owner}::{wire}");
+        let at = table.iter().position(|(call, ..)| *call == key).unwrap();
+        let older = |table: &[(String, u64, bool)]| {
+            let none = Default::default();
+            let older = crate::calls::check(game, table, &none, &Default::default(), Some(&uses));
+            let older = older.unwrap();
+            (older.changed, older.missing)
+        };
+        let mut other = table.clone();
+        other[at].1 ^= 1;
+        assert_eq!(older(&other), (vec![id], vec![]), "{key} changed");
+        other.remove(at);
+        assert_eq!(older(&other), (vec![], vec![id]), "{key} missing");
+    }
+}
+
+/// Without the answer to what a part subscribes to, every callback of the part would be off with
+/// nothing said: the mod is refused, used or not.
+#[test]
+fn a_part_that_cannot_say_what_it_subscribes_to_refuses_the_mod() {
+    crate::test_stack::on_guest_stack(|| {
+        for (query, callback) in [
+            ("BlockPart::block_subscribed", "BlockPart::random_tick"),
+            (
+                "BlockEntityPart::block_entity_subscribed",
+                "BlockEntityPart::block_entity_tick",
+            ),
+            ("ItemPart::item_subscribed", "ItemPart::use_item"),
+            ("MenuPart::menu_subscribed", "MenuPart::menu_screen"),
+            ("FluidPart::fluid_subscribed", "FluidPart::fluid_rules"),
+        ] {
+            let (key, layout, export) = entry(query);
+            let changed = [(key, layout ^ 1, export)];
+            let lacking = [entry(callback)];
+            for table in [&changed, &lacking] {
+                let bytes = member(&[], table, "unreachable");
+                let refusal = load_using(&bytes, &["BookScreen::add_text"]).err().unwrap();
+                assert_eq!(
+                    refusal,
+                    Refusal::Call {
+                        call: query.into(),
+                        changed: true
+                    }
+                );
+            }
+            let bytes = member(&[], &[entry(query)], "unreachable");
+            assert!(load_using(&bytes, &["BookScreen::add_text"]).is_ok());
+        }
+    })
+}
+
+/// A mod of a published SDK hashes its calls without the codecs they reach; a mod of this build
+/// has them in. Each is compared with the game's calls in its own form.
+#[test]
+fn a_mod_of_a_compatible_sdk_answers_calls_without_their_codecs() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(("Host", "item_key"));
+        let now = entry(crate::calls::key(name));
+        let before = mod_api::call_layouts_before_codecs()
+            .into_iter()
+            .find(|(key, ..)| *key == now.0)
+            .map(|(key, hash, export)| (key.to_owned(), hash, export))
+            .unwrap();
+        assert_ne!(now, before, "`Identifier` crosses by a codec");
+        let ours = *mod_api::wire::LAYOUT;
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        for (core, call, loads) in [
+            (ours, &now, true),
+            (theirs, &before, true),
+            (ours, &before, false),
+            (theirs, &now, false),
+        ] {
+            let module = member_of(core, &[name], std::slice::from_ref(call), "unreachable");
+            assert_eq!(
+                load(&[("test", &module)]).is_ok(),
+                loads,
+                "{core:x} {call:x?}"
+            );
+        }
+    });
+}
+
+/// `COMPATIBLE_CORES` holds only while the transport is what those SDKs were built with, and the
+/// core hash covers all of it: its values, its payloads, the file roots and the codecs every call
+/// shares. When this fails, the transport changed: clear the list, then put the new value here.
+#[test]
+fn compatible_cores_end_with_the_transport() {
+    use crate::calls::of_core;
+    let core = *mod_api::wire::LAYOUT;
+    assert_eq!(core, 0xcf60_854d_a4c8_4b29, "{core:#x}");
+    assert!(of_core(core).is_some());
+    assert!(of_core(core ^ 1).is_none());
+}
+
+/// A mod built when `data_map_value` had another access level answers another hash for it (the
+/// generator's `a_calls_access_is_part_of_its_hash`): it is refused, naming the call, before it
+/// could call into a phase that now refuses it. A mod that doesn't import that call loads.
+#[test]
+fn a_call_whose_access_changed_is_refused_and_other_mods_load() {
+    crate::test_stack::on_guest_stack(|| {
+        let name = import(("Backend", "data_map_value"));
+        let (key, layout, export) = entry(crate::calls::key(name));
+        let built_before = member(&[name], &[(key, layout ^ 1, export)], "unreachable");
+        assert_eq!(
+            load(&[("test", &built_before)]).err().unwrap(),
+            Refusal::Call {
+                call: "Backend::data_map_value".into(),
+                changed: true
+            }
+        );
+        let other = import(NEXT_LONG);
+        let unaffected = member(&[other], &[entry(crate::calls::key(other))], "unreachable");
+        assert!(load(&[("test", &unaffected)]).is_ok());
+    })
+}
+
+/// A call more phases may make than when the mod was built is the same call to it, whichever way
+/// its SDK hashes: with the codecs a call reaches or, a published one's, without.
+#[test]
+fn a_call_whose_access_widened_loads() {
+    crate::test_stack::on_guest_stack(|| {
+        let was = |name: &str| {
+            mod_api::call_layouts_of_narrower_access()
+                .into_iter()
+                .find(|(key, ..)| *key == crate::calls::key(name))
+                .unwrap()
+        };
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        let name = import(("ClientHost", "mod_screen_open"));
+        let (key, hash, codecs) = was(name);
+        assert_eq!(codecs, 0);
+        // What the published SDK 7ec3f5b4 answers for it, from before its access widened.
+        assert_eq!(hash, 0x68fc_0b9e_ba5a_300c);
+        let module = member_of(
+            theirs,
+            &[name],
+            &[(key.to_owned(), hash, false)],
+            "unreachable",
+        );
+        assert!(load(&[("test", &module)]).is_ok());
+
+        let name = import(("Backend", "data_map_value"));
+        let (key, hash, codecs) = was(name);
+        assert_ne!(codecs, 0, "`Identifier` crosses by a codec");
+        let now = mod_api::wire::layout_mix(hash, codecs);
+        for (core, hash, loads) in [
+            (*mod_api::wire::LAYOUT, now, true),
+            (*mod_api::wire::LAYOUT, hash, false),
+            (theirs, hash, true),
+            (theirs, now, false),
+        ] {
+            let module = member_of(
+                core,
+                &[name],
+                &[(key.to_owned(), hash, false)],
+                "unreachable",
+            );
+            assert_eq!(load(&[("test", &module)]).is_ok(), loads, "{core:x}");
+        }
+    })
+}
+
+/// A mod built when a type had fewer fields or cases hashes the calls that reach it as its SDK
+/// did. The game finds that SDK's revision and speaks it, and still refuses a call that differs.
+#[test]
+fn a_mod_built_before_a_type_grew_loads_and_is_spoken_to_as_then() {
+    crate::test_stack::on_guest_stack(|| {
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        // Its `PoseOp`s have had `Rotate` since revision 1.
+        let name = import(("DrawContext", "gui_paint"));
+        let key = crate::calls::key(name);
+        let at = |revision| {
+            mod_api::wire::layouts_of(revision, || {
+                (mod_api::call_layouts_before_codecs().into_iter())
+                    .find(|(call, ..)| *call == key)
+                    .map(|(_, hash, export)| (key.to_owned(), hash, export))
+                    .unwrap()
+            })
+        };
+        let first = at(0);
+        assert_ne!(first, at(mod_api::wire::REVISION));
+        let load = |call: (String, u64, bool)| {
+            load(&[("test", &member_of(theirs, &[name], &[call], "unreachable"))])
+        };
+        let revision = |mods: Vec<WasmMod>| {
+            (mods[0].running.group.lock().unwrap())
+                .store
+                .data()
+                .revision
+        };
+        let old = load(first.clone()).unwrap();
+        assert_eq!(revision(old), 0);
+        let now = load(at(mod_api::wire::REVISION)).unwrap();
+        assert_eq!(revision(now), mod_api::wire::REVISION);
+        let (key, hash, export) = first;
+        assert!(load((key, hash ^ 1, export)).is_err());
+    })
+}
+
+/// Hooks whose events got fields after the SDK of c666da0ce8 (revision 3) hash for its mods as that
+/// SDK's own table has them (the `wire_layouts` example at that commit).
+#[test]
+fn hooks_whose_events_grew_keep_the_hashes_of_the_published_sdk() {
+    let published = [
+        ("Hooks::living_heal", 0xdec3e9623d8548e3),
+        ("Hooks::living_jump_power", 0x5cebeda17e19bc88),
+        ("Hooks::living_speed", 0x58af219f62b8bfc5),
+        ("Hooks::living_flying_speed", 0x0060a059a5fa8881),
+        ("Hooks::entity_leave_level", 0x1504379738d542ad),
+    ];
+    let at = |revision| -> std::collections::HashMap<_, _> {
+        mod_api::wire::layouts_of(revision, mod_api::call_layouts_before_codecs)
+            .into_iter()
+            .map(|(call, hash, _)| (call, hash))
+            .collect()
+    };
+    let (then, now) = (at(3), at(mod_api::wire::REVISION));
+    for (call, hash) in published {
+        assert_eq!(then[call], hash, "{call}");
+        assert_ne!(now[call], hash, "{call}");
+    }
+}
+
+/// `neighbor_changed` got a host that writes in revision 3. A mod built before is lent the one it
+/// knows, which reads the level, though its SDK had the writing calls for other hooks.
+#[test]
+fn an_older_mod_cannot_write_blocks_in_neighbor_changed() {
+    #[derive(Default)]
+    struct Level {
+        asked: std::cell::Cell<bool>,
+        removed: bool,
+    }
+    impl mod_api::LevelHost for Level {}
+    impl mod_api::LevelRandomHost for Level {}
+    impl mod_api::LevelTicksHost for Level {
+        fn has_neighbor_signal(&self, _: [i32; 3]) -> bool {
+            self.asked.set(true);
+            false
+        }
+    }
+    impl mod_api::LevelWriteHost for Level {
+        fn remove_block(&mut self, _: [i32; 3], _: bool) -> bool {
+            self.removed = true;
+            true
+        }
+    }
+    crate::test_stack::on_guest_stack(|| {
+        let imports = [
+            import(("LevelTicksHost", "has_neighbor_signal")),
+            import(("LevelWriteHost", "remove_block")),
+        ];
+        let calls = [
+            crate::calls::key(imports[0]),
+            crate::calls::key(imports[1]),
+            "BlockPart::neighbor_changed",
+            "BlockPart::block_subscribed",
+        ];
+        // It asks for the signal at 0, 0, 0, then removes the block there.
+        let body = "i32.const 1024 i32.const 12 i32.const 2048 i32.const 8 call $call0 drop \
+                    i32.const 1024 i32.const 13 i32.const 2048 i32.const 8 call $call1 drop \
+                    i64.const 0";
+        let theirs = horizon_mod_package::manifest::WASM_COMPATIBLE_CORES[0].compiled;
+        mod_api::__private::resolve_block_keys(["minecraft:stone"], |_| {
+            let empty = std::collections::BTreeMap::new();
+            horizon_mod_runtime::block_definitions::BlockDefinition::new(&[&empty], 0)
+                .map_err(|error| format!("{error:?}"))
+        })
+        .unwrap();
+        let told = |revision| {
+            let table: Vec<_> = mod_api::wire::layouts_of(revision, || {
+                (mod_api::call_layouts_before_codecs().into_iter())
+                    .filter(|(call, ..)| calls.contains(call))
+                    .map(|(call, hash, export)| (call.to_owned(), hash, export))
+                    .collect()
+            });
+            assert_eq!(table.len(), calls.len());
+            let bytes = member_of(theirs, &imports, &table, body);
+            let module = load(&[("test", &bytes)]).unwrap().remove(0);
+            let part = WasmHandler {
+                module: module.downgrade(),
+                index: Id(1),
+            };
+            let block = mod_api::__private::block_key("minecraft:stone").unwrap();
+            let mut level = Level::default();
+            mod_api::BlockPart::neighbor_changed_v2(
+                &part,
+                &mut level,
+                &mut mod_api::NeighborChangedV2Event {
+                    dimension: mod_api::LevelDimension::Overworld,
+                    pos: mod_api::BlockPos::new(0, 0, 0),
+                    state: mod_api::BlockStateRecord::new(block, 0).into(),
+                    changed: block,
+                    moved: false,
+                },
+            );
+            (level.asked.get(), level.removed)
+        };
+        assert_eq!(told(2), (true, false));
+        assert_eq!(told(3), (true, true));
+    })
+}
+
+/// The generator's order of the access levels is what the phases allow.
+#[test]
+fn a_narrower_access_allows_no_phase_the_wider_one_does_not() {
+    use mod_api::__private::{LoadAccess, ModPhase, PhaseOwner, access_allowed};
+    mod_api::__private::initialize().unwrap();
+    let levels = [
+        ("WorldOnly", LoadAccess::WorldOnly),
+        ("Metadata", LoadAccess::Metadata),
+        ("ClientSetup", LoadAccess::ClientSetup),
+        ("PublishedResources", LoadAccess::PublishedResources),
+    ];
+    let allowed = |access| {
+        [
+            ModPhase::Packages,
+            ModPhase::Registration,
+            ModPhase::Setup,
+            ModPhase::Config,
+            ModPhase::World,
+            ModPhase::Reloading,
+        ]
+        .map(|phase| {
+            let _phase = PhaseOwner::scope(phase);
+            access_allowed("data_map_value", access)
+        })
+    };
+    for (name, access) in levels {
+        let listed = horizon_mod_api_gen::no_wider_than(name);
+        for (other, narrower) in levels.iter().filter(|(other, _)| *other != name) {
+            let within = allowed(*narrower)
+                .iter()
+                .zip(allowed(access))
+                .all(|(narrow, wide)| !narrow || wide);
+            assert_eq!(listed.contains(other), within, "{other} within {name}");
+        }
+    }
+}
+
+#[test]
+fn an_export_whose_hash_changed_is_refused_before_it_is_called() {
+    crate::test_stack::on_guest_stack(|| {
+        let (key, layout, export) = entry("Hooks::server_stopped");
+        let bytes = member(&[], &[(key, layout ^ 1, export)], "unreachable");
+        assert_eq!(
+            load(&[("test", &bytes)]).err().unwrap(),
+            Refusal::Call {
+                call: "Hooks::server_stopped".into(),
+                changed: true
+            }
+        );
+    })
+}
+
+#[test]
+fn an_export_the_game_dropped_is_refused_naming_it() {
+    crate::test_stack::on_guest_stack(|| {
+        // Its trait's only export: the game has nothing left of the trait to compare it with.
+        for gone in ["Hooks::gone_hook", "GoneTrait::only_export"] {
+            let bytes = member(&[], &[(gone.into(), 1, true)], "unreachable");
+            assert_eq!(
+                load(&[("test", &bytes)]).err().unwrap(),
+                Refusal::Call {
+                    call: gone.into(),
+                    changed: false
+                }
+            );
+        }
+    })
+}
+
+/// A mod built before an export existed loads; a call of that export answers that the mod has
+/// none, without stopping it or counting as a failed dispatch.
+#[test]
+fn an_export_added_after_the_mod_was_built_is_answered_as_absent() {
+    crate::test_stack::on_guest_stack(|| {
+        let refusal = (512u64 << 32) | u64::from(u32::MAX);
+        let bytes = member(&[], &[], &format!("i64.const {refusal}"));
+        let module = load(&[("test", &bytes)]).unwrap().remove(0);
+        let id = crate::boundary::export_id("Hooks", "server_stopped").unwrap();
+        let failures = failure_counter();
+        let before = failures.get();
+        assert_eq!(
+            module.call(
+                CallClass::Hook,
+                Frame::default(),
+                id,
+                None,
+                |_| {},
+                |r| r.take::<()>()
+            ),
+            None
+        );
+        assert_eq!(failures.get(), before);
+        assert!(!module.is_stopped());
+    })
+}
+
+#[test]
+fn a_linked_group_built_against_different_apis_is_refused() {
+    crate::test_stack::on_guest_stack(|| {
+        let older = member(&[], &[], "unreachable");
+        let newer = member(&[], &[entry("Hooks::server_stopped")], "unreachable");
+        assert_eq!(
+            load(&[("liba.so", &older), ("libb.so", &newer)])
+                .err()
+                .unwrap(),
+            Refusal::MixedGroup {
+                first: "liba.so".into(),
+                second: "libb.so".into()
+            }
+        );
+        assert!(load(&[("liba.so", &older), ("libb.so", &older)]).is_ok());
+    })
+}
+
+/// A change to any value the transport uses (a reserved id, the group state's size or a word's
+/// place) changes the core layout, so a mod built before it is refused at load.
+#[test]
+fn a_changed_transport_value_refuses_the_mod() {
+    crate::test_stack::on_guest_stack(|| {
+        let complete = |core: u64| mod_api::wire::layout_mix(core, mod_api::prepared_abi_layout());
+        assert_eq!(
+            complete(mod_api::wire_core_layout_with(mod_api::wire::PROTOCOL)),
+            *mod_api::wire::LAYOUT
+        );
+        let changed = |name: &str| {
+            let protocol: Vec<(&str, u64)> = mod_api::wire::PROTOCOL
+                .iter()
+                .map(|&(n, value)| (n, if n == name { value + 1 } else { value }))
+                .collect();
+            complete(mod_api::wire_core_layout_with(&protocol))
+        };
+        for &(name, _) in mod_api::wire::PROTOCOL {
+            assert_ne!(changed(name), *mod_api::wire::LAYOUT, "{name}");
+        }
+        let older = guest_with_exports(changed("HOST_RELEASE"), "i64.const 0", "");
+        assert!(matches!(
+            load(&[("test", &older)]).err().unwrap(),
+            Refusal::Layout { .. }
+        ));
+    })
+}
+
+/// A shared std holding another number of group-state words than the game's is refused.
+#[test]
+fn a_std_with_another_group_state_is_refused() {
+    crate::test_stack::on_guest_stack(|| {
+        // A refused std's constructor traps: the refusal must come before it runs.
+        let std = |ctor: &str, words: &str| {
+            wat::parse_str(format!(
+                r#"(module
+              (@custom "dylink.0" "\01\04\00\00\00\00")
+              (import "env" "memory" (memory 1))
+              (global (export "horizon_group_state") i32 (i32.const 0))
+              (func (export "__wasm_call_ctors") {ctor})
+              {words})"#
+            ))
+            .unwrap()
+        };
+        let words = |count: usize| {
+            format!(r#"(func (export "horizon_group_words") (result i32) i32.const {count})"#)
+        };
+        let mod_ = member(&[], &[], "unreachable");
+        let refused = |std: &[u8]| match load(&[("libstd.so", std), ("test", &mod_)]) {
+            Err(Refusal::Runtime(why)) => why,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("loaded"),
+        };
+        let right = mod_api::wire::GROUP_WORDS;
+        let stores = "i32.const 0 i32.const 7 i32.store";
+        assert!(load(&[("libstd.so", &std(stores, &words(right))), ("test", &mod_)]).is_ok());
+        assert!(
+            refused(&std("unreachable", &words(right + 1)))
+                .contains(&format!("holds {} group-state words", right + 1))
+        );
+        assert!(refused(&std("unreachable", "")).contains("doesn't say how much group state"));
+    })
+}
+
+/// The hashes of these calls in the SDK published from c666da0ce8, read from its `wire_layouts`:
+/// the wasm mods built with it still find them, though the Rust names of the two hooks went back
+/// to their older forms and `PlacementContext` got its older fields again.
+#[test]
+fn the_published_sdks_hooks_and_placement_keep_their_wire_identity() {
+    let calls = mod_api::call_layouts_before_codecs();
+    for (key, layout, export) in [
+        ("BlockPart::neighbor_changed", 0xdb48_5b3c_1168_e93d, true),
+        ("ItemPart::use_animation", 0x285b_ad01_98ca_4668, true),
+        (
+            "BlockPart::state_for_placement",
+            0x1551_b7c1_0039_9a4d,
+            true,
+        ),
+        ("ItemPart::placement_context", 0x0eed_42b1_e89c_a2c2, true),
+        (
+            "BackendMut::level_state_for_placement",
+            0x5747_6964_ea68_50fe,
+            false,
+        ),
+    ] {
+        assert!(calls.contains(&(key, layout, export)), "{key}");
+    }
+    // The wider hook answers under the published name, the older form under one of its own.
+    let id = crate::boundary::export_id;
+    assert_ne!(
+        id("BlockPart", "neighbor_changed_v2"),
+        id("BlockPart", "neighbor_changed")
+    );
+    use mod_api::HookId;
+    for (sent, hook) in [
+        ("neighbor_changed", HookId::NeighborChangedV2),
+        ("neighbor_changed_v1", HookId::NeighborChanged),
+        ("use_animation", HookId::UseAnimationV2),
+        ("use_animation_v1", HookId::UseAnimation),
+    ] {
+        assert_eq!(
+            crate::boundary::hook_id(sent).map(|id| id as usize),
+            Some(hook as usize)
+        );
+    }
+}

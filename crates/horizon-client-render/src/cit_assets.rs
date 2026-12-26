@@ -5,9 +5,9 @@
 //! `horizon_cit:minecraft/optifine/cit/swords/flame`). A file already under `textures/` (or
 //! `models/`) keeps its vanilla id, so it is not packed twice.
 
+use crate::resource_source::ResourceSource;
 use horizon_assets::model::{CuboidModel, TextureSlot};
 use horizon_optifine::cit::{Kind, Rule};
-use horizon_optifine::source::ResourceSource;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;

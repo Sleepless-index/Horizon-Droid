@@ -7,8 +7,9 @@ use super::{
     Frontend, Result, Span,
 };
 use crate::{
-    AddressSpace, Binding, BuiltIn, Constant, Expression, GlobalVariable, Handle, LocalVariable,
-    Override, ResourceBinding, Scalar, ShaderStage, SwizzleComponent, Type, TypeInner, VectorSize,
+    AddressSpace, Binding, BuiltIn, Constant, Expression, GlobalVariable, Handle, Interpolation,
+    LocalVariable, Override, ResourceBinding, Scalar, ScalarKind, ShaderStage, SwizzleComponent,
+    Type, TypeInner, VectorSize,
 };
 
 pub struct VarDeclaration<'a, 'key> {
@@ -439,6 +440,11 @@ impl Frontend {
                 let input = storage == StorageQualifier::Input;
                 // TODO: glslang seems to use a counter for variables without
                 // explicit location (even if that causes collisions)
+                let location_meta = qualifiers
+                    .layout_qualifiers
+                    .get(&QualifierKey::String("location".into()))
+                    .map(|&(_, span)| span)
+                    .unwrap_or(meta);
                 let location = qualifiers
                     .uint_layout_qualifier("location", &mut self.errors)
                     .unwrap_or(0);
@@ -466,6 +472,32 @@ impl Frontend {
                         _ => None,
                     });
 
+                // Reject at the declaration when the flattened slots (array
+                // lengths multiply, struct members add, matrix columns count)
+                // would run past the last `u32` location, instead of letting
+                // the entry-point walker wrap or collide downstream. A
+                // single slot ending exactly at `u32::MAX` fits.
+                if !ctx.interface_location_fits(location, ty) {
+                    self.errors.push(Error {
+                        kind: ErrorKind::SemanticError(
+                            "Interface location exceeds the maximum location".into(),
+                        ),
+                        meta: location_meta,
+                    });
+                }
+                // The dual-source blending `index` only has values 0 and 1.
+                if let Some(index) = blend_src {
+                    if index > 1 {
+                        self.errors.push(Error {
+                            kind: ErrorKind::SemanticError(
+                                format!("layout index {index} is out of range (maximum is 1)")
+                                    .into(),
+                            ),
+                            meta,
+                        });
+                    }
+                }
+
                 let mut binding = Binding::Location {
                     location,
                     interpolation,
@@ -475,6 +507,27 @@ impl Frontend {
                 };
 
                 binding.apply_default_interpolation(&ctx.module.types[ty].inner);
+                // An integer varying only travels flat. A fragment input must say so in GLSL,
+                // but a vertex output may leave it out (GLSL 4.30 on: only the fragment
+                // stage's qualifier counts), so it is flat by default where it is interpolated.
+                let interpolated = match self.meta.stage {
+                    ShaderStage::Vertex => !input,
+                    ShaderStage::Fragment => input,
+                    _ => false,
+                };
+                let integer = matches!(
+                    ctx.module.types[ty].inner.scalar_kind(),
+                    Some(ScalarKind::Sint | ScalarKind::Uint)
+                );
+                if let Binding::Location {
+                    interpolation: ref mut interpolation @ None,
+                    ..
+                } = binding
+                {
+                    if interpolated && integer {
+                        *interpolation = Some(Interpolation::Flat);
+                    }
+                }
 
                 let idx = self.entry_args.len();
                 self.entry_args.push(EntryArg {
@@ -690,18 +743,52 @@ impl Frontend {
             }
         };
 
-        let handle = ctx.locals.append(
-            LocalVariable {
-                name: decl.name.clone(),
-                ty: decl.ty,
-                init: decl.init,
-            },
-            decl.meta,
-        );
-        let expr = ctx.add_expression(Expression::LocalVariable(handle), decl.meta)?;
+        // A `const` local initialized with a constant expression is a constant expression
+        // itself (GLSL 4.60, 4.3.3, as #8462 quotes it), so it may be a texel offset: it
+        // becomes a module constant, as a global `const` does.
+        let constant = match (storage.0, decl.init) {
+            (StorageQualifier::Const, Some(init)) => {
+                ctx.lift_up_const_value(init).ok().map(|init| {
+                    let constant = Constant {
+                        name: decl.name.clone(),
+                        ty: decl.ty,
+                        init,
+                    };
+                    ctx.module.constants.append(constant, decl.meta)
+                })
+            }
+            _ => None,
+        };
+
+        let expr = match constant {
+            Some(constant) => ctx.add_expression(Expression::Constant(constant), decl.meta)?,
+            None => {
+                let handle = ctx.locals.append(
+                    LocalVariable {
+                        name: decl.name.clone(),
+                        ty: decl.ty,
+                        init: decl.init,
+                    },
+                    decl.meta,
+                );
+                ctx.add_expression(Expression::LocalVariable(handle), decl.meta)?
+            }
+        };
 
         if let Some(name) = decl.name {
-            let maybe_var = ctx.add_local_var(name.clone(), expr, mutable);
+            let maybe_var = match constant {
+                Some(constant) => ctx.symbol_table.add(
+                    name.clone(),
+                    VariableReference {
+                        expr,
+                        load: false,
+                        mutable: false,
+                        constant: Some((constant, decl.ty)),
+                        entry_arg: None,
+                    },
+                ),
+                None => ctx.add_local_var(name.clone(), expr, mutable),
+            };
 
             if maybe_var.is_some() {
                 self.errors.push(Error {

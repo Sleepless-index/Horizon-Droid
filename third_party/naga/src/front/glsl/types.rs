@@ -156,17 +156,11 @@ pub fn parse_type(type_name: &str) -> Option<Type> {
 
                 let kind = iter.next()?;
                 let size = iter.next()?;
-                let kind = texture_kind(kind)?;
-
-                let format = match kind {
-                    ScalarKind::Float => crate::StorageFormat::Rgba16Float,
-                    ScalarKind::Sint => crate::StorageFormat::R32Sint,
-                    ScalarKind::Uint => crate::StorageFormat::R32Uint,
-                    _ => crate::StorageFormat::Rgba16Float,
-                };
+                // TODO: Check that the texture format and the kind match
+                let _ = texture_kind(kind)?;
 
                 let class = ImageClass::Storage {
-                    format,
+                    format: crate::StorageFormat::R8Uint,
                     access: crate::StorageAccess::LOAD | crate::StorageAccess::STORE,
                 };
 
@@ -336,6 +330,38 @@ impl Context<'_> {
                 kind: ErrorKind::SemanticError(format!("Can't resolve type: {error:?}").into()),
                 meta,
             })
+    }
+
+    /// [`lift_up_const_expression`](Self::lift_up_const_expression), with each constant
+    /// replaced by its value: for the initializer of a new constant, since the constant
+    /// evaluator takes constants' initializers to be fully evaluated.
+    pub(crate) fn lift_up_const_value(
+        &mut self,
+        expr: Handle<Expression>,
+    ) -> Result<Handle<Expression>> {
+        let meta = self.expressions.get_span(expr);
+        let h = match self.expressions[expr] {
+            Expression::Constant(c) => return Ok(self.module.constants[c].init),
+            Expression::Compose { ty, ref components } => {
+                let mut components = components.clone();
+                for component in &mut components {
+                    *component = self.lift_up_const_value(*component)?;
+                }
+                self.module
+                    .global_expressions
+                    .append(Expression::Compose { ty, components }, meta)
+            }
+            Expression::Splat { size, value } => {
+                let value = self.lift_up_const_value(value)?;
+                self.module
+                    .global_expressions
+                    .append(Expression::Splat { size, value }, meta)
+            }
+            _ => return self.lift_up_const_expression(expr),
+        };
+        self.global_expression_kind_tracker
+            .insert(h, crate::proc::ExpressionKind::Const);
+        Ok(h)
     }
 
     pub(crate) fn lift_up_const_expression(

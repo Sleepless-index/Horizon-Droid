@@ -5,7 +5,7 @@
 //! be rerun, resumed and inspected. The work folder belongs to the user: the
 //! jars they downloaded and what is carried over from them stay there and
 //! are never uploaded or committed.
-pub mod android_port;
+mod biome_modifiers;
 pub mod carry;
 pub mod check;
 pub mod classes;
@@ -19,6 +19,7 @@ pub mod inventory;
 pub mod jar;
 pub(crate) mod legacy_structure_mods;
 mod lithostitched;
+pub mod machine;
 pub mod modrinth;
 pub mod net;
 pub mod oracle;
@@ -29,3 +30,4 @@ pub mod resourcepacks;
 pub mod upgrade;
 pub mod worldgen;
 mod yung;
+pub mod zip_intake;

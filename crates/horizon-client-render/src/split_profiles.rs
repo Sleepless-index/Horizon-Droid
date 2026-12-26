@@ -1,17 +1,27 @@
 //! Splitscreen's profile page (Horizon's Splitscreen setting): a joining player picks a profile,
 //! or makes one, before entering P1's world, and a player in it switches to another from its
 //! pause menu (Splitscreen Settings), playing on until the new one can join. A profile is a name
-//! (kept in the game folder), with its own options. The
+//! (instance-local offline names and the launcher's Microsoft accounts), with its own options. The
 //! game fills the list when the page opens (`filled`), takes the choice, and says why a pick
-//! can't play (`refused`). Built from vanilla's widgets, as Horizon's own pages are.
+//! can't play (`refused`). Built from vanilla's widgets.
 use crate::{
-    gamepad::{Button as PadButton, GlyphStyle},
-    graphics_style::STYLE,
+    gamepad::MenuJob,
+    graphics_style,
     hud::{HudAtlas, HudBatch, rgba},
+    hud_kit::fit::{self, wrap},
     lang,
+    pad_glyph::{self, Glyph, Glyphs},
     text::Text,
     ui,
 };
+
+/// GUI px the bumpers' hint keeps clear of the view's sides.
+const BUMPERS_SIDE: f32 = 4.0;
+
+/// A string of this page: the language table's, or the English text.
+fn tr(key: &str, english: &str) -> String {
+    lang::get_or(key, english)
+}
 
 /// Leave room for navigation, creation and cancellation in a 240-pixel menu.
 const SHOWN: usize = 4;
@@ -25,36 +35,33 @@ pub fn valid_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// `text` in lines no wider than `max` (by `width`), broken between words.
-pub fn wrap(text: &str, max: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let longer = if line.is_empty() {
-            word.to_owned()
-        } else {
-            format!("{line} {word}")
-        };
-        if width(&longer) > max && !line.is_empty() {
-            lines.push(std::mem::replace(&mut line, word.to_owned()));
-        } else {
-            line = longer;
+/// The first player's name for every open profile page, whose offline file is read once a second:
+/// the game asks every frame.
+#[derive(Default)]
+pub struct FirstPlayer(Option<(std::time::Instant, String)>);
+impl FirstPlayer {
+    const READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    pub fn get(&mut self, now: std::time::Instant, read: impl FnOnce() -> String) -> String {
+        match &self.0 {
+            Some((at, name)) if now.saturating_duration_since(*at) < Self::READ_AGAIN => {
+                name.clone()
+            }
+            _ => self.0.insert((now, read())).1.clone(),
         }
     }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
 }
 
 #[derive(Default)]
 pub struct SplitProfiles {
     /// The game filled the page since it opened.
     pub filled: bool,
-    /// The profiles; those playing now (none can be picked twice); and the one this player plays
-    /// as (switching; none while joining).
+    /// The profiles; those playing now (none can be picked twice); the signed-in Microsoft
+    /// accounts among them; and the one this player plays as (switching; none while joining).
     pub names: Vec<String>,
     pub taken: Vec<String>,
+    pub accounts: Vec<String>,
+    pub offline_accounts: Vec<String>,
     pub current: Option<String>,
     /// Why the last pick can't play (an online server, an expired sign-in), until the next.
     pub refused: Option<String>,
@@ -117,12 +124,17 @@ impl SplitProfiles {
         self.choice.take()
     }
 
+    /// The joining player is gone: Cancel, whatever it had picked.
+    pub fn cancel(&mut self) {
+        self.choice = Some(None);
+    }
+
     pub fn take_forgotten(&mut self) -> Option<String> {
         self.forgotten.take()
     }
 
     fn editable(&self, name: &str) -> bool {
-        !self.taken.contains(&name.to_owned())
+        !self.accounts.contains(&name.to_owned()) && !self.taken.contains(&name.to_owned())
     }
 
     fn buttons(&self, w: f32, h: f32) -> Vec<Button> {
@@ -132,7 +144,12 @@ impl SplitProfiles {
         };
         if let Some(name) = &self.forgetting {
             return vec![
-                button(120.0, "Forget".into(), self.editable(name), Target::Forget),
+                button(
+                    120.0,
+                    tr("horizon.splitscreen.profiles.forget", "Forget"),
+                    self.editable(name),
+                    Target::Forget,
+                ),
                 button(
                     144.0,
                     lang::get_or("gui.cancel", "Cancel"),
@@ -147,7 +164,12 @@ impl SplitProfiles {
             let ok = valid_name(name) && !self.names.iter().any(|n| n.eq_ignore_ascii_case(name));
             let top = field_top(h);
             return vec![
-                button(top + 25.0, "Create".into(), ok, Target::Create),
+                button(
+                    top + 25.0,
+                    tr("horizon.splitscreen.profiles.create", "Create"),
+                    ok,
+                    Target::Create,
+                ),
                 button(
                     top + 50.0,
                     lang::get_or("gui.back", "Back"),
@@ -164,86 +186,142 @@ impl SplitProfiles {
             .skip(self.page() * SHOWN)
             .take(SHOWN)
         {
+            let microsoft = self.accounts.contains(name);
             let mut label = name.clone();
+            if microsoft {
+                label.push_str(&if self.offline_accounts.contains(name) {
+                    tr("horizon.splitscreen.profiles.offline", " (Offline)")
+                } else {
+                    tr("horizon.splitscreen.profiles.microsoft", " (Microsoft)")
+                });
+            }
             if self.current.as_ref() == Some(name) {
-                label.push_str(" - you");
+                label.push_str(&tr("horizon.splitscreen.profiles.you", " - you"));
             }
             let y = 44.0 + (i % SHOWN) as f32 * 24.0;
             buttons.push((
-                [x, y, 176.0, 20.0],
+                [x, y, if microsoft { 200.0 } else { 176.0 }, 20.0],
                 label,
                 !self.taken.contains(name),
                 Target::Profile(i),
             ));
-            buttons.push((
-                [x + 180.0, y, 20.0, 20.0],
-                format!("Forget {name}"),
-                self.editable(name),
-                Target::Remove(i),
-            ));
+            if !microsoft {
+                buttons.push((
+                    [x + 180.0, y, 20.0, 20.0],
+                    tr("horizon.splitscreen.profiles.forget_named", "Forget %s")
+                        .replacen("%s", name, 1),
+                    self.editable(name),
+                    Target::Remove(i),
+                ));
+            }
         }
         let mut y = 52.0 + self.names.len().min(SHOWN) as f32 * 24.0;
         if self.names.len() > SHOWN {
             buttons.push((
                 [x, y, 98.0, 20.0],
-                "Previous".into(),
+                tr("horizon.splitscreen.profiles.previous", "Previous"),
                 self.page() > 0,
                 Target::Previous,
             ));
             buttons.push((
                 [x + 102.0, y, 98.0, 20.0],
-                "Next".into(),
+                tr("horizon.splitscreen.profiles.next", "Next"),
                 (self.page() + 1) * SHOWN < self.names.len(),
                 Target::Next,
             ));
             y += 24.0;
         }
-        buttons.push(button(y, "New Profile...".into(), true, Target::New));
+        buttons.push(button(
+            y,
+            tr("horizon.splitscreen.profiles.new_button", "New Profile..."),
+            true,
+            Target::New,
+        ));
         let cancel = lang::get_or("gui.cancel", "Cancel");
         buttons.push(button(y + 24.0, cancel, true, Target::Cancel));
         buttons
     }
 
-    pub fn draw(
+    pub(crate) fn draw_contents(
         &mut self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
         cursor: (f32, f32),
-        in_world: bool,
-        style: GlyphStyle,
-    ) {
+        glyphs: Glyphs,
+    ) -> Option<String> {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
-        ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
         let grey = rgba(160, 160, 160, 255);
         let line = |batch: &mut HudBatch, text: &str, y: f32, color: u32| {
             ui::centered_text(batch, atlas, &Text::literal(text), 0.0, y, w, color);
         };
         let buttons = self.buttons(w, h);
         if let Some(name) = &self.forgetting {
-            STYLE.title(batch, atlas, &Text::literal("Forget profile?"));
+            graphics_style::title(
+                batch,
+                atlas,
+                &Text::literal(tr(
+                    "horizon.splitscreen.profiles.forget_title",
+                    "Forget profile?",
+                )),
+            );
             line(batch, name, 52.0, u32::MAX);
-            line(batch, "It leaves this instance's list.", 76.0, grey);
-            line(batch, "World progress and settings are kept.", 90.0, grey);
+            line(
+                batch,
+                &tr(
+                    "horizon.splitscreen.profiles.forget_leaves",
+                    "It leaves this instance's list.",
+                ),
+                76.0,
+                grey,
+            );
+            line(
+                batch,
+                &tr(
+                    "horizon.splitscreen.profiles.forget_kept",
+                    "World progress and settings are kept.",
+                ),
+                90.0,
+                grey,
+            );
             if let Some(why) = &self.refused {
                 line(batch, why, 176.0, rgba(255, 85, 85, 255));
             }
         } else if let Some(field) = &mut self.new {
-            STYLE.title(batch, atlas, &Text::literal("New Profile"));
+            graphics_style::title(
+                batch,
+                atlas,
+                &Text::literal(tr("horizon.splitscreen.profiles.new_title", "New Profile")),
+            );
             let (x, top) = ((w / 2.0).floor() - 100.0, field_top(h));
-            let label = "Name (3 to 16 letters, digits, _)";
-            batch.text(atlas, label, x, top - 14.0, grey, true);
+            let label = tr(
+                "horizon.splitscreen.profiles.name_hint",
+                "Name (3 to 16 letters, digits, _)",
+            );
+            batch.text(atlas, &label, x, top - 14.0, grey, true);
             (field.x, field.y, field.width, field.height) = (x, top, 200.0, 20.0);
-            field.draw(batch, atlas, None);
+            let hovered = field.hovered_at(cursor);
+            field.draw_hovered(batch, atlas, None, hovered);
         } else {
             let title = match self.current {
-                Some(_) => "Switch profile",
-                None => "Who's playing?",
+                Some(_) => tr(
+                    "horizon.splitscreen.profiles.switch_title",
+                    "Switch profile",
+                ),
+                None => tr("horizon.pages.split_profiles", "Who's playing?"),
             };
-            STYLE.title(batch, atlas, &Text::literal(title));
-            self.draw_bumpers(batch, atlas, style);
+            graphics_style::title(batch, atlas, &Text::literal(title));
+            self.draw_bumpers(batch, atlas, glyphs);
             // Under Cancel: where offline profiles live.
             let y = buttons.last().map_or(0.0, |b| b.0[1] + 30.0);
-            line(batch, "Offline profiles belong to this instance", y, grey);
+            line(
+                batch,
+                &tr(
+                    "horizon.splitscreen.profiles.offline_note",
+                    "Offline profiles belong to this instance",
+                ),
+                y,
+                grey,
+            );
             // Why the last pick can't play, wrapped to the view (a quarter of a window is narrow).
             let width = |text: &str| HudBatch::text_width(atlas, text).ceil();
             let why = self.refused.as_deref().unwrap_or_default();
@@ -260,9 +338,30 @@ impl SplitProfiles {
         for ([x, y, bw, bh], label, enabled, target) in &buttons {
             let hover = ui::hovered(cursor, *x, *y, *bw, *bh);
             let remove = matches!(target, Target::Remove(_));
+            if hover && let Target::Profile(i) = target {
+                let name = &self.names[*i];
+                if self.accounts.contains(name) {
+                    tip = Some(if self.offline_accounts.contains(name) {
+                        tr(
+                            "horizon.splitscreen.profiles.sign_in",
+                            "Sign in again in the launcher",
+                        )
+                    } else {
+                        tr("horizon.splitscreen.profiles.online", "Microsoft online")
+                    });
+                }
+            }
             let mut text = Text::literal(if remove { "" } else { label });
             if matches!(target, Target::Forget) {
                 text = text.with_color(0xFF5555);
+            }
+            let action = match target {
+                Target::Keep | Target::Cancel => Some(crate::widgets::Action::Cancel),
+                Target::Back => Some(crate::widgets::Action::Back),
+                _ => None,
+            };
+            if let Some(action) = action {
+                crate::widgets::declare_action(action, [*x, *y, *bw, *bh], *enabled);
             }
             ui::button(batch, atlas, *x, *y, *bw, *bh, &text, *enabled, hover);
             if remove {
@@ -298,44 +397,42 @@ impl SplitProfiles {
                 }
             }
         }
-        if let Some(tip) = tip {
-            ui::tooltip(batch, atlas, &[Text::literal(tip)], cursor);
-        }
+        tip
     }
 
     /// Under the title: the bumpers as keys, as the prompts over a player's view draw them (the
     /// controller's own symbols, in its colours), then where they put the view.
-    fn draw_bumpers(&self, batch: &mut HudBatch, atlas: &HudAtlas, style: GlyphStyle) {
+    fn draw_bumpers(&self, batch: &mut HudBatch, atlas: &HudAtlas, glyphs: Glyphs) {
         let width = |text: &str| HudBatch::text_width(atlas, text).ceil();
         let words = match &self.place {
-            Some(place) => format!("Move where you play: {place}"),
-            None => "Move where you play".to_owned(),
+            Some(place) => tr(
+                "horizon.splitscreen.profiles.move_place",
+                "Move where you play: %s",
+            )
+            .replacen("%s", place, 1),
+            None => tr("horizon.splitscreen.profiles.move", "Move where you play"),
         };
-        let keys = [PadButton::LeftBumper, PadButton::RightBumper];
-        let key_width = |b: PadButton| width(b.label(style)) + 4.0;
-        let total = keys.iter().map(|&b| key_width(b) + 4.0).sum::<f32>() + 2.0 + width(&words);
+        let keys = [MenuJob::PagePrev, MenuJob::PageNext].map(|job| Glyph::menu(job, glyphs));
+        let key_width = |b: Glyph| pad_glyph::width(atlas, b);
+        let keys_width = keys.iter().map(|&b| key_width(b) + 4.0).sum::<f32>() + 2.0;
+        // The keys keep their room on a narrow view, the words are cut to what's left.
+        let words = fit::ellipsize(atlas, &words, batch.width - keys_width - 2.0 * BUMPERS_SIDE);
+        let total = keys_width + width(&words);
         let (mut x, y) = (((batch.width - total) / 2.0).floor(), 30.0);
         for b in keys {
-            let [r, g, bl] = b.color(style);
             let kw = key_width(b);
-            // A light edge around the dark key: it stands out on the menu's dark background.
-            batch.fill(
-                atlas,
-                x - 2.0,
-                y - 3.0,
-                kw + 2.0,
-                13.0,
-                rgba(170, 170, 170, 255),
-            );
-            batch.fill(atlas, x - 1.0, y - 2.0, kw, 11.0, rgba(40, 40, 40, 255));
-            batch.text(
-                atlas,
-                b.label(style),
-                x + 1.0,
-                y,
-                rgba(r, g, bl, 255),
-                false,
-            );
+            // A light edge around a dark key: it stands out on the menu's dark background.
+            if pad_glyph::art(atlas, b).is_none() {
+                batch.fill(
+                    atlas,
+                    x - 2.0,
+                    y - 3.0,
+                    kw + 2.0,
+                    pad_glyph::HEIGHT + 2.0,
+                    rgba(170, 170, 170, 255),
+                );
+            }
+            pad_glyph::draw(batch, atlas, b, x, y);
             x += kw + 4.0;
         }
         batch.text(atlas, &words, x + 2.0, y, rgba(240, 240, 240, 255), true);
@@ -481,21 +578,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_notice_wraps_to_the_view_between_words() {
-        // Each character 6 wide: no line over 60.
-        let width = |s: &str| 6.0 * s.len() as f32;
-        let lines = wrap("This server needs each player's own account", 60.0, width);
-        assert!(lines.iter().all(|l| width(l) <= 60.0));
-        assert_eq!(
-            lines.join(" "),
-            "This server needs each player's own account"
+    fn the_bumpers_hint_stays_on_a_narrow_view() {
+        let atlas = atlas();
+        let drawn = |width: u32, place: &str| {
+            let p = SplitProfiles {
+                place: Some(place.into()),
+                ..Default::default()
+            };
+            let mut batch = HudBatch::scratch([width, 240]);
+            p.draw_bumpers(&mut batch, &atlas, Glyphs::default());
+            let xs = batch.vertices.iter().map(|v| v.pos[0]);
+            (
+                xs.clone().fold(f32::INFINITY, f32::min),
+                xs.fold(0.0, f32::max),
+            )
+        };
+        let long = "Fenêtre 2, Moniteur 2 (3840x2160) (2 sur 4)";
+        let (left, right) = drawn(1000, long);
+        assert!(
+            right - left > 320.0,
+            "the whole hint fits: not the narrow case"
         );
-        // A word longer than the line keeps a line of its own.
-        assert_eq!(
-            wrap("a verylongwordindeed b", 30.0, width),
-            ["a", "verylongwordindeed", "b"]
-        );
-        assert!(wrap("", 60.0, width).is_empty());
+        let (left, right) = drawn(320, long);
+        assert!(left >= 0.0 && right <= 320.0, "{left} to {right} in 320");
+    }
+
+    #[test]
+    fn the_first_players_name_is_read_once_a_second() {
+        let start = std::time::Instant::now();
+        let mut first = FirstPlayer::default();
+        let mut reads = 0;
+        let mut seen = Vec::new();
+        // Sixty frames a second for two seconds and one frame, the file renamed half way through.
+        for frame in 0..=120_u64 {
+            let now = start + std::time::Duration::from_micros(frame * 1_000_000 / 60);
+            let name = first.get(now, || {
+                reads += 1;
+                if frame < 30 { "Alex" } else { "Sam" }.to_owned()
+            });
+            seen.push(name);
+        }
+        assert_eq!(reads, 3);
+        assert_eq!([&*seen[0], &*seen[59], &*seen[60]], ["Alex", "Alex", "Sam"]);
     }
 
     #[test]
@@ -518,12 +642,33 @@ mod tests {
             names: (0..11).map(|i| format!("Player{i}")).collect(),
             ..Default::default()
         };
+        p.accounts = vec!["Player10".into()];
         press(&mut p, &atlas, "Next");
         press(&mut p, &atlas, "Next");
-        press(&mut p, &atlas, "Player10");
+        press(&mut p, &atlas, "Player10 (Microsoft)");
         assert_eq!(p.take_choice(), Some(Some("Player10".into())));
+        // Its controller went before the pick was taken: that player is gone.
+        press(&mut p, &atlas, "Player10 (Microsoft)");
+        p.cancel();
+        assert_eq!(p.take_choice(), Some(None));
         press(&mut p, &atlas, "Previous");
         assert!(p.buttons(427.0, 240.0).iter().any(|b| b.1 == "Player4"));
+    }
+
+    #[test]
+    fn unavailable_accounts_are_marked_and_cannot_be_forgotten() {
+        let mut p = SplitProfiles {
+            names: vec!["Cal".into()],
+            accounts: vec!["Cal".into()],
+            offline_accounts: vec!["Cal".into()],
+            ..Default::default()
+        };
+        assert!(!p.editable("Cal"));
+        let buttons = p.buttons(427.0, 240.0);
+        assert!(buttons.iter().any(|b| b.1 == "Cal (Offline)" && b.2));
+        assert!(!buttons.iter().any(|b| b.1 == "Forget Cal"));
+        press(&mut p, &atlas(), "Cal (Offline)");
+        assert_eq!(p.take_choice(), Some(Some("Cal".into())));
     }
 
     #[test]
@@ -536,7 +681,10 @@ mod tests {
     }
 
     fn atlas() -> HudAtlas {
-        HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap()
+        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+            (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
+        ))
+        .unwrap()
     }
 
     fn page() -> SplitProfiles {

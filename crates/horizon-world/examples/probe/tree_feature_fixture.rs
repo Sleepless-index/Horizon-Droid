@@ -3,28 +3,6 @@ use horizon_core::{
     geometry::{Direction, VoxelShape},
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::{
-    block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
-    block_placement::BlockPlacementBindings,
-    block_properties::BlockPropertiesRegistry,
-    block_support::{BlockSupportRegistry, SupportType},
-    block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
-    collision::CachedCollisionRegistry,
-    dynamic_support::DynamicSupportWorld,
-    fluid::{FluidKind, FluidState, FluidStateTable},
-    heightmap::HeightmapType,
-    nbt::{self, Limits, Tag},
-    registry::{BlockRegistry, BlockStateId},
-    worldgen::{
-        anchor::WorldGenerationContext,
-        block_feature::FeatureBlockBindings,
-        feature::{FeatureBlocks, FeatureWorld},
-        feature_catalog::FeatureCatalog,
-        placement::{PlacementContext, PlacementQueryError},
-        state_provider::{StateProviderBindings, StateProviderCatalog},
-        tags::TagDefinitions,
-    },
-};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -32,6 +10,34 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
     sync::Arc,
+};
+use {
+    horizon_core::{
+        nbt,
+        nbt::{Limits, Tag},
+    },
+    horizon_world::{
+        block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
+        block_placement::BlockPlacementBindings,
+        block_properties::BlockPropertiesRegistry,
+        block_support::{BlockSupportRegistry, SupportType},
+        block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
+        collision::CachedCollisionRegistry,
+        dynamic_support::DynamicSupportWorld,
+        fluid::{FluidKind, FluidState, FluidStateTable},
+        heightmap::HeightmapType,
+        registry::{BlockRegistry, BlockStateId},
+        worldgen::{
+            anchor::WorldGenerationContext,
+            biome::BiomeId,
+            block_feature::FeatureBlockBindings,
+            feature::{FeatureBlocks, FeatureWorld},
+            feature_catalog::FeatureCatalog,
+            placement::{PlacementContext, PlacementQueryError},
+            state_provider::{StateProviderBindings, StateProviderCatalog},
+            tags::TagDefinitions,
+        },
+    },
 };
 
 const MIN_Y: i32 = -64;
@@ -277,6 +283,19 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
         Ok(63)
     }
+    /// The fixture biome is plains (as in the oracle), which never freezes
+    /// at these heights/brightness, matching Biome.shouldFreeze there.
+    fn biome_identity(&mut self, _position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        Ok(BiomeId(0))
+    }
+    fn biome_should_freeze(
+        &mut self,
+        _biome: BiomeId,
+        _position: [i32; 3],
+        _require_edge: bool,
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(false)
+    }
     fn water_at(&mut self, p: [i32; 3]) -> Result<bool, PlacementQueryError> {
         let fluid = PlacementContext::fluid_state(self, p)?;
         Ok(fluid.kind().mask() & self.water_mask != 0)
@@ -389,7 +408,6 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fixture<R: RandomSource>(
     f: &Value,
     mut random: R,
@@ -600,6 +618,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &survival_definitions,
         &tags.tags,
         &fluid_tags.tags,
+        // These probes run with no worldgen hooks installed, so no state's parts answer
+        // and the ground question changes nothing here.
+        BTreeSet::new(),
     )?;
     let chest = registry.default_state("minecraft:chest").unwrap();
     let vegetation: BTreeSet<BlockStateId> = ["minecraft:short_grass", "minecraft:fern"]

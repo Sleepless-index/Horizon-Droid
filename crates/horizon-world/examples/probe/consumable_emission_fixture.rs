@@ -3,7 +3,6 @@ use horizon_core::{
     geometry::Vec3,
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::consumable::{Consumable, EmissionWorld, UseAnimation};
 use horizon_world::{
     component_patch::Prototype,
     item_particles::{self, ItemParticleWorld, ParticleError},
@@ -15,6 +14,10 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::use_animation::UseAnimation,
+    horizon_world::consumable::{Consumable, EmissionWorld},
 };
 type Stack = StackRef<u8, u8, i32>;
 type Template = ItemTemplate<u8, u8, i32>;
@@ -162,13 +165,14 @@ impl<R: RandomSource> EmissionWorld for World<'_, R> {
             ParticleError::Template(_) => "template",
         })
     }
-    fn overrides_consume_sound(&self) -> bool {
-        self.f["override"].as_bool().unwrap()
-    }
-    fn consume_sound(&mut self, s: Stack) -> Result<u8, Self::Error> {
+    fn consume_sound_override(&mut self, s: Stack) -> Result<Option<u8>, Self::Error> {
         assert!(s.same_reference(&self.stack));
-        self.event("override".into())?;
-        Ok(n(self.config(), "sound") as u8)
+        if self.f["override"].as_bool().unwrap() {
+            self.event("override".into())?;
+            Ok(Some(n(self.config(), "sound") as u8))
+        } else {
+            Ok(None)
+        }
     }
     fn play_sound(&mut self, s: u8, volume: f32, pitch: f32) -> Result<(), Self::Error> {
         self.event(format!(
@@ -211,7 +215,7 @@ fn run<R: RandomSource>(f: Value, out: &mut dyn Write, make: fn(i64) -> R) {
     let component = Consumable::<u8> {
         seconds: fl(&w.f, "seconds"),
         animation,
-        sound: n(&w.f, "sound") as u8,
+        sound: Some(n(&w.f, "sound") as u8),
         particles: w.f["has_particles"].as_bool().unwrap(),
         effects: vec![],
     };

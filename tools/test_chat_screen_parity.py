@@ -5,7 +5,8 @@ Each case opens the chat screen (empty or with "/", a GUI size, the sent
 message history, automatic suggestions on or off, the chat background
 option) and types, presses keys (editing, selection, word moves, select
 all, history up and down, Tab and Shift+Tab through suggestions, Escape)
-and clicks (on the suggestion list, on the input). The Java oracle
+and clicks (on the suggestion list, on the input) and drags (press in the
+input, move, release). The Java oracle
 (VanillaChatScreenOracle) drives a real ChatScreen, whose CommandSuggestions
 parse with vanilla's client command tree and ask the server's dispatcher
 for the suggestions a node leaves to it; examples/probe/chat_screen_fixture runs
@@ -13,7 +14,9 @@ horizon_client::chat::ChatScreen on Horizon's dispatcher. After the actions
 the input's value, cursor, selection and scroll and the screen's GUI calls
 (the input background, the EditBox with its argument colouring, cursor,
 selection and suggestion text, then the suggestion list or the usage lines)
-must agree.
+must agree. The grid cases at the end instead compare
+Minecraft.computeChatAbilities' four permissions across the Chat option,
+multiplayer status and the launcher/profile restrictions.
 
   test_chat_screen_parity.py [--count N] [--detail N]
 """
@@ -79,6 +82,106 @@ def cases(count):
                         'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0,
                         'actions': [{'type': 'type', 'text': text}]
                                    + [{'type': 'key', 'key': key} for key in keys]})
+    # The box holds 256 characters: a longer paste is cut there, in the middle
+    # of a selection the room left by the selection is kept, and once full no
+    # key adds anything.
+    for text, keys in [('a' * 300, ['end', 'backspace']),
+                       ('b' * 255 + 'cdefghij', ['left', 'left', 'ctrl+a', 'delete', 'down']),
+                       ('c' * 256, ['home', 'delete', 'right', 'end', 'backspace']),
+                       ('/' + 'd' * 300, ['end', 'ctrl+backspace', 'tab'])]:
+        out.append({'width': 320, 'height': 240, 'initial': '', 'history': [], 'autoSuggest': True,
+                    'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0,
+                    'actions': [{'type': 'type', 'text': text}]
+                               + [{'type': 'key', 'key': key} for key in keys]})
+    # Characters the box never takes (the section sign, DEL, control codes)
+    # beside ones it does, and a value that already holds a `§`: the box draws
+    # its value as the literal component vanilla builds from it, so the code
+    # is a character on the screen, not a format.
+    for text in ['ab\u00a7cd\u007f' + 'e\u0001f\u001fg\u00c9h', '\u00a7', 'x' * 250 + '\u00a7y' * 20]:
+        out.append({'width': 427, 'height': 240, 'initial': '\u00a7z', 'history': [], 'autoSuggest': False,
+                    'chatOnly': False, 'opacity': 1.0, 'mouse': [10, 30], 'blink': 400,
+                    'actions': [{'type': 'type', 'text': text}, {'type': 'key', 'key': 'left'}]})
+    # A command typed with a colour code in it, as a command block's editor
+    # opens with: the code is drawn, the text after it keeps its own colour.
+    for initial in ['/say \u00a7chello', '/tellraw @a {"text":"\u00a7lbold"}', '\u00a7']:
+        out.append({'width': 640, 'height': 360, 'initial': initial, 'history': [], 'autoSuggest': True,
+                    'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0,
+                    'actions': [{'type': 'key', 'key': 'left'}, {'type': 'key', 'key': 'left'},
+                                {'type': 'key', 'key': 'end'}]})
+    # A long value with codes in it, past the box's width: the box scrolls to
+    # the cursor and the drawn window keeps the codes it contains.
+    for keys in ([], ['home'], ['end'], ['shift+home'], ['ctrl+a'], ['home', 'shift+end']):
+        out.append({'width': 320, 'height': 240, 'initial': '\u00a7a' + 'x' * 100 + '\u00a7b' + 'y' * 100,
+                    'history': [], 'autoSuggest': True, 'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0],
+                    'blink': 0, 'actions': [{'type': 'key', 'key': 'end'}]
+                                            + [{'type': 'key', 'key': key} for key in keys]})
+    # A history entry longer than the box is recalled cut to its length, and
+    # the draft typed before going back through the history is not lost when
+    # the history is walked forward again.
+    out.append({'width': 640, 'height': 360, 'initial': '', 'history': ['h' * 300, '/time set day'],
+                'autoSuggest': True, 'chatOnly': True, 'opacity': 0.5, 'blink': 0,
+                'mouse': [0, 0],
+                'actions': [{'type': 'type', 'text': 'draft'}, {'type': 'key', 'key': 'up'},
+                            {'type': 'key', 'key': 'up'}, {'type': 'key', 'key': 'home'},
+                            {'type': 'key', 'key': 'down'}, {'type': 'key', 'key': 'down'}]})
+    # Minecraft.computeChatAbilities over its whole input grid: the Chat
+    # option's visibility, a multiplayer server or not, and the launcher
+    # (--disableChat) and profile (CHAT_ALLOWED) restrictions. The oracle
+    # computes the abilities with the real method and reports the four
+    # permissions; the fixture reports ChatAbilities::compute's.
+    for visibility in ('full', 'system', 'hidden'):
+        for multiplayer in (False, True):
+            for allows_chat in (False, True):
+                for chat_allowed in (False, True):
+                    out.append({'width': 640, 'height': 360, 'initial': '', 'history': [], 'autoSuggest': True,
+                                'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0,
+                                'chatVisibility': visibility, 'multiplayer': multiplayer,
+                                'allowsChat': allows_chat, 'chatAllowed': chat_allowed, 'actions': []})
+    # MouseHandler supplies the double-click flag; executing two events quickly
+    # must not silently turn the second single click into word selection.
+    for double_click in (False, True):
+        out.append({'width': 320, 'height': 240, 'initial': 'hello world', 'history': [],
+                    'autoSuggest': False, 'chatOnly': True, 'opacity': 0.5,
+                    'mouse': [0, 0], 'blink': 0,
+                    'actions': [{'type': 'click', 'x': 48, 'y': 232},
+                                {'type': 'click', 'x': 48, 'y': 232, 'doubleClick': double_click}]})
+    # Dragging in the input box (ChatScreen.mouseDragged -> EditBox.onDrag):
+    # the press in the input starts the drag, each drag moves the selection
+    # end, release ends it, and a drag without a press or after release leaves
+    # the selection alone.
+    def press(x, y=232):
+        return {'type': 'press', 'x': x, 'y': y}
+
+    def drag(x, y=232):
+        return {'type': 'drag', 'x': x, 'y': y}
+
+    def release(x, y=232):
+        return {'type': 'release', 'x': x, 'y': y}
+
+    box = {'width': 320, 'height': 240, 'history': [], 'autoSuggest': False,
+           'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0}
+    drag_cases = [
+        ('forward', 'hello world', [press(20), drag(60), drag(100), release(100)]),
+        ('backward', 'hello world', [press(100), drag(60), drag(20), release(20)]),
+        ('to the left edge', 'hello world', [press(60), drag(0), release(0)]),
+        ('to the right edge', 'hello world', [press(60), drag(319), release(319)]),
+        ('past the text', '/give @p minecraft:diamond 64', [press(20), drag(319), release(319)]),
+        ('after release', 'hello world', [press(20), drag(60), release(60), drag(100)]),
+        ('without a press', 'hello world', [drag(60), drag(100)]),
+        ('outside the input', 'hello world', [press(60, 100), drag(100), release(100)]),
+        ('double click', 'hello world', [{'type': 'press', 'x': 20, 'y': 232, 'doubleClick': True},
+                                         drag(80), release(80)]),
+        ('after a click', 'hello world', [{'type': 'click', 'x': 48, 'y': 232},
+                                          press(20), drag(100), release(100)]),
+        ('two drags', 'hello world', [press(20), drag(60), release(60),
+                                      press(100), drag(20), release(20)]),
+        ('scrolled text', '/say ' + 'x' * 80, [press(200), drag(10), drag(319), release(319)]),
+    ]
+    for _, initial, actions in drag_cases:
+        out.append(dict(box, initial=initial, actions=actions))
+    out.append({'width': 640, 'height': 360, 'initial': 'hello world', 'history': [],
+                'autoSuggest': False, 'chatOnly': True, 'opacity': 0.5, 'mouse': [0, 0], 'blink': 0,
+                'actions': [press(20, 352), drag(120, 352), drag(300, 352), release(300, 352)]})
     return out
 
 
@@ -116,7 +219,8 @@ def main():
         print('ORACLE ERROR', e[:1500])
     for c, v, r in bad[:args.detail]:
         print('MISMATCH', json.dumps({k: c[k] for k in c if k != 'history'})[:1500])
-        for k in ('closed', 'value', 'cursor', 'highlight', 'display'):
+        for k in ('closed', 'sendMessages', 'sendCommands', 'receivePlayerMessages',
+                  'receiveSystemMessages', 'value', 'cursor', 'highlight', 'display'):
             if v.get(k) != r.get(k):
                 print(f'   {k}: vanilla {v.get(k)!r} | horizon {r.get(k)!r}')
         a, b = v.get('draws', []), r.get('draws', [])

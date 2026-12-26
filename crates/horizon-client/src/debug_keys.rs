@@ -28,6 +28,10 @@ pub enum DebugAction {
     NetworkCharts,
     LightmapTexture,
     ImprovedTransparency,
+    /// F3+R: start a repro recording, or stop it and write its bundle.
+    RecordSession,
+    /// F3+E: write the bundle now.
+    ExportRepro,
 }
 
 /// The mappings `handleDebugKeys` tests, in its order.
@@ -67,6 +71,14 @@ pub const ACTIONS: [(&str, DebugAction); 20] = [
         "key.debug.improvedTransparency",
         DebugAction::ImprovedTransparency,
     ),
+];
+
+/// Horizon's own debug keys: fixed, so they never enter the options table that
+/// vanilla parity compares (`MAPPINGS`). Off until the AI Agent page enables
+/// them; `Game` decides that in `debug_action`.
+const HORIZON_ACTIONS: [(&str, DebugAction); 2] = [
+    ("key.keyboard.r", DebugAction::RecordSession),
+    ("key.keyboard.e", DebugAction::ExportRepro),
 ];
 
 /// GLFW's key actions.
@@ -125,13 +137,21 @@ pub struct DebugKeys {
 }
 
 impl DebugKeys {
+    /// Window focus lost, or input reset: clear held modifier state.
+    pub fn reset(&mut self) {
+        self.modifier_down = false;
+        self.used_debug_key_as_modifier = false;
+        if self.crash_key_time > 0 {
+            self.crash_key_time = -1;
+        }
+    }
+
     /// `keyPress` once the open screen (if any) did not take the key. `key`
     /// is the physical key's name (`key.keyboard.f3`); `crash_key_down`
     /// whether the crash mapping's key is held (`InputConstants.isKeyDown`).
     /// Returns whether the key goes on to the game's key mappings
     /// (`KeyMapping.set(key, true)` and `click`): only without a screen and
     /// when it ran no debug action.
-    #[allow(clippy::too_many_arguments)]
     pub fn key_press(
         &mut self,
         host: &mut impl DebugHost,
@@ -196,6 +216,15 @@ impl DebugKeys {
         }
         handles_game && !did
     }
+    /// `MouseHandler.onButton`'s `KeyMapping.set(mouseKey, pressed)`: a debug
+    /// modifier bound to the mouse button `button` (`key.mouse.4`) is down
+    /// while the button is held, so the debug keys pressed meanwhile run
+    /// their actions (`keyDebugModifier.isDown()`).
+    pub fn mouse_button(&mut self, binds: &KeyBinds, button: &str, pressed: bool) {
+        if binds.get("key.debug.modifier") == button {
+            self.modifier_down = pressed;
+        }
+    }
     /// `handleDebugKeys`: every debug mapping on this key, in order.
     fn handle_debug_keys(
         &mut self,
@@ -212,6 +241,11 @@ impl DebugKeys {
         let mut did = false;
         for (name, action) in ACTIONS {
             if binds.get(name) == key {
+                did |= host.debug_action(action, shift);
+            }
+        }
+        for (name, action) in HORIZON_ACTIONS {
+            if key == name {
                 did |= host.debug_action(action, shift);
             }
         }
@@ -277,6 +311,27 @@ mod tests {
     }
     fn release(k: &mut DebugKeys, h: &mut Host, b: &KeyBinds, key: &str) -> bool {
         k.key_press(h, b, key, KeyAction::Release, false, false, 0)
+    }
+
+    /// #18734: a debug modifier bound to a mouse button holds the debug keys
+    /// down while the button is held, as `KeyMapping.set` does for a mouse key.
+    #[test]
+    fn a_debug_modifier_on_a_mouse_button_runs_the_combinations() {
+        let (mut k, mut h, mut b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
+        b.set("key.debug.modifier", "key.mouse.4");
+        // Another button leaves it up: G goes to the game.
+        k.mouse_button(&b, "key.mouse.5", true);
+        assert!(press(&mut k, &mut h, &b, "key.keyboard.g", 0));
+        assert!(h.actions.is_empty());
+        k.mouse_button(&b, "key.mouse.4", true);
+        assert!(!press(&mut k, &mut h, &b, "key.keyboard.g", 10));
+        assert_eq!(h.actions, [(DebugAction::ShowChunkBorders, false)]);
+        // Let go of the button: G is the game's again.
+        release(&mut k, &mut h, &b, "key.keyboard.g");
+        k.mouse_button(&b, "key.mouse.4", false);
+        assert!(press(&mut k, &mut h, &b, "key.keyboard.g", 20));
+        assert_eq!(h.actions.len(), 1);
+        assert_eq!(h.overlay, 0);
     }
 
     #[test]
@@ -469,5 +524,19 @@ mod tests {
         assert!(press(&mut k, &mut h, &b, "key.keyboard.g", 1));
         press(&mut k, &mut h, &b, "key.keyboard.k", 2);
         assert_eq!(h.actions, [(DebugAction::ShowChunkBorders, false)]);
+    }
+
+    #[test]
+    fn reset_on_focus_loss_clears_held_modifier_and_avoids_spurious_shortcuts() {
+        let (mut k, mut h, b) = (DebugKeys::default(), Host::default(), KeyBinds::default());
+        press(&mut k, &mut h, &b, F3, 0);
+        assert!(k.modifier_down);
+        // Window loses focus while F3 was down (e.g. desktop shortcut Ctrl+F3)
+        k.reset();
+        assert!(!k.modifier_down);
+        assert!(!k.used_debug_key_as_modifier);
+        // User refocuses and presses 'b': it should NOT trigger ShowHitboxes
+        assert!(press(&mut k, &mut h, &b, "key.keyboard.b", 1));
+        assert!(h.actions.is_empty());
     }
 }

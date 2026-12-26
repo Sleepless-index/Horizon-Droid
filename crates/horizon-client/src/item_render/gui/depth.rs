@@ -40,10 +40,10 @@ fn split(face: Face, distances: &[f32]) -> (Face, Face) {
             let corner = Corner {
                 pos: a.pos.lerp(b.pos, t),
                 uv: std::array::from_fn(|k| a.uv[k] + (b.uv[k] - a.uv[k]) * t),
+                cit_uv: std::array::from_fn(|k| a.cit_uv[k] + (b.cit_uv[k] - a.cit_uv[k]) * t),
                 glint_uv: std::array::from_fn(|k| {
                     a.glint_uv[k] + (b.glint_uv[k] - a.glint_uv[k]) * t
                 }),
-                cit_uv: std::array::from_fn(|k| a.cit_uv[k] + (b.cit_uv[k] - a.cit_uv[k]) * t),
             };
             back.push(corner);
             front.push(corner);
@@ -79,7 +79,7 @@ pub(super) fn sort(quads: &[ItemQuad]) -> Vec<Face> {
                 corners: std::array::from_fn::<_, 4, _>(|k| Corner {
                     pos: q.pos[k],
                     uv: q.uv[k],
-                    glint_uv: q.foil_uv[k],
+                    glint_uv: q.gui_glint_uv.unwrap_or(q.foil_uv)[k],
                     cit_uv: q.foil_uv[k],
                 })
                 .to_vec(),
@@ -87,6 +87,7 @@ pub(super) fn sort(quads: &[ItemQuad]) -> Vec<Face> {
         })
         .collect();
     let mut out = Vec::new();
+    let mut distances = Vec::new();
     // An explicit stack avoids recursion for models with many parallel faces.
     let mut pending = vec![(faces, false)];
     while let Some((faces, emit)) = pending.pop() {
@@ -101,11 +102,8 @@ pub(super) fn sort(quads: &[ItemQuad]) -> Vec<Face> {
         let mut back = Vec::new();
         let mut front = Vec::new();
         for face in faces {
-            let distances: Vec<_> = face
-                .corners
-                .iter()
-                .map(|c| plane.dot(c.pos.extend(1.0)))
-                .collect();
+            distances.clear();
+            distances.extend(face.corners.iter().map(|c| plane.dot(c.pos.extend(1.0))));
             let behind = distances.iter().any(|d| *d < -EPSILON);
             let ahead = distances.iter().any(|d| *d > EPSILON);
             match (behind, ahead) {

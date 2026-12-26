@@ -3,7 +3,8 @@
 //! the codec form. See [`super::raw`] for the rest.
 use super::*;
 use crate::buf::Reader;
-use horizon_world::snbt_text::to_snbt;
+use crate::item::{ATTRIBUTE_OPERATIONS, EQUIPMENT_SLOT_GROUPS};
+use horizon_world::snbt_text::to_snbt_utf16;
 
 const USE_ANIMATION: [&str; 12] = [
     "none",
@@ -24,12 +25,6 @@ const SWING: [&str; 3] = ["none", "whack", "stab"];
 const SLOT: [&str; 8] = [
     "mainhand", "feet", "legs", "chest", "head", "offhand", "body", "saddle",
 ];
-/// `EquipmentSlotGroup` by id.
-const SLOT_GROUP: [&str; 11] = [
-    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
-    "saddle",
-];
-const OPERATION: [&str; 3] = ["add_value", "add_multiplied_base", "add_multiplied_total"];
 
 fn int(r: &mut Reader) -> Option<i32> {
     r.varint().ok()
@@ -71,18 +66,17 @@ fn optional<T>(
 }
 fn list<T>(r: &mut Reader, mut element: impl FnMut(&mut Reader) -> Option<T>) -> Option<Vec<T>> {
     let n = r.count(r.remaining()).ok()?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = r.vec_for(n).ok()?;
     for _ in 0..n {
+        Reader::grow_charged(&mut out, n);
         out.push(element(r)?);
     }
     Some(out)
 }
 
-/// A `SoundEvent` holder: the codec form and, for a reference, its name (what a
-/// field default compares against).
+/// A `SoundEvent` holder in its codec form.
 pub(super) struct Sound {
     pub(super) code: HashCode,
-    name: Option<String>,
 }
 /// `SoundEvent.STREAM_CODEC`: 0 and the event itself (`DIRECT_CODEC`: `sound_id`
 /// and an optional `range`), or the registry id plus one.
@@ -96,24 +90,14 @@ pub(super) fn sound(r: &mut Reader, names: &dyn Names) -> Option<Sound> {
                     .field("sound_id", id)
                     .optional("range", range.map(HashOps::create_f32))
                     .build(),
-                name: None,
             })
         }
         id => {
-            let name = names.name("minecraft:sound_event", id - 1)?;
+            let name = names.name("minecraft:sound_event", id.wrapping_sub(1))?;
             Some(Sound {
                 code: string(&name),
-                name: Some(name),
             })
         }
-    }
-}
-/// `SoundEvent.CODEC.optionalFieldOf(name, default)`.
-fn sound_or(rec: RecordHash, name: &str, s: Sound, default: &str) -> RecordHash {
-    if s.name.as_deref() == Some(default) {
-        rec
-    } else {
-        rec.field(name, s.code)
     }
 }
 /// `ByteBufCodecs.holderSet`: 0 and a tag, or the size plus one and the ids.
@@ -122,11 +106,12 @@ fn holder_set(registry: &str, names: &dyn Names, r: &mut Reader) -> Option<HashC
     match int(r)? {
         0 => Some(string(&format!("#{}", r.string(32767).ok()?))),
         n => {
-            let n = usize::try_from(n - 1)
+            let n = usize::try_from(n.wrapping_sub(1))
                 .ok()
                 .filter(|n| *n <= r.remaining())?;
-            let mut ids = Vec::with_capacity(n);
+            let mut ids = r.vec_for(n).ok()?;
             for _ in 0..n {
+                Reader::grow_charged(&mut ids, n);
                 ids.push(entry(names, registry, int(r)?)?);
             }
             Some(if let [only] = ids[..] {
@@ -252,7 +237,8 @@ fn partial_predicate(r: &mut Reader, names: &dyn Names) -> Option<(HashCode, Has
     Some((key, super::exact::predicate(&tag, names)?))
 }
 
-/// `BlockPredicate.STREAM_CODEC` as `BlockPredicate.CODEC` writes it.
+/// `BlockPredicate`'s stream form as its codec writes it. `HashOps.createString` hashes
+/// the NBT predicate's Java characters, not the escapes needed to print them in UTF-8.
 fn block_predicate(r: &mut Reader, names: &dyn Names) -> Option<HashCode> {
     let blocks = optional(r, |r| holder_set("minecraft:block", names, r))?;
     // StatePropertiesPredicate: a name and an exact value or a (min, max) range.
@@ -276,11 +262,14 @@ fn block_predicate(r: &mut Reader, names: &dyn Names) -> Option<HashCode> {
     // NbtPredicate: `TagParser.LENIENT_CODEC` encodes with its flattened codec,
     // the tag's SNBT string.
     let nbt = optional(r, |r| match r.nbt().ok()? {
-        tag @ horizon_world::nbt::Tag::Compound(_) => Some(string(&to_snbt(&tag))),
+        tag @ horizon_core::nbt::Tag::Compound(_) => {
+            Some(HashOps::create_string_units(&to_snbt_utf16(&tag)))
+        }
         _ => None,
     })?;
     // DataComponentExactPredicate: the expected components, by type name.
     let exact = list(r, |r| {
+        let _nested = crate::item::Nested::enter().ok()?;
         let kind = int(r)?;
         let name = entry(names, "minecraft:data_component_type", kind)?;
         let value = Component::read(kind, r).ok()?.code(kind, names)?;
@@ -325,14 +314,14 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
             let attribute = holder("minecraft:attribute", names, r)?;
             let id = ident(r)?;
             let amount = r.f64().ok()?;
-            let operation = pick(&OPERATION, int(r)?)?;
+            let operation = pick(&ATTRIBUTE_OPERATIONS, int(r)?)?;
             let slot = int(r)?;
             let rec = RecordHash::new()
                 .field("type", attribute)
                 .field("id", id)
                 .field("amount", HashOps::create_double(amount.to_bits()))
                 .field("operation", operation);
-            let rec = or_default(rec, "slot", slot, 0, pick(&SLOT_GROUP, slot)?);
+            let rec = or_default(rec, "slot", slot, 0, pick(&EQUIPMENT_SLOT_GROUPS, slot)?);
             Some(
                 match int(r)? {
                     0 => rec,
@@ -370,7 +359,7 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
         24 => {
             let seconds = float(r)?;
             let animation = int(r)?;
-            let snd = sound(r, names)?;
+            let snd = optional(r, |r| sound(r, names))?;
             let particles = boolean(r)?;
             let effects = list(r, |r| consume_effect(r, names))?;
             let rec = float_or(RecordHash::new(), "consume_seconds", seconds, 1.6);
@@ -381,7 +370,8 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
                 1,
                 pick(&USE_ANIMATION, animation)?,
             );
-            let rec = sound_or(rec, "sound", snd, "minecraft:entity.generic.eat");
+            // 26.4's `optionalFieldOf("sound")` has no default: a sound there is always written.
+            let rec = rec.optional("sound", snd.map(|s| s.code));
             let rec = bool_or(rec, "has_consume_particles", particles, true);
             if effects.is_empty() {
                 rec
@@ -440,7 +430,7 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
         // Equippable.
         32 => {
             let slot = pick(&SLOT, int(r)?)?;
-            let equip = sound(r, names)?;
+            let equip = optional(r, |r| sound(r, names))?;
             let asset = optional(r, ident)?;
             let overlay = optional(r, ident)?;
             let entities = optional(r, |r| holder_set("minecraft:entity_type", names, r))?;
@@ -451,29 +441,21 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
                 boolean(r)?,
                 boolean(r)?,
             ];
-            let shearing = sound(r, names)?;
+            let shearing = optional(r, |r| sound(r, names))?;
             let rec = RecordHash::new().field("slot", slot);
-            let rec = sound_or(
-                rec,
-                "equip_sound",
-                equip,
-                "minecraft:item.armor.equip_generic",
-            )
-            .optional("asset_id", asset)
-            .optional("camera_overlay", overlay)
-            .optional("allowed_entities", entities);
+            // 26.4's sounds are optional fields without a default, written whenever present.
+            let rec = rec
+                .optional("equip_sound", equip.map(|s| s.code))
+                .optional("asset_id", asset)
+                .optional("camera_overlay", overlay)
+                .optional("allowed_entities", entities);
             let rec = bool_or(rec, "dispensable", flags[0], true);
             let rec = bool_or(rec, "swappable", flags[1], true);
             let rec = bool_or(rec, "damage_on_hurt", flags[2], true);
             let rec = bool_or(rec, "equip_on_interact", flags[3], false);
             let rec = bool_or(rec, "can_be_sheared", flags[4], false);
-            sound_or(
-                rec,
-                "shearing_sound",
-                shearing,
-                "minecraft:item.shears.snip",
-            )
-            .build()
+            rec.optional("shearing_sound", shearing.map(|s| s.code))
+                .build()
         }
         // DeathProtection: deathEffects.
         36 => {
@@ -577,26 +559,26 @@ pub(super) fn code(kind: i32, r: &mut Reader, names: &dyn Names) -> Option<HashC
         40 | 41 => swing(r)?,
         // `JukeboxSong.CODEC` is a `RegistryFixedCodec`: a direct song cannot be
         // encoded (vanilla's client would throw), so only a reference hashes.
-        66 => match int(r)? {
+        67 => match int(r)? {
             0 => return None,
-            id => entry(names, "minecraft:jukebox_song", id - 1)?,
+            id => entry(names, "minecraft:jukebox_song", id.wrapping_sub(1))?,
         },
-        67 => holder_set("minecraft:banner_pattern", names, r)?,
-        83 => sound(r, names)?.code,
-        84 => RecordHash::new()
+        68 => holder_set("minecraft:banner_pattern", names, r)?,
+        84 => sound(r, names)?.code,
+        85 => RecordHash::new()
             .field("layers", resolvable(r, fixed_int)?)
             .build(),
         // CookingFuel (burnTime, speedMultiplier), BrewingFuel (uses, speedMultiplier).
-        85 | 86 => {
+        86 | 87 => {
             let first = resolvable(r, fixed_int)?;
             let speed = resolvable(r, fixed_float)?;
             RecordHash::new()
-                .field(if kind == 85 { "burn_time" } else { "uses" }, first)
+                .field(if kind == 86 { "burn_time" } else { "uses" }, first)
                 .field("speed_multiplier", speed)
                 .build()
         }
         // MobVisibility: targetingEntityTypes, visibility.
-        87 => {
+        88 => {
             let types = holder_set("minecraft:entity_type", names, r)?;
             RecordHash::new()
                 .field("targeting_entity_types", types)

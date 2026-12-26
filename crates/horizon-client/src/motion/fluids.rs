@@ -9,11 +9,12 @@ use horizon_world::{
     },
     entity_fluid_tick::{self, EntityFluidTickWorld},
     fluid::{FluidHeightWorld, FluidKind, FluidState, FluidStateTable},
-    fluid_flow::{FluidFlowWorld, flow_at},
+    fluid_flow::FluidFlowWorld,
     fluid_shape::FluidShapeCache,
     water_splash::{self, SplashParticle, WaterSplashWorld},
+    world_ray::{RayBlockMode, RayError, RayFluidMode, RayResult, RayWorld, clip_world},
 };
-use std::sync::Mutex;
+use std::{io, sync::Mutex};
 
 /// `FluidTags.WATER` and `FluidTags.LAVA`, the fluids with a current.
 pub const WATER: FluidTagId = FluidTagId(0);
@@ -22,36 +23,56 @@ pub const LAVA: FluidTagId = FluidTagId(1);
 /// Per-state fluid facts the player's immersion and fall-reset rays read.
 pub struct FluidResources {
     states: FluidStateTable,
+    /// `LavaCauldronBlock` is a block contact, not a fluid state.
+    pub(crate) lava_cauldron: Option<BlockStateId>,
     /// `isFaceSturdy(FULL)` per `Direction` (bit = ordinal).
     sturdy: Vec<u8>,
     /// `#minecraft:blocks_fluid_flow` membership.
     blocks_flow: Vec<bool>,
     /// `IceBlock` and its subclasses.
     ice: Vec<bool>,
+    /// A bubble column that drags down (`DRAG_DOWN`).
+    bubble_drag: Vec<bool>,
     /// `FlowingFluid.shapes`: the shape of the first query of each fluid
     /// state, kept for the whole process like the registered fluid's map.
     pub shapes: Mutex<FluidShapeCache>,
 }
 impl FluidResources {
     pub fn new(assets: &Assets, facts: &crate::blocks::BlockFacts) -> Result<Self> {
+        Self::from_registry(assets.registry, facts, &assets.blocks_fluid_flow)
+    }
+    /// Build fluid queries from the same registry, block facts and flow tag as the scene.
+    pub fn from_registry(
+        registry: &horizon_world::registry::BlockRegistry,
+        facts: &crate::blocks::BlockFacts,
+        blocks_fluid_flow: &BTreeSet<String>,
+    ) -> Result<Self> {
         Ok(Self {
-            states: FluidStateTable::new(assets.registry)?,
+            states: FluidStateTable::new(registry)?,
+            lava_cauldron: registry.default_state("minecraft:lava_cauldron"),
             sturdy: facts.states.iter().map(|s| s.sturdy_full).collect(),
             blocks_flow: facts
                 .states
                 .iter()
-                .map(|s| assets.blocks_fluid_flow.contains(&*s.name))
+                .map(|s| blocks_fluid_flow.contains(&*s.name))
                 .collect(),
             ice: facts
                 .states
                 .iter()
                 .map(|s| s.has_class("IceBlock"))
                 .collect(),
+            bubble_drag: (0..facts.states.len())
+                .map(|i| column_drags(registry, BlockStateId(i as _)))
+                .collect(),
             shapes: Mutex::new(FluidShapeCache::default()),
         })
     }
     pub fn fluid(&self, state: BlockStateId) -> FluidState {
         self.states.get(state).unwrap_or(FluidState::EMPTY)
+    }
+    /// The per-block-state fluid table built from the block registry.
+    pub fn states(&self) -> &FluidStateTable {
+        &self.states
     }
     /// `BlockState.isFaceSturdy(FULL)` on that face.
     pub fn sturdy(&self, state: BlockStateId, d: Direction) -> bool {
@@ -70,6 +91,13 @@ impl FluidResources {
     pub fn ice(&self, state: BlockStateId) -> bool {
         self.ice.get(state.0 as usize).copied().unwrap_or(false)
     }
+    /// A bubble column state's `DRAG_DOWN`.
+    pub fn bubble_drag(&self, state: BlockStateId) -> bool {
+        self.bubble_drag
+            .get(state.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
 }
 /// The player's `EntityFluidInteraction` and the water flags around it.
 #[derive(Clone)]
@@ -79,6 +107,8 @@ pub struct PlayerFluids {
     pub was_touching_water: bool,
     /// `Entity.wasEyeInWater`.
     pub was_eye_in_water: bool,
+    /// Edited admission for the previous eye sample, or the vanilla answer when absent.
+    pub(crate) previous_swimmable_eye: Option<bool>,
     /// `Entity.firstTick`: no splash, and no lava, until the first base tick ends.
     pub first_tick: bool,
     /// The dimension's `FAST_LAVA` (the Nether), set by the game.
@@ -97,9 +127,10 @@ pub struct RiddenBoat {
 impl Default for PlayerFluids {
     fn default() -> Self {
         Self {
-            interaction: EntityFluidInteraction::new([WATER, LAVA]),
+            interaction: EntityFluidInteraction::default(),
             was_touching_water: false,
             was_eye_in_water: false,
+            previous_swimmable_eye: None,
             first_tick: true,
             fast_lava: false,
             boat: None,
@@ -144,25 +175,95 @@ pub fn bubble_column_push(
     bounds: Aabb,
     velocity: &mut Vec3,
 ) -> bool {
+    bubble_column_push_over(world, registry, facts, collision, bounds, velocity, |_| {})
+}
+/// [`bubble_column_push`], telling `surface` the position of each column block
+/// the entity is at the top of: `handleOnAboveBubbleColumn` sends the splash and
+/// bubble particles over it (`Entity.sendBubbleColumnParticles`).
+pub fn bubble_column_push_over(
+    world: &World,
+    registry: &horizon_world::registry::BlockRegistry,
+    facts: &crate::blocks::BlockFacts,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    bounds: Aabb,
+    velocity: &mut Vec3,
+    mut surface: impl FnMut(BlockPos),
+) -> bool {
+    let drag = |state| column_drags(registry, state);
+    let mut reset_fall = false;
+    bubble_columns_touching(world, &drag, facts, collision, bounds, |pos, column| {
+        reset_fall |= column.push(velocity);
+        if column.surface {
+            surface(pos);
+        }
+    });
+    reset_fall
+}
+/// The column blocks `bounds` touches that it is at the top of: where the
+/// particles of `Entity.sendBubbleColumnParticles` start.
+pub fn bubble_column_surfaces(
+    world: &World,
+    registry: &horizon_world::registry::BlockRegistry,
+    facts: &crate::blocks::BlockFacts,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    bounds: Aabb,
+) -> Vec<BlockPos> {
+    let drag = |state| column_drags(registry, state);
+    let mut surfaces = Vec::new();
+    bubble_columns_touching(world, &drag, facts, collision, bounds, |pos, column| {
+        if column.surface {
+            surfaces.push(pos);
+        }
+    });
+    surfaces
+}
+/// Every bubble column block the box touches (`Entity.getInsideBlockPoints`).
+fn bubble_columns_touching(
+    world: &World,
+    drag: &dyn Fn(BlockStateId) -> bool,
+    facts: &crate::blocks::BlockFacts,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    bounds: Aabb,
+    mut each: impl FnMut(BlockPos, BubbleColumn),
+) {
     let b = bounds.deflate(Vec3::new(
         f64::from(1.0e-5f32),
         f64::from(1.0e-5f32),
         f64::from(1.0e-5f32),
     ));
     let (lo, hi) = (b.min_position(), b.max_position());
-    let mut reset_fall = false;
-    for x in lo.x.floor() as i32..=(hi.x.ceil() as i32 - 1) {
-        for y in lo.y.floor() as i32..=(hi.y.ceil() as i32 - 1) {
-            for z in lo.z.floor() as i32..=(hi.z.ceil() as i32 - 1) {
-                if let Some(column) =
-                    bubble_column_at(world, registry, facts, collision, BlockPos::new(x, y, z))
-                {
-                    reset_fall |= column.push(velocity);
+    let (lo, hi) = (
+        [
+            lo.x.floor() as i32,
+            lo.y.floor() as i32,
+            lo.z.floor() as i32,
+        ],
+        [
+            hi.x.ceil() as i32 - 1,
+            hi.y.ceil() as i32 - 1,
+            hi.z.ceil() as i32 - 1,
+        ],
+    );
+    // Most boxes are in sections without a bubble column: no cell to read.
+    if !crate::block_contact::may_touch(
+        world,
+        facts,
+        lo,
+        hi,
+        horizon_items::blocks::contact::BUBBLE_COLUMN,
+    ) {
+        return;
+    }
+    for x in lo[0]..=hi[0] {
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                let pos = BlockPos::new(x, y, z);
+                if let Some(column) = column_at(world, drag, facts, collision, pos) {
+                    each(pos, column);
                 }
             }
         }
     }
-    reset_fall
 }
 /// A bubble column block as `BubbleColumnBlock.entityInside` sees it: whether
 /// it drags down (`DRAG_DOWN`), and whether it is the surface (nothing above it
@@ -194,14 +295,50 @@ pub fn bubble_column_at(
     collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
     pos: BlockPos,
 ) -> Option<BubbleColumn> {
-    let state = world.block(pos.x, pos.y, pos.z);
-    if &*facts.get(state).name != "minecraft:bubble_column" {
-        return None;
-    }
-    let drag = registry
+    column_at(
+        world,
+        &|state| column_drags(registry, state),
+        facts,
+        collision,
+        pos,
+    )
+}
+/// [`bubble_column_at`] with the column's drag read from `fluids`, for an entity whose tick
+/// has no block registry at hand (an experience orb).
+pub fn bubble_column_at_fluids(
+    world: &World,
+    fluids: &FluidResources,
+    facts: &crate::blocks::BlockFacts,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    pos: BlockPos,
+) -> Option<BubbleColumn> {
+    column_at(
+        world,
+        &|state| fluids.bubble_drag(state),
+        facts,
+        collision,
+        pos,
+    )
+}
+/// A bubble column state's `drag` property.
+fn column_drags(registry: &horizon_world::registry::BlockRegistry, state: BlockStateId) -> bool {
+    registry
         .state(state)
         .and_then(|s| s.properties.get("drag"))
-        .is_some_and(|d| d == "true");
+        .is_some_and(|d| d == "true")
+}
+fn column_at(
+    world: &World,
+    drag: &dyn Fn(BlockStateId) -> bool,
+    facts: &crate::blocks::BlockFacts,
+    collision: &horizon_world::block_collision::BlockCollisionRegistry<'_>,
+    pos: BlockPos,
+) -> Option<BubbleColumn> {
+    let state = world.block(pos.x, pos.y, pos.z);
+    if facts.contact(state) & horizon_items::blocks::contact::BUBBLE_COLUMN == 0 {
+        return None;
+    }
+    let drag = drag(state);
     let above = world.block(pos.x, pos.y + 1, pos.z);
     // stateAbove.getCollisionShape(level, pos): the shape is asked
     // at the column's own position.
@@ -228,58 +365,209 @@ impl MotionWorld<'_, '_, '_> {
     pub(super) fn fluid_at(&self, p: BlockPos) -> FluidState {
         self.resources.fluids.fluid(self.block(p))
     }
+    pub(super) fn is_dry_air_fast(&self) -> bool {
+        let p = &*self.player;
+        if p.fluids.first_tick
+            || p.fluids.was_touching_water
+            || p.fluids.was_eye_in_water
+            || p.is_in_lava()
+            || p.swimming
+            || p.spectator
+            || p.fire_ticks > 0
+            || !p.fluids.interaction.trackers().is_empty()
+            || p.fluids.boat.is_some()
+        {
+            return false;
+        }
+        let b = p.bounds().deflate(Vec3::new(0.001, 0.001, 0.001));
+        let (a, c) = (b.min_position(), b.max_position());
+        if !a.is_finite()
+            || !c.is_finite()
+            || !p.position.y.is_finite()
+            || !p.dimensions.eye_height.is_finite()
+        {
+            return false;
+        }
+        let eye_y =
+            (p.position.y + f64::from(p.dimensions.eye_height) - 0.111_111_11).floor() as i32;
+        let mut low = BlockPos::new(a.x.floor() as i32, a.y.floor() as i32, a.z.floor() as i32);
+        let mut high = BlockPos::new(
+            (c.x.ceil() as i32).wrapping_sub(1),
+            (c.y.ceil() as i32).wrapping_sub(1),
+            (c.z.ceil() as i32).wrapping_sub(1),
+        );
+        low.y = low.y.min(eye_y);
+        high.y = high.y.max(eye_y);
+        if low.x > high.x
+            || low.y > high.y
+            || low.z > high.z
+            || i64::from(high.x) - i64::from(low.x) > 8
+            || i64::from(high.y) - i64::from(low.y) > 8
+            || i64::from(high.z) - i64::from(low.z) > 8
+        {
+            return false;
+        }
+        for cz in (low.z >> 4)..=(high.z >> 4) {
+            for cx in (low.x >> 4)..=(high.x >> 4) {
+                let Some(chunk) = self.scene.chunks.get(&(cx, cz)) else {
+                    return false;
+                };
+                let z_lo = low.z.max(cz << 4);
+                let z_hi = high.z.min((cz << 4) + 15);
+                let x_lo = low.x.max(cx << 4);
+                let x_hi = high.x.min((cx << 4) + 15);
+                for z in z_lo..=z_hi {
+                    for x in x_lo..=x_hi {
+                        for y in low.y..=high.y {
+                            if self.resources.fluids.fluid(chunk.block(x, y, z)).kind()
+                                != FluidKind::Empty
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn can_swim_in(&self, fluid: FluidKind) -> bool {
+        let mut allowed = is_tagged(fluid, WATER);
+        native_can_swim_in_fluid(
+            self.loop_context,
+            self.player.entity_id as u32,
+            "minecraft:player",
+            fluid.name(),
+            self.player.status.fire_resistance,
+            &mut allowed,
+        );
+        allowed
+    }
+
+    pub(super) fn touching_swimmable_fluid(&self) -> bool {
+        let fluids = &self.player.fluids;
+        let trackers = fluids.interaction.trackers();
+        if trackers.is_empty() || !crate::native_client_hooks::can_swim_in_fluid_listened() {
+            return fluids.was_touching_water;
+        }
+        trackers.iter().any(|tracker| {
+            tracker.height > 0.0
+                && (!is_tagged(tracker.fluid, WATER) || fluids.was_touching_water)
+                && self.can_swim_in(tracker.fluid)
+        })
+    }
+
+    pub(super) fn eyes_in_swimmable_fluid(&self) -> bool {
+        self.player
+            .fluids
+            .previous_swimmable_eye
+            .unwrap_or(self.player.is_under_water())
+    }
+
+    fn feet_fluid(&self) -> FluidKind {
+        self.fluid_at(BlockPos::containing(self.player.position))
+            .kind()
+    }
+
+    fn sample_swimmable_eyes(&self, starting: bool) -> Option<(bool, bool)> {
+        let trackers = self.player.fluids.interaction.trackers();
+        if trackers.is_empty() || !crate::native_client_hooks::can_swim_in_fluid_listened() {
+            return None;
+        }
+        let feet = starting.then(|| self.feet_fluid());
+        let mut eye_allowed = false;
+        let mut can_start = false;
+        for tracker in trackers.iter().filter(|tracker| tracker.eyes_inside) {
+            let eye = tracker.fluid;
+            if self.can_swim_in(eye) {
+                eye_allowed = true;
+                // One fluid, flowing or not, since 26.4: its answer is the eyes'.
+                can_start |= feet.is_some_and(|feet| feet.same_family(eye));
+            }
+        }
+        Some((eye_allowed, can_start))
+    }
+
+    pub(super) fn edit_player_fluid_travel(
+        &self,
+        lava_deep: Option<bool>,
+        values: &mut horizon_world::living_fluid::FluidTravelValues,
+    ) {
+        let tag = if lava_deep.is_some() { LAVA } else { WATER };
+        let Some(tracker) = self
+            .player
+            .fluids
+            .interaction
+            .trackers()
+            .iter()
+            .filter(|tracker| tracker.height > 0.0 && is_tagged(tracker.fluid, tag))
+            .max_by(|a, b| a.height.total_cmp(&b.height))
+        else {
+            return;
+        };
+        let deep = lava_deep.unwrap_or_else(|| tracker.height > self.player.fluid_jump_threshold());
+        native_living_fluid_travel(LivingFluidTravelCall {
+            context: self.loop_context,
+            values: mod_api::__private::LivingFluidTravelCall {
+                entity: self.player.entity_id as u32,
+                kind: "minecraft:player",
+                fluid: tracker.fluid.name(),
+                deep,
+                fire_resistance: self.player.status.fire_resistance,
+                acceleration: &mut values.acceleration,
+                horizontal_drag: &mut values.horizontal_drag,
+                vertical_drag: &mut values.vertical_drag,
+                falling_adjustment: &mut values.falling_adjustment,
+                extra_gravity_factor: &mut values.extra_gravity_factor,
+                climb_impulse: &mut values.climb_impulse,
+            },
+        });
+    }
+
     /// `Entity.baseTick`'s fluid phase: `wasEyeInWater`, `updateFluidInteraction`,
-    /// swimming and remaining fire, lava's fall halving, then the first-tick clear.
+    /// swimming and remaining fire, then the first-tick clear.
     pub fn fluid_base_tick(&mut self) -> Result<()> {
+        if self.is_dry_air_fast() {
+            self.player.fluids.previous_swimmable_eye = None;
+            return Ok(());
+        }
         self.player.fluids.was_eye_in_water = self.player.is_eye_in_fluid(WATER);
+        let wants_swim = !self.player.flying && !self.player.is_passenger && self.player.sprinting;
+        let swim_eyes = self.sample_swimmable_eyes(wants_swim && !self.player.swimming);
+        self.player.fluids.previous_swimmable_eye = swim_eyes.map(|(allowed, _)| allowed);
         self.update_fluids()?;
         // `Player.updateSwimming`'s flying guard over `Entity.updateSwimming`,
         // whose both branches need `!isPassenger()`: a rider keeps no swim, so
         // the server's copy of a guest who boards a boat while swimming is not
         // left in the swimming box (eye 0.4) in the seat, at the waterline,
         // where the boat drowned and suffocated them (#4427).
-        self.player.swimming = !self.player.flying
-            && !self.player.is_passenger
-            && self.player.sprinting
+        self.player.swimming = wants_swim
             && if self.player.swimming {
-                self.player.fluids.was_touching_water
+                self.touching_swimmable_fluid()
             } else {
-                self.player.is_under_water()
-                    && is_tagged(
-                        self.fluid_at(BlockPos::containing(self.player.position))
-                            .kind(),
-                        WATER,
-                    )
+                swim_eyes.map_or_else(
+                    || self.player.is_under_water() && is_tagged(self.feet_fluid(), WATER),
+                    |(_, can_start)| can_start,
+                )
             };
         self.tick_remaining_fire()?;
-        if self.player.is_in_lava() {
-            self.player.fall_distance *= 0.5;
-        }
+        // No fall halving here any more: since 26.4 the fall update scales
+        // the whole fall by the lava multiplier (0.5) after adding the drop.
         self.player.fluids.first_tick = false;
         Ok(())
     }
-    /// `Entity.updateFluidInteraction`: immersion heights, then touching water
-    /// resets the fall and splashes on entry, then the currents push.
+    /// `Entity.updateFluidInteraction`: immersion heights, splashes on water
+    /// entry, then the currents push. The touching-water flag other motion
+    /// code reads is the interaction's water answer after the update.
     pub fn update_fluids(&mut self) -> Result<bool> {
         let mut interaction = std::mem::take(&mut self.player.fluids.interaction);
-        let result = entity_fluid_tick::update(&mut interaction, self, WATER, LAVA, 1_000_000);
+        let result = entity_fluid_tick::update(&mut interaction, self, 1_000_000);
+        let in_water = interaction.is_in_fluid(self, WATER);
         self.player.fluids.interaction = interaction;
-        result.map_err(|e| e.to_string().into())
-    }
-    /// `ClipContext.Fluid.WATER` in a fall-reset ray: the water's shape.
-    pub(super) fn water_clip(&mut self, from: Vec3, to: Vec3, p: BlockPos) -> Result<bool> {
-        let fluid = self.fluid_at(p);
-        if !is_tagged(fluid.kind(), WATER) {
-            return Ok(false);
-        }
-        let resources = self.resources;
-        let shape = resources
-            .fluids
-            .shapes
-            .lock()
-            .map_err(|_| "fluid shape cache poisoned")?
-            .shape(self, fluid, p)?;
-        Ok(shape.clip(from, to, p).is_some())
+        let changed = result.map_err(|e| e.to_string())?;
+        self.player.fluids.was_touching_water = in_water;
+        Ok(changed)
     }
 }
 impl FluidMembership for MotionWorld<'_, '_, '_> {
@@ -360,7 +648,20 @@ impl FluidInteractionWorld for MotionWorld<'_, '_, '_> {
         f.camera_height_at(self, [p.x, p.y, p.z])
     }
     fn flow(&mut self, f: FluidState, p: BlockPos) -> Result<Vec3> {
-        flow_at(self, f, p)
+        super::pushing_flow(self.loop_context, self, f, p)
+    }
+    fn flow_scale(&mut self, fluid: FluidKind) -> Result<f64> {
+        Ok(match fluid {
+            FluidKind::Water | FluidKind::FlowingWater => 0.014,
+            FluidKind::Lava | FluidKind::FlowingLava => {
+                if self.player.fluids.fast_lava {
+                    0.007
+                } else {
+                    0.0023333333333333335
+                }
+            }
+            _ => 0.0,
+        })
     }
 }
 impl EntityFluidTickWorld for MotionWorld<'_, '_, '_> {
@@ -368,25 +669,16 @@ impl EntityFluidTickWorld for MotionWorld<'_, '_, '_> {
     fn is_pushed_by_fluid(&mut self) -> Result<bool> {
         Ok(!self.player.flying)
     }
-    fn reset_fall_distance(&mut self) -> Result<()> {
-        self.player.fall_distance = 0.0;
-        Ok(())
-    }
-    fn was_touching_water(&self) -> bool {
-        self.player.fluids.was_touching_water
-    }
     fn first_tick(&self) -> bool {
         self.player.fluids.first_tick
     }
-    fn water_splash(&mut self) -> Result<()> {
-        water_splash::water_splash(self, 1_000_000).map_err(|e| e.to_string())?;
+    fn water_splash(&mut self, fluid_pos: Option<BlockPos>) -> Result<()> {
+        // `Player.doWaterSplashEffect`: spectators skip the effect (and its random draws).
+        if self.player.spectator {
+            return Ok(());
+        }
+        water_splash::water_splash(self, 1_000_000, fluid_pos).map_err(|e| e.to_string())?;
         Ok(())
-    }
-    fn set_was_touching_water(&mut self, value: bool) {
-        self.player.fluids.was_touching_water = value;
-    }
-    fn fast_lava(&mut self) -> Result<bool> {
-        Ok(self.player.fluids.fast_lava)
     }
 }
 impl FluidHeightWorld for MotionWorld<'_, '_, '_> {
@@ -418,8 +710,8 @@ impl FluidFlowWorld for MotionWorld<'_, '_, '_> {
         Ok(self.resources.fluids.sturdy(s, d))
     }
 }
-/// `Entity.doWaterSplashEffect` for the player: the world random draws the
-/// pitch and particle offsets.
+/// `Entity.doWaterSplashEffect` draws the pitch and particle offsets from the
+/// player. Only the sound's playback seed comes from the client level.
 impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
     type Error = Box<dyn std::error::Error>;
     type Entity = ();
@@ -436,10 +728,10 @@ impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
         Ok(high_speed)
     }
     fn random_float(&mut self) -> Result<f32> {
-        Ok(self.scene.random.next_float())
+        Ok(self.player.random.next_float())
     }
     fn random_double(&mut self) -> Result<f64> {
-        Ok(self.scene.random.next_double())
+        Ok(self.player.random.next_double())
     }
     fn play_sound(&mut self, high_speed: bool, volume: f32, pitch: f32) -> Result<()> {
         self.player.events.push(MotionEvent::Splash {
@@ -468,4 +760,180 @@ impl WaterSplashWorld for MotionWorld<'_, '_, '_> {
         self.player.events.push(MotionEvent::SplashEvent);
         Ok(())
     }
+    /// `Entity.doWaterSplashEffect` (26.4): the fluid height at the water
+    /// tracker's position, or at the player's block position without one.
+    fn splash_y(&mut self, fluid_pos: Option<BlockPos>) -> Result<f32> {
+        let pos = fluid_pos.unwrap_or_else(|| BlockPos::containing(self.player.position));
+        let state = self.fluid_at(pos);
+        let height = state.height_at(self, [pos.x, pos.y, pos.z])?;
+        Ok(((pos.y as f32) as f64).floor() as i32 as f32 + height)
+    }
 }
+
+/// Supplies fluid states, `minecraft:water` tag membership, and fluid voxel shapes
+/// for a `RayWorld` when [`clip_world_with_fluids`] runs with a non-`None` fluid mode.
+pub trait FluidRayProvider {
+    type Error;
+    fn fluid_state(&mut self, block: BlockStateId) -> std::result::Result<FluidState, Self::Error>;
+    fn fluid_is_water(&mut self, state: FluidState) -> std::result::Result<bool, Self::Error>;
+    fn fluid_shape(
+        &mut self,
+        state: FluidState,
+        pos: BlockPos,
+    ) -> std::result::Result<VoxelShape, Self::Error>;
+}
+
+/// Wraps a block-only `RayWorld` with a [`FluidRayProvider`] so `clip_world` can
+/// evaluate fluid hits without imposing fluid lookups or `last_block` bookkeeping on
+/// block-only callers.
+struct FluidRays<'a, W, F> {
+    world: &'a mut W,
+    fluids: F,
+    last_block: BlockStateId,
+}
+
+impl<W, F> RayWorld for FluidRays<'_, W, F>
+where
+    W: RayWorld<Block = BlockStateId>,
+    F: FluidRayProvider<Error = W::Error>,
+{
+    type Error = W::Error;
+    type Block = BlockStateId;
+    type Fluid = FluidState;
+
+    fn clip_height(&self) -> Option<std::ops::Range<i32>> {
+        self.world.clip_height()
+    }
+
+    fn block_state(&mut self, p: BlockPos) -> std::result::Result<BlockStateId, Self::Error> {
+        let state = self.world.block_state(p)?;
+        // clip_world asks for the fluid immediately after the block at the same cell.
+        self.last_block = state;
+        Ok(state)
+    }
+
+    fn fluid_state(&mut self, _: BlockPos) -> std::result::Result<FluidState, Self::Error> {
+        self.fluids.fluid_state(self.last_block)
+    }
+
+    fn block_shape(
+        &mut self,
+        state: BlockStateId,
+        p: BlockPos,
+        mode: RayBlockMode,
+    ) -> std::result::Result<VoxelShape, Self::Error> {
+        self.world.block_shape(state, p, mode)
+    }
+
+    fn interaction_shape(
+        &mut self,
+        state: BlockStateId,
+        p: BlockPos,
+    ) -> std::result::Result<VoxelShape, Self::Error> {
+        self.world.interaction_shape(state, p)
+    }
+
+    fn fluid_is_source(&mut self, state: FluidState) -> std::result::Result<bool, Self::Error> {
+        Ok(state.is_source())
+    }
+
+    fn fluid_is_empty(&mut self, state: FluidState) -> std::result::Result<bool, Self::Error> {
+        Ok(state.kind() == FluidKind::Empty)
+    }
+
+    fn fluid_is_water(&mut self, state: FluidState) -> std::result::Result<bool, Self::Error> {
+        self.fluids.fluid_is_water(state)
+    }
+
+    fn fluid_shape(
+        &mut self,
+        state: FluidState,
+        p: BlockPos,
+    ) -> std::result::Result<VoxelShape, Self::Error> {
+        self.fluids.fluid_shape(state, p)
+    }
+}
+
+/// Fluid provider backed by a resident [`World`], its [`FluidStateTable`], the `minecraft:water`
+/// fluid tag set mods read, and the shared [`FluidShapeCache`].
+pub struct FluidClip<'a> {
+    pub world: &'a World,
+    pub fluids: &'a FluidStateTable,
+    pub water_tag: Option<&'a std::collections::HashSet<String>>,
+    pub shapes: &'a Mutex<FluidShapeCache>,
+}
+
+impl FluidHeightWorld for FluidClip<'_> {
+    type Error = io::Error;
+
+    fn fluid(&mut self, position: [i32; 3]) -> io::Result<FluidState> {
+        if !(self.world.bottom_y()..self.world.top_y()).contains(&position[1])
+            || !self
+                .world
+                .chunks
+                .contains_key(&(position[0] >> 4, position[2] >> 4))
+        {
+            return Ok(FluidState::EMPTY);
+        }
+        let state = self.world.block(position[0], position[1], position[2]);
+        Ok(self.fluids.get(state).unwrap_or(FluidState::EMPTY))
+    }
+
+    fn sturdy_down(&mut self, _: [i32; 3]) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl FluidRayProvider for FluidClip<'_> {
+    type Error = io::Error;
+
+    fn fluid_state(&mut self, block: BlockStateId) -> io::Result<FluidState> {
+        Ok(self.fluids.get(block).unwrap_or(FluidState::EMPTY))
+    }
+
+    fn fluid_is_water(&mut self, state: FluidState) -> io::Result<bool> {
+        Ok(state.kind() != FluidKind::Empty
+            && self
+                .water_tag
+                .is_some_and(|tag| tag.contains(state.kind().name())))
+    }
+
+    fn fluid_shape(&mut self, state: FluidState, pos: BlockPos) -> io::Result<VoxelShape> {
+        let mut cache = self
+            .shapes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.shape(self, state, pos)
+    }
+}
+
+/// Clip a ray against blocks and optional fluids through `horizon_world::world_ray::clip_world`.
+///
+/// When `fluids` is [`RayFluidMode::None`], `make_fluids` is never called and no fluid lookups
+/// occur. Only water-tag matching needs installed tags.
+pub fn clip_world_with_fluids<W, F>(
+    world: &mut W,
+    start: Vec3,
+    end: Vec3,
+    blocks: RayBlockMode,
+    fluids: RayFluidMode,
+    max_visits: usize,
+    make_fluids: impl FnOnce() -> F,
+) -> std::result::Result<RayResult, RayError<W::Error>>
+where
+    W: RayWorld<Block = BlockStateId>,
+    F: FluidRayProvider<Error = W::Error>,
+{
+    if fluids == RayFluidMode::None {
+        return clip_world(world, start, end, blocks, RayFluidMode::None, max_visits);
+    }
+    let mut wrapped = FluidRays {
+        world,
+        fluids: make_fluids(),
+        last_block: BlockStateId(0),
+    };
+    clip_world(&mut wrapped, start, end, blocks, fluids, max_visits)
+}
+
+#[cfg(test)]
+mod fluid_clip_tests;

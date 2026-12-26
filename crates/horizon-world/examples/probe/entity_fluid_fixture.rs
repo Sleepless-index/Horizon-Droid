@@ -3,22 +3,25 @@ use horizon_core::{
     geometry::{Aabb, Vec3},
     position::BlockPos,
 };
-use horizon_world::{
-    block_support::BlockSupportRegistry,
-    dynamic_support::DynamicSupportWorld,
-    entity_fluid::*,
-    entity_fluid_tick::{self, EntityFluidTickWorld},
-    fluid::{FluidKind, FluidState},
-    nbt::{self, Limits},
-    registry::{BlockRegistry, BlockStateId},
-    registry_fluid::{FluidBlockWorld, FluidEntityWorld, FluidRegistry, RegistryFluidWorld},
-};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
     io::{self, Write},
     path::Path,
+};
+use {
+    horizon_core::{nbt, nbt::Limits},
+    horizon_world::{
+        block_support::BlockSupportRegistry,
+        dynamic_support::DynamicSupportWorld,
+        entity_fluid::*,
+        entity_fluid_tick,
+        entity_fluid_tick::EntityFluidTickWorld,
+        fluid::{FluidKind, FluidState},
+        registry::{BlockRegistry, BlockStateId},
+        registry_fluid::{FluidBlockWorld, FluidEntityWorld, FluidRegistry, RegistryFluidWorld},
+    },
 };
 fn number(v: &Value) -> f64 {
     f64::from_bits(u64::from_str_radix(v.as_str().unwrap(), 16).unwrap())
@@ -40,9 +43,19 @@ fn show(v: Vec3) -> String {
 fn pos(p: BlockPos) -> String {
     format!("{} {} {}", p.x, p.y, p.z)
 }
+/// The oracle's registry index holding this tracker's fluid: flowing water
+/// and lava share their source's entry in 26.4, and the oracle's scan keeps
+/// the last matching index.
+fn tracker_kind(kind: FluidKind) -> u32 {
+    match kind {
+        FluidKind::Empty => 0,
+        FluidKind::Water | FluidKind::FlowingWater => 2,
+        FluidKind::Lava | FluidKind::FlowingLava => 4,
+        FluidKind::Mod(fluid) | FluidKind::ModFlowing(fluid) => 5 + 2 * fluid.index() as u32,
+    }
+}
 #[derive(Clone, Copy, Default)]
 struct Tick {
-    touch: bool,
     first: bool,
     fall: f64,
 }
@@ -69,8 +82,7 @@ impl World<'_> {
         if n == self.op["mutate_at"].as_i64().unwrap() {
             self.velocity = vector(&self.op["after_velocity"]);
             self.block = position(&self.op["after_block"]);
-            if self.op.get("after_touch").is_some() {
-                self.tick.touch = self.op["after_touch"].as_bool().unwrap();
+            if self.op.get("after_first").is_some() {
                 self.tick.first = self.op["after_first"].as_bool().unwrap();
                 self.tick.fall = number(&self.op["after_fall"]);
             }
@@ -83,7 +95,7 @@ impl World<'_> {
 }
 impl FluidMembership for World<'_> {
     fn fluid_in_tag(&self, fluid: FluidKind, tag: FluidTagId) -> bool {
-        self.op["tags"][tag.0 as usize].as_u64().unwrap() & (1 << (fluid as u8)) != 0
+        self.op["tags"][tag.0 as usize].as_u64().unwrap() & u64::from(fluid.mask()) != 0
     }
 }
 impl FluidInteractionWorld for World<'_> {
@@ -153,6 +165,20 @@ impl FluidInteractionWorld for World<'_> {
         self.query(format!("flow {}", pos(p)))?;
         Ok(vector(&self.cell(p)["flow"]))
     }
+    fn flow_scale(&mut self, fluid: FluidKind) -> io::Result<f64> {
+        Ok(match fluid {
+            FluidKind::Water | FluidKind::FlowingWater => 0.014,
+            FluidKind::Lava | FluidKind::FlowingLava => {
+                self.query("fast-lava".into())?;
+                if self.op["fast_lava"].as_bool().unwrap() {
+                    0.007
+                } else {
+                    0.0023333333333333335
+                }
+            }
+            _ => 0.0,
+        })
+    }
 }
 impl DynamicSupportWorld for World<'_> {
     type Error = io::Error;
@@ -201,6 +227,9 @@ impl FluidEntityWorld for World<'_> {
     fn block_z(&self) -> i32 {
         FluidInteractionWorld::block_z(self)
     }
+    fn flow_scale(&mut self, fluid: FluidKind) -> io::Result<f64> {
+        FluidInteractionWorld::flow_scale(self, fluid)
+    }
 }
 impl CurrentTarget for World<'_> {
     type Error = io::Error;
@@ -229,26 +258,11 @@ impl EntityFluidTickWorld for World<'_> {
         self.pushed += 1;
         Ok(result)
     }
-    fn reset_fall_distance(&mut self) -> io::Result<()> {
-        self.query("reset-fall".into())?;
-        self.tick.fall = 0.0;
-        Ok(())
-    }
-    fn was_touching_water(&self) -> bool {
-        self.tick.touch
-    }
     fn first_tick(&self) -> bool {
         self.tick.first
     }
-    fn water_splash(&mut self) -> io::Result<()> {
+    fn water_splash(&mut self, _fluid_pos: Option<BlockPos>) -> io::Result<()> {
         self.query("splash".into())
-    }
-    fn set_was_touching_water(&mut self, value: bool) {
-        self.tick.touch = value;
-    }
-    fn fast_lava(&mut self) -> io::Result<bool> {
-        self.query("fast-lava".into())?;
-        Ok(self.op["fast_lava"].as_bool().unwrap())
     }
 }
 fn limit_checks(template: &Value, states: [FluidState; 5]) {
@@ -270,7 +284,7 @@ fn limit_checks(template: &Value, states: [FluidState; 5]) {
         tick: Tick::default(),
         pushed: 0,
     };
-    let mut interaction = EntityFluidInteraction::new([FluidTagId(0)]);
+    let mut interaction = EntityFluidInteraction::default();
     assert!(matches!(
         interaction.update(&mut world, false, 0),
         Err(FluidInteractionError::BudgetExceeded)
@@ -291,7 +305,7 @@ fn limit_checks(template: &Value, states: [FluidState; 5]) {
     assert!(interaction.trackers().is_empty());
     assert!(interaction.update(&mut world, false, 9).unwrap());
     assert_eq!(interaction.trackers().len(), 1);
-    assert_eq!(interaction.currents()[0].1.count, 1);
+    assert_eq!(interaction.trackers()[0].current.unwrap().count, 1);
     let mut invalid = op.clone();
     invalid["bounds"][0] = format!("{:016x}", f64::NAN.to_bits()).into();
     world.op = &invalid;
@@ -304,7 +318,7 @@ fn limit_checks(template: &Value, states: [FluidState; 5]) {
     assert_eq!(interaction.trackers().len(), 1);
     assert_eq!(interaction.trackers()[0].height, 0.0);
     assert!(!interaction.trackers()[0].eyes_inside);
-    assert_eq!(interaction.currents()[0].1.count, 0);
+    assert_eq!(interaction.trackers()[0].current.unwrap().count, 0);
     let mut absent = op.clone();
     absent["bounds"] = Value::Null;
     world.op = &absent;
@@ -356,23 +370,25 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             ])
         })
         .transpose()?;
-    let states = FluidKind::ALL
-        .map(|k| FluidState::from_json(&format!("{{\"id\":\"{}\"}}", k.name())).unwrap());
+    let states = FluidKind::ALL.map(|k| {
+        FluidState::new(
+            k,
+            if matches!(k, FluidKind::FlowingWater | FluidKind::FlowingLava) {
+                1
+            } else {
+                8
+            },
+            false,
+        )
+    });
     let input = fs::read_to_string(dir.join("inputs.txt"))?;
     let first: Value = serde_json::from_str(input.lines().next().unwrap())?;
     limit_checks(&first["ops"][0], states);
     for line in input.lines() {
         let f: Value = serde_json::from_str(line)?;
-        let mut interaction = EntityFluidInteraction::new(
-            f["order"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| FluidTagId(v.as_u64().unwrap() as u32)),
-        );
+        let mut interaction = EntityFluidInteraction::default();
         let initial = f.get("tick_initial");
         let mut tick = initial.map_or(Tick::default(), |v| Tick {
-            touch: v["touch"].as_bool().unwrap(),
             first: v["first"].as_bool().unwrap(),
             fall: number(&v["fall"]),
         });
@@ -395,13 +411,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pushed: 0,
             };
             if op["mode"].as_str().unwrap() == "tick" {
-                match entity_fluid_tick::update(
-                    &mut interaction,
-                    &mut w,
-                    FluidTagId(0),
-                    FluidTagId(1),
-                    1_000_000,
-                ) {
+                match entity_fluid_tick::update(&mut interaction, &mut w, 1_000_000) {
                     Ok(v) => writeln!(w.out, "result {v}")?,
                     Err(_) => writeln!(w.out, "error")?,
                 }
@@ -423,11 +433,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => writeln!(w.out, "error")?,
                 }
             } else {
-                match interaction.apply_current(
-                    &mut w,
-                    FluidTagId(op["tag"].as_u64().unwrap() as u32),
-                    number(&op["speed"]),
-                ) {
+                match interaction.apply_currents_to(&mut w) {
                     Ok(()) => writeln!(w.out, "result ok")?,
                     Err(_) => writeln!(w.out, "error")?,
                 }
@@ -437,20 +443,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 writeln!(
                     w.out,
                     "tracker {} {:016x} {}",
-                    t.fluid as u8,
+                    tracker_kind(t.fluid),
                     f64_bits(t.height),
                     t.eyes_inside
                 )?;
             }
-            for (tag, c) in interaction.currents() {
-                writeln!(
-                    w.out,
-                    "current {} {:016x} {} {}",
-                    tag.0,
-                    f64_bits(c.height),
-                    show(c.accumulated),
-                    c.count
-                )?;
+            for t in interaction.trackers() {
+                match &t.current {
+                    Some(c) => writeln!(
+                        w.out,
+                        "current {} {:016x} {} {}",
+                        tracker_kind(t.fluid),
+                        f64_bits(c.height),
+                        show(c.accumulated),
+                        c.count
+                    )?,
+                    None => writeln!(w.out, "current {} none", tracker_kind(t.fluid))?,
+                }
             }
             for t in 0..4 {
                 let tag = FluidTagId(t);
@@ -463,13 +472,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(w.out, "queries {}", w.calls)?;
             tick = w.tick;
             if initial.is_some() {
-                writeln!(
-                    w.out,
-                    "tick {} {} {:016x}",
-                    tick.touch,
-                    tick.first,
-                    f64_bits(tick.fall)
-                )?;
+                writeln!(w.out, "tick {} {:016x}", tick.first, f64_bits(tick.fall))?;
             }
         }
     }

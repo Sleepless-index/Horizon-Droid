@@ -1,7 +1,10 @@
 //! Pinned generation-status identities and ordering. A status describes progress;
 //! assigning one does not execute its generation task or implement lighting.
-use crate::{compression::invalid, heightmap::HeightmapType, nbt::Tag};
 use std::io;
+use {
+    crate::{compression::invalid, heightmap::HeightmapType},
+    horizon_core::nbt::Tag,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -10,6 +13,7 @@ pub enum ChunkStatus {
     Empty,
     StructureStarts,
     StructureReferences,
+    NoiseBiomes,
     Biomes,
     Terrain,
     Features,
@@ -26,10 +30,11 @@ impl ChunkStatus {
         HeightmapType::MotionBlocking,
         HeightmapType::MotionBlockingNoLeaves,
     ];
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Empty,
         Self::StructureStarts,
         Self::StructureReferences,
+        Self::NoiseBiomes,
         Self::Biomes,
         Self::Terrain,
         Self::Features,
@@ -49,6 +54,7 @@ impl ChunkStatus {
             Self::Empty => "minecraft:empty",
             Self::StructureStarts => "minecraft:structure_starts",
             Self::StructureReferences => "minecraft:structure_references",
+            Self::NoiseBiomes => "minecraft:noise_biomes",
             Self::Biomes => "minecraft:biomes",
             Self::Terrain => "minecraft:terrain",
             Self::Features => "minecraft:features",

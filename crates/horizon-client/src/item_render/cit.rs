@@ -8,13 +8,13 @@ use crate::cit_assets::{self, model_id, sprite_id};
 use crate::hud::cit_glint::GlintTextures;
 use crate::items::ItemStack;
 use glam::Vec3;
+use horizon_assets::resource_source::ResourceSource;
 use horizon_assets::{
     item_bake::{BakedItemModel, bake_resolved},
     model::{Material, TextureSlot},
     resolve::{MISSING_MODEL, ModelLibrary},
 };
-use horizon_optifine::source::ResourceSource;
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -46,8 +46,9 @@ struct CitBake {
 /// The enabled packs' rules and what their item rules bake to.
 #[derive(Debug)]
 pub struct CitModels {
+    pub rules: CitRules,
+    /// The enchantment rules' glint textures.
     pub glint_textures: GlintTextures,
-    pub rules: std::sync::Arc<CitRules>,
     /// Per rule (an index into `rules.rules`); `None` for rules of other kinds.
     plans: Vec<Option<Plan>>,
     /// Per (rule, leaf model): its bake, `None` where the rule leaves the leaf alone.
@@ -99,15 +100,15 @@ pub fn worn_rule(rules: &CitRules, kind: Kind, stack: &ItemStack, item_max: u32)
 
 /// The rules at `root` and `library` with their models, or `library` alone without rules.
 pub(super) fn load(
-    root: &std::path::Path,
+    root: &ResourceSource,
     library: Arc<ModelLibrary>,
 ) -> (Arc<ModelLibrary>, Option<CitModels>) {
     let rules = CitRules::load(root);
+    // A `cit.properties` alone can still turn vanilla's glint off.
     if rules.is_empty() && rules.global.use_glint {
         return (library, None);
     }
-    let source = ResourceSource::directory(root.to_path_buf());
-    let extra = cit_assets::load_models(&source, &rules.rules);
+    let extra = cit_assets::load_models(root, &rules.rules);
     let library = if extra.is_empty() {
         library
     } else {
@@ -120,11 +121,13 @@ pub(super) fn load(
         }
     };
     let mut models = CitModels::new(rules);
-    models.glint_textures = GlintTextures::load(&source, &models.rules.rules);
+    models.glint_textures = GlintTextures::load(root, &models.rules.rules);
+    // An enchantment rule whose texture has no slot draws nothing, so it must not take its
+    // layer (or vanilla's glint) from the stack either.
     let slots = &models.glint_textures.slot_of;
-    if let Some(rules) = std::sync::Arc::get_mut(&mut models.rules) {
-        rules.keep_glints(|i| slots.get(i).copied().flatten().is_some());
-    }
+    models
+        .rules
+        .keep_glints(|i| slots.get(i).copied().flatten().is_some());
     (library, Some(models))
 }
 
@@ -162,8 +165,8 @@ impl CitModels {
             })
             .collect();
         Self {
+            rules,
             glint_textures: GlintTextures::default(),
-            rules: std::sync::Arc::new(rules),
             plans,
             memo: Mutex::default(),
             baked: Mutex::default(),
@@ -366,9 +369,14 @@ impl ItemRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item_render::{ItemRenderer, stack_view};
-    use horizon_assets::item_model::{DisplayContext, NoEnv};
-    use std::{fs, path::Path};
+    use horizon_assets::item_model::{DisplayContext, NoEnv, StackView};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    const CIT: &str = "assets/minecraft/optifine/cit";
 
     fn png(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -381,9 +389,9 @@ mod tests {
         writer.finish().unwrap();
     }
 
-    fn pack(name: &str, rule: Option<&str>) -> std::path::PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("horizon-item-cit-{name}-{}", std::process::id()));
+    /// A stick, a bow's frames and a potion; with `cit`, rules over them.
+    fn root(name: &str, cit: bool) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("horizon-cit-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let write = |rel: &str, text: &str| {
             let path = root.join(rel);
@@ -398,69 +406,315 @@ mod tests {
             "assets/minecraft/items/stick.json",
             r#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#,
         );
+        let models = "assets/minecraft/models/item";
         write(
-            "assets/minecraft/models/item/generated.json",
+            &format!("{models}/generated.json"),
             r#"{"parent":"builtin/generated"}"#,
         );
+        let flat = |name: &str, layers: &[&str]| {
+            let textures: Vec<String> = layers
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!(r#""layer{i}":"item/{l}""#))
+                .collect();
+            write(
+                &format!("{models}/{name}.json"),
+                &format!(
+                    r#"{{"parent":"item/generated","textures":{{{}}}}}"#,
+                    textures.join(",")
+                ),
+            );
+            for l in layers {
+                png(&root.join(format!("assets/minecraft/textures/item/{l}.png")));
+            }
+        };
+        flat("stick", &["stick"]);
+        flat("bow", &["bow"]);
+        flat("bow_pulling_0", &["bow_pulling_0"]);
+        flat("bow_pulling_1", &["bow_pulling_1"]);
+        flat("potion", &["potion_overlay", "potion"]);
+        // A block item: one cube whose faces all draw `#all`.
+        let faces: Vec<String> = ["down", "up", "north", "south", "west", "east"]
+            .iter()
+            .map(|f| format!(r##""{f}":{{"texture":"#all"}}"##))
+            .collect();
         write(
-            "assets/minecraft/models/item/stick.json",
-            r#"{"parent":"minecraft:item/generated","textures":{"layer0":"minecraft:item/stick"}}"#,
+            "assets/minecraft/models/block/cube_fixture.json",
+            &format!(
+                r##"{{"textures":{{"particle":"#all","all":"block/cube_fixture"}},"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{{}}}}}]}}"##,
+                faces.join(",")
+            ),
         );
-        png(&root.join("assets/minecraft/textures/item/stick.png"));
-        png(&root.join("assets/minecraft/optifine/cit/blade.png"));
-        if let Some(rule) = rule {
-            write("assets/minecraft/optifine/cit/blade.properties", rule);
+        png(&root.join("assets/minecraft/textures/block/cube_fixture.png"));
+        if cit {
+            for t in ["a", "b", "blade", "hilt"] {
+                png(&root.join(format!("{CIT}/{t}.png")));
+            }
+            write(
+                &format!("{CIT}/sword.json"),
+                r#"{"parent":"item/generated","textures":{"layer0":"./blade","layer1":"./hilt"}}"#,
+            );
+            write(
+                &format!("{CIT}/other.json"),
+                r#"{"parent":"item/generated","textures":{"layer0":"./hilt"}}"#,
+            );
+            write(&format!("{CIT}/bad.json"), "{not json");
+            let rules = [
+                ("plain", "items=bow\ntexture.bow_pulling_1=a"),
+                (
+                    "mix",
+                    "items=bow\nmodel=sword\ntexture=a\ntexture.bow_pulling_1=b\nmodel.bow_pulling_0=other",
+                ),
+                (
+                    "potion",
+                    "items=potion\ntexture.potion_overlay=a\ntexture.layer1=b",
+                ),
+                ("stick", "items=stick\nmodel=sword"),
+                ("bottle", "items=potion\ntexture.potion=a"),
+                (
+                    "drinkable",
+                    "items=potion\ntexture.potion_bottle_drinkable=b",
+                ),
+                ("whole", "items=potion\ntexture=a"),
+                ("standby", "items=bow\ntexture.bow_standby=b"),
+                ("broken", "items=bow\nmodel=bad\nmodel.bow_pulling_0=sword"),
+                ("bad_sub", "items=bow\ntexture=a\nmodel.bow_pulling_1=bad"),
+                (
+                    "overlay_and_generic",
+                    "items=potion\ntexture=a\ntexture.potion_overlay=b",
+                ),
+                ("block", "items=stone\ntexture=a"),
+                (
+                    "overlay_and_bottle",
+                    "items=potion\ntexture=a\ntexture.potion=b",
+                ),
+                (
+                    "bottle_on_model",
+                    "items=potion\nmodel=sword\ntexture.potion=b",
+                ),
+                (
+                    "old_first",
+                    "items=bow\ntexture.bow_standby=b\ntexture.bow=a",
+                ),
+                (
+                    "new_first",
+                    "items=bow\ntexture.bow=a\ntexture.bow_standby=b",
+                ),
+                (
+                    "old_model_first",
+                    "items=bow\nmodel.bow_standby=other\nmodel.bow=sword",
+                ),
+                (
+                    "new_model_first",
+                    "items=bow\nmodel.bow=sword\nmodel.bow_standby=other",
+                ),
+            ];
+            for (name, text) in rules {
+                write(&format!("{CIT}/{name}.properties"), text);
+            }
         }
         root
     }
 
-    fn sprites(state: &crate::item_render::ItemRenderState) -> Vec<String> {
-        state
-            .layers
+    fn renderer(root: &Path) -> ItemRenderer {
+        let library = crate::model_library::ParsedModels::load(&ResourceSource::directory(
+            root.to_path_buf(),
+        ))
+        .into_item_library();
+        let data = crate::test_resources::item_data(
+            root,
+            horizon_world::native_load_context::DataLoadOrigin::ClientPreload,
+        )
+        .unwrap();
+        ItemRenderer::load_with_library(
+            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+            library,
+            &data,
+        )
+        .unwrap()
+    }
+
+    fn rule(r: &ItemRenderer, name: &str) -> usize {
+        let path = format!("{CIT}/{name}.properties");
+        let rules = &r.cit.as_ref().unwrap().rules.rules;
+        rules.iter().position(|r| r.path == path).unwrap()
+    }
+
+    fn sprites(baked: &BakedItemModel) -> BTreeSet<String> {
+        baked
+            .quads
             .iter()
-            .map(|layer| layer.particle.clone())
+            .map(|q| q.material.sprite.clone())
             .collect()
     }
 
-    fn drawn(root: &Path, with_rule: bool) -> (Option<usize>, Vec<String>) {
-        let library = crate::model_library::ParsedModels::load(root).into_item_library();
-        let renderer = ItemRenderer::load_with_library(root, library).unwrap();
-        let stack = ItemStack::new("minecraft:stick", 1);
-        let rule = renderer
-            .cit
-            .as_ref()
-            .filter(|_| with_rule)
-            .and_then(|cit| cit.rules.select(Kind::Item, &stack, Hand::Main, 0));
-        let state = renderer.resolve_with_rule(
-            &stack_view(&stack),
-            DisplayContext::Gui,
-            None,
-            None,
-            0,
-            &NoEnv,
-            rule,
+    /// Each quad's layer (its tint index) with the sprite it draws.
+    fn layers(baked: &BakedItemModel) -> BTreeSet<(i32, String)> {
+        baked
+            .quads
+            .iter()
+            .map(|q| (q.tint_index, q.material.sprite.clone()))
+            .collect()
+    }
+
+    fn cit(name: &str) -> String {
+        format!("horizon_cit:minecraft/optifine/cit/{name}")
+    }
+
+    #[test]
+    fn rules_pick_a_model_or_textures_per_leaf() {
+        let root = root("plans", true);
+        let r = renderer(&root);
+        let layer = |rule: &str, leaf: &str| {
+            r.cit_layer(self::rule(&r, rule), &format!("minecraft:item/{leaf}"))
+                .map(|(baked, _)| sprites(&baked).into_iter().collect::<Vec<_>>())
+        };
+        // `texture.<leaf>` swaps that leaf only.
+        assert_eq!(layer("plain", "bow_pulling_1"), Some(vec![cit("a")]));
+        assert_eq!(layer("plain", "bow_pulling_0"), None);
+        assert_eq!(layer("plain", "bow"), None);
+        // `model.<leaf>` first, then `texture.<leaf>` (a one-layer frame: the whole leaf), then
+        // `model` with `texture` in every slot.
+        assert_eq!(layer("mix", "bow_pulling_0"), Some(vec![cit("hilt")]));
+        assert_eq!(layer("mix", "bow_pulling_1"), Some(vec![cit("b")]));
+        assert_eq!(layer("mix", "bow"), Some(vec![cit("a")]));
+        // A model alone keeps its own (relative) textures.
+        assert_eq!(
+            layer("stick", "stick"),
+            Some(vec![cit("blade"), cit("hilt")])
         );
-        (rule, sprites(&state))
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn an_item_rule_swaps_the_texture_of_the_model_it_matches() {
-        let root = pack("swap", Some("type=item\nitems=stick\ntexture=blade\n"));
-        let (rule, with) = drawn(&root, true);
-        let (_, without) = drawn(&root, false);
+    fn potion_textures_go_to_the_layer_they_name() {
+        let root = root("potion", true);
+        let r = renderer(&root);
+        let layer = |rule: &str| {
+            let (baked, _) = r.cit_layer(self::rule(&r, rule), "minecraft:item/potion")?;
+            Some(layers(&baked))
+        };
+        let vanilla = |i: i32, name: &str| (i, format!("minecraft:item/{name}"));
+        // By sprite file name (the overlay) and by slot name (the bottle).
+        assert_eq!(
+            layer("potion"),
+            Some(BTreeSet::from([(0, cit("a")), (1, cit("b"))]))
+        );
+        // `texture.potion` names the bottle's file, not the leaf's `layer0`.
+        assert_eq!(
+            layer("bottle"),
+            Some(BTreeSet::from([
+                vanilla(0, "potion_overlay"),
+                (1, cit("a"))
+            ]))
+        );
+        // OptiFine's name for the same bottle.
+        assert_eq!(
+            layer("drinkable"),
+            Some(BTreeSet::from([
+                vanilla(0, "potion_overlay"),
+                (1, cit("b"))
+            ]))
+        );
+        // A plain `texture` is drawn once, untinted: the pack's whole picture, no vanilla
+        // bottle over it and no potion colour on it.
+        assert_eq!(layer("whole"), Some(BTreeSet::from([(-1, cit("a"))])));
+        // ... unless a `texture.<name>` fills the bottle, even one named like the leaf.
+        assert_eq!(
+            layer("overlay_and_bottle"),
+            Some(BTreeSet::from([(-1, cit("a")), (1, cit("b"))]))
+        );
+        // A slot named like the leaf leaves the rule's `model` the base.
+        let (baked, _) = r
+            .cit_layer(rule(&r, "bottle_on_model"), "minecraft:item/potion")
+            .unwrap();
+        assert_eq!(sprites(&baked), BTreeSet::from([cit("blade"), cit("hilt")]));
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(rule, Some(0));
-        assert_eq!(without, ["item/stick"]);
-        assert_eq!(with, ["horizon_cit:minecraft/optifine/cit/blade"]);
     }
 
     #[test]
-    fn a_pack_without_rules_loads_no_cit_models() {
-        let root = pack("none", None);
-        let library = crate::model_library::ParsedModels::load(&root).into_item_library();
-        let renderer = ItemRenderer::load_with_library(&root, library).unwrap();
+    fn the_generic_texture_takes_the_layers_no_named_texture_claims() {
+        let root = root("generic", true);
+        let r = renderer(&root);
+        let (baked, _) = r
+            .cit_layer(rule(&r, "overlay_and_generic"), "minecraft:item/potion")
+            .unwrap();
+        // `texture.potion_overlay` claims `layer0`; `texture` is the bottle.
+        assert_eq!(
+            layers(&baked),
+            BTreeSet::from([(0, cit("b")), (-1, cit("a"))])
+        );
         let _ = fs::remove_dir_all(&root);
-        assert!(renderer.cit.is_none());
+    }
+
+    #[test]
+    fn a_plain_texture_covers_every_face_of_a_block_item() {
+        let root = root("block", true);
+        let r = renderer(&root);
+        let (baked, _) = r
+            .cit_layer(rule(&r, "block"), "minecraft:block/cube_fixture")
+            .unwrap();
+        assert_eq!(baked.quads.len(), 6);
+        assert_eq!(sprites(&baked), BTreeSet::from([cit("a")]));
+        assert_eq!(baked.particle.sprite, cit("a"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_26x_name_beats_optifines_old_one_in_any_order() {
+        let root = root("aliases", true);
+        let r = renderer(&root);
+        let bow = |rule: &str| {
+            let (baked, _) = r
+                .cit_layer(self::rule(&r, rule), "minecraft:item/bow")
+                .unwrap();
+            sprites(&baked)
+        };
+        for name in ["old_first", "new_first"] {
+            assert_eq!(bow(name), BTreeSet::from([cit("a")]), "{name}");
+        }
+        for name in ["old_model_first", "new_model_first"] {
+            assert_eq!(
+                bow(name),
+                BTreeSet::from([cit("blade"), cit("hilt")]),
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bow_standby_is_the_resting_bow() {
+        let root = root("standby", true);
+        let r = renderer(&root);
+        let standby = rule(&r, "standby");
+        let (baked, _) = r.cit_layer(standby, "minecraft:item/bow").unwrap();
+        assert_eq!(layers(&baked), BTreeSet::from([(-1, cit("b"))]));
+        assert!(
+            r.cit_layer(standby, "minecraft:item/bow_pulling_0")
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_model_that_did_not_load_leaves_the_leaf_vanilla() {
+        let root = root("broken", true);
+        let r = renderer(&root);
+        let broken = rule(&r, "broken");
+        assert!(r.cit_layer(broken, "minecraft:item/bow").is_none());
+        // The rule's other model still loads and draws.
+        let (baked, _) = r.cit_layer(broken, "minecraft:item/bow_pulling_0").unwrap();
+        assert_eq!(sprites(&baked), BTreeSet::from([cit("blade"), cit("hilt")]));
+        // A broken `model.<leaf>` leaves that leaf vanilla, not drawn from the rule's `texture`.
+        let bad_sub = rule(&r, "bad_sub");
+        assert!(
+            r.cit_layer(bad_sub, "minecraft:item/bow_pulling_1")
+                .is_none()
+        );
+        let (baked, _) = r.cit_layer(bad_sub, "minecraft:item/bow").unwrap();
+        assert_eq!(sprites(&baked), BTreeSet::from([cit("a")]));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -475,7 +729,99 @@ mod tests {
             stack_max_damage(&stack, 384)
         };
         assert_eq!(with(Some(Tag::Int(20))), 20);
-        assert_eq!(with(Some(Tag::Int(-1))), 384);
+        assert_eq!(with(Some(Tag::Int(0))), 0);
         assert_eq!(with(None), 384);
+        assert_eq!(with(Some(Tag::Int(-1))), 384);
+        assert_eq!(with(Some(Tag::String("20".into()))), 384);
+    }
+
+    fn armor_rules(text: &str) -> CitRules {
+        let props = horizon_optifine::Properties::parse_equals_first(text);
+        let path = "assets/minecraft/optifine/cit/worn.properties";
+        CitRules::new(vec![
+            crate::cit::Rule::parse(path, &props, |_| true).unwrap(),
+        ])
+    }
+
+    #[test]
+    fn worn_armor_counts_as_the_main_hand() {
+        let rules = armor_rules("type=armor\nitems=diamond_chestplate\ntexture=x\nhand=main\n");
+        let stack = ItemStack::new("minecraft:diamond_chestplate", 1);
+        assert_eq!(worn_rule(&rules, Kind::Armor, &stack, 528), Some(0));
+        let off = armor_rules("type=armor\nitems=diamond_chestplate\ntexture=x\nhand=off\n");
+        assert_eq!(worn_rule(&off, Kind::Armor, &stack, 528), None);
+    }
+
+    #[test]
+    fn worn_damage_reads_the_stacks_max_damage() {
+        let rules = armor_rules("type=armor\nitems=diamond_chestplate\ntexture=x\ndamage=50%\n");
+        let mut stack = ItemStack::new("minecraft:diamond_chestplate", 1);
+        stack.damage = 5;
+        // 5 of the item's 528 is under 1%.
+        assert_eq!(worn_rule(&rules, Kind::Armor, &stack, 528), None);
+        stack
+            .data_mut()
+            .set_other("minecraft:max_damage", Some(Tag::Int(10)));
+        assert_eq!(worn_rule(&rules, Kind::Armor, &stack, 528), Some(0));
+    }
+
+    #[test]
+    fn a_bake_is_shared_by_its_rule_and_leaf_only() {
+        let root = root("cache", true);
+        let r = renderer(&root);
+        let leaf = "minecraft:item/bow_pulling_1";
+        let (plain, mix) = (rule(&r, "plain"), rule(&r, "mix"));
+        let first = r.cit_layer(plain, leaf).unwrap();
+        let again = r.cit_layer(plain, leaf).unwrap();
+        assert!(Arc::ptr_eq(&first.0, &again.0));
+        assert!(Arc::ptr_eq(&first.1, &again.1));
+        assert!(!Arc::ptr_eq(&first.0, &r.cit_layer(mix, leaf).unwrap().0));
+        assert!(!Arc::ptr_eq(&first.0, &r.bake(leaf)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_matched_stack_resolves_to_the_rule_model() {
+        let root = root("resolve", true);
+        let r = renderer(&root);
+        let view = StackView::new("minecraft:stick", 1);
+        let resolve = |rule| {
+            let state =
+                r.resolve_with_rule(&view, DisplayContext::Gui, None, None, 0, &NoEnv, rule);
+            match &state.layers[0].geometry {
+                super::super::LayerGeometry::Quads(baked) => sprites(baked),
+                other => panic!("{other:?}"),
+            }
+        };
+        let stick = rule(&r, "stick");
+        assert_eq!(
+            resolve(Some(stick)),
+            BTreeSet::from([cit("blade"), cit("hilt")])
+        );
+        assert_eq!(
+            resolve(None),
+            BTreeSet::from(["minecraft:item/stick".to_owned()])
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn without_rules_nothing_changes() {
+        let root = root("none", false);
+        let r = renderer(&root);
+        assert!(r.cit.is_none());
+        let view = StackView::new("minecraft:stick", 1);
+        let state = |rule| {
+            let s = r.resolve_with_rule(&view, DisplayContext::Gui, None, None, 0, &NoEnv, rule);
+            format!("{s:?}")
+        };
+        let plain = format!(
+            "{:?}",
+            r.resolve(&view, DisplayContext::Gui, None, None, 0, &NoEnv)
+        );
+        assert_eq!(state(Some(0)), plain);
+        assert_eq!(state(None), plain);
+        assert!(plain.contains("minecraft:item/stick"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

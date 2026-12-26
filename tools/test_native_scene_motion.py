@@ -20,6 +20,20 @@ def single(value): return struct.pack('>f', value).hex()
 def vec(values): return list(map(bits, values))
 def op(mode, value=None, **extra): return dict(mode=mode, value=value, **extra)
 
+def flight_corpus():
+    # A server may force flight while denying the client permission to toggle
+    # it. Zero flying speed must hold the player in midair even with input.
+    for may_fly in (False, True):
+        for speed in (0.0, 0.05):
+            for direction in ((0, 0, 0), (0, 0, .98)):
+                ops = [op('flying', True, may_fly=may_fly, speed=single(speed)),
+                       op('velocity', vec((0, 0, 0)))]
+                ops += [op('simulation_tick', vec(direction), jumping=False) for _ in range(30)]
+                # An explicit server update ending flight must restore falling.
+                ops += [op('flying', False, may_fly=False)]
+                ops += [op('simulation_tick', vec((0, 0, 0)), jumping=False) for _ in range(10)]
+                yield dict(position=vec((25.5, 20, 25.5)), ops=ops)
+
 def attribute_corpus(controlled):
     def tick(keys=0):
         return op('controlled_tick',keys) if controlled else op('simulation_tick',vec((0,0,.98 if keys&1 else 0)),jumping=bool(keys&16))
@@ -84,6 +98,16 @@ def pose_corpus(controlled):
             for pose in ['CROUCHING','SWIMMING','STANDING']:
                 ops += [op('pose',pose)]+ticks(0,2)
             yield dict(position=vec((25.5,4,25.5)),ops=ops)
+    # A passenger takes its desired pose without the desired-fit check
+    # (Player.updatePlayerPose), past only the swimming-fit guard: under a
+    # top slab only crouching fits, yet the passenger stands (or crouches
+    # when shifting); where even swimming cannot fit (stone at the feet)
+    # the pose is left alone.
+    slab=op('block',name='minecraft:stone_slab',position=[25,5,25],properties={'type':'top'})
+    for extra in ([op('pose_tick')], [op('shift',True),op('pose_tick')]):
+        yield dict(position=vec((25.5,4,25.5)),ops=[op('passenger',True),slab]+extra)
+    yield dict(position=vec((25.5,4,25.5)),ops=[op('passenger',True),
+        op('block',name='minecraft:stone',position=[25,4,25]),op('pose','SWIMMING'),op('pose_tick')])
     # Finite-scene edges are open air: axis/diagonal backoff, step-height
     # thresholds, falling grace, key release, sprint and jump combinations.
     for start in [(30.9,4,30.9),(30.9,4.3,30.9),(30.9,4.6,30.9),(-15.9,4,-15.9)]:
@@ -229,12 +253,13 @@ def portal_corpus():
 
 def water_corpus():
     """Falls into water, waterlogged blocks, bubble columns, kelp/seagrass and
-    lava (#180). "fluid_tick" runs Entity.baseTick's fluid phase alone
-    (wasEyeInWater, the real updateFluidInteraction with its fall reset,
-    splash and currents, lava's fall halving, firstTick); scripted falling
-    velocities go through the real Entity.move (the FALLDAMAGE_RESETTING ray
-    with ClipContext.Fluid.WATER, then LivingEntity.checkFallDamage refreshing
-    the fluids before the fall is applied). No fluid travel: the player never
+    lava (#180). "fluid_tick" runs Player.tick's underwater sample and
+    Entity.baseTick's fluid phase alone (the real updateFluidInteraction with
+    its per-fluid trackers, entered-fluid splash and currents, firstTick);
+    scripted falling velocities go through the real Entity.move (the
+    FALLDAMAGE_RESETTING ray with ClipContext.Fluid.WATER, then
+    updateFallDistanceAndCheckFallDamage applying the fluids' fall-distance
+    multiplier before the fall is applied). No fluid travel: the player never
     travels while touching a fluid here."""
     def place(name,positions,properties=None):
         return [op('block',name='minecraft:'+name,position=list(p),**({'properties':properties} if properties else {})) for p in positions]
@@ -466,7 +491,69 @@ def swim_corpus():
         ops+=[op('air_tick') for _ in range(40)]+[tick() for _ in range(40)]+clear((21,4,21),(29,7,29))+fill('stone',(25,3,25),(25,3,25))
         yield dict(position=vec((25.5,5,25.5)),ops=ops)
 
+def entity_box_corpus():
+    """Other entities as boxes the player walks into. `Level.getEntityCollisions`
+    queries with the box inflated by 1e-7, so the corpus puts shapes exactly on
+    that boundary; `Entity.move` then resolves against them like block shapes.
+    The bodies themselves are not simulated: the snapshot carries player state,
+    and LivingEntity.pushEntities (their velocity, cramming) is out of scope."""
+    def tick(direction=(0,0,.98),jumping=False):
+        return op('simulation_tick',vec(direction),jumping=jumping)
+    def box(minimum,maximum):
+        return dict(entities=[vec(minimum)+vec(maximum)])
+    # A one-block wall in front of a player walking along +z, its near face put
+    # at the player's leading face (z 25.8) plus or minus the amounts the 1e-7
+    # query inflation decides between: strict AABB intersection keeps the wall
+    # out at 0 and 5e-8, and only the inflation admits it there.
+    for delta in [-1e-4,-2e-7,-1e-7,-5e-8,-0.,0.,5e-8,1e-7,2e-7,1e-4,1.]:
+        z=25.8+delta
+        yield dict(position=vec((25.5,4,25.5)),**box((25,4,z),(26,6,z+1)),
+                   ops=[op('speed',single(.2))]+[tick() for _ in range(30)])
+    # A low box the player steps onto, and the same box too tall to step.
+    for height in [.5,.6,1.]:
+        yield dict(position=vec((25.5,4,25.5)),**box((24,4,26),(27,4+height,27)),
+                   ops=[op('speed',single(.2))]+[tick() for _ in range(30)])
+    # A box the player starts inside: Entity.move's collect-collisions path with
+    # a shape that already overlaps the moving bounds.
+    for inset in [0.,.25,.5,1.]:
+        yield dict(position=vec((25.5,4,25.5)),**box((25.5-inset,4,25.5-inset),(25.5+inset,6,25.5+inset)),
+                   ops=[op('speed',single(.2))]+[tick() for _ in range(20)]+[tick((0,0,-.98)) for _ in range(20)])
+    # Two boxes leaving a gap narrower than the player, and a diagonal approach
+    # into their corner (one axis blocked, the other sliding).
+    for width in [0.,.2,.5]:
+        yield dict(position=vec((25.5,4,20.5)),
+                   entities=[vec((20,4,25)) + vec((26,6,26)), vec((20,4,26+width)) + vec((26,6,27+width))],
+                   ops=[op('speed',single(.2)),op('yaw',single(0))]+[tick() for _ in range(60)])
+    for yaw in [0,45,90,225]:
+        yield dict(position=vec((25.5,4,24.5)),**box((24,4,26),(27,6,27)),
+                   ops=[op('speed',single(.2)),op('yaw',single(yaw)),op('sprint',True)]+[tick((0,0,.98)) for _ in range(40)])
+    # A box that only meets the player while jumping over it, and one above the
+    # head so the jump is cut short.
+    for height in [.5,1.5,2.5,3.5]:
+        yield dict(position=vec((25.5,4,25.5)),entities=[vec((25,4,26))+vec((26,4+height,27)),vec((25,4+height+1.8,26))+vec((26,4+height+2.8,27))],
+                   ops=[op('speed',single(.2))]+[tick(jumping=i%20==0) for i in range(60)])
+
+def no_gravity_corpus():
+    # The player's own no-gravity flag (Entity.DATA_NO_GRAVITY_ID): with it on the
+    # actor hovers through the tick's gravity, with it off it falls, and clearing
+    # the flag mid-run resumes falling (the flag is read every tick, not latched).
+    for start_y in (12, 20):
+        for jumping in (False, True):
+            ops = [op('no_gravity', True)]
+            ops += [op('simulation_tick', vec((0, 0, 0)), jumping=jumping) for _ in range(30)]
+            # Clear the flag mid-run: gravity resumes from the hover.
+            ops.append(op('no_gravity', False))
+            ops += [op('simulation_tick', vec((0, 0, 0)), jumping=False) for _ in range(30)]
+            yield dict(position=vec((25.5, start_y, 25.5)), ops=ops)
+    # The flag off from the start: the ordinary fall, for contrast.
+    yield dict(position=vec((25.5, 20, 25.5)),
+               ops=[op('no_gravity', False)] + [op('simulation_tick', vec((0, 0, 0)), jumping=False) for _ in range(40)])
+
+
 def corpus():
+    yield from flight_corpus()
+    yield from no_gravity_corpus()
+    yield from entity_box_corpus()
     yield from attribute_corpus(False)
     yield from portal_corpus()
     yield from pose_corpus(False)
@@ -772,13 +859,18 @@ def sprint_corpus():
                     yield dict(position=vec((8.5,4,8.5)),ops=ops)
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--sprint-input',action='store_true');args=parser.parse_args()
+    parser=argparse.ArgumentParser(description=__doc__)
+    selection=parser.add_mutually_exclusive_group()
+    selection.add_argument('--sprint-input',action='store_true')
+    selection.add_argument('--flight-only',action='store_true')
+    parser.add_argument('--no-default-features',action='store_true',help='build the probe without audio/controllers')
+    args=parser.parse_args()
     lock,jars,libraries=base.verify_artifacts()
     if args.sprint_input:
         try:from . import test_model_baking_parity as baking
         except ImportError:import test_model_baking_parity as baking
         libraries=baking.client_libraries();jars={'client':jars['client']}
-    build=lab.LOCAL/('rust-native-sprint-scene' if args.sprint_input else 'rust-native-scene-motion');build.mkdir(exist_ok=True)
+    build=lab.LOCAL/('rust-native-flight-scene' if args.flight_only else 'rust-native-sprint-scene' if args.sprint_input else 'rust-native-scene-motion');build.mkdir(exist_ok=True)
     report=build/'report.json';report.unlink(missing_ok=True)
     resources=lab.LOCAL/'horizon-client'/lock['minecraft']['version']
     resource_hash=client.resource_fingerprint(resources)
@@ -801,13 +893,14 @@ def main():
     dependencies=os.pathsep.join(map(str,libraries))
     run(['javac','--release',lock['minecraft']['java_major'],'-proc:none','-cp',str(jars.get('server',jars['client']))+os.pathsep+dependencies,
          '-d',classes,oracle,*helpers],'compile-java')
-    fixtures=list(sprint_corpus() if args.sprint_input else corpus());operations=sum(len(f['ops']) for f in fixtures);expected_lines=8*operations+len(fixtures)
+    fixtures=list(flight_corpus() if args.flight_only else sprint_corpus() if args.sprint_input else corpus());operations=sum(len(f['ops']) for f in fixtures);expected_lines=8*operations+len(fixtures)
     (build/'inputs.txt').write_text(''.join(json.dumps(f,separators=(',',':'))+'\n' for f in fixtures))
     input_hash=lab.digest(build/'inputs.txt','sha256')
     damage_dir=build/'damage';damage_dir.mkdir(exist_ok=True)
     for target, source in [('types.json','damage-types.json'),('tags.json','damage-tags.json')]:
         (damage_dir/target).write_bytes((resources/source).read_bytes())
-    run(['cargo','build','--locked','-p','horizon-client','--example','client_probe'],'compile-rust')
+    run(['cargo','build','--locked','-p','horizon-client-lib','--example','client_probe',
+         *(['--no-default-features'] if args.no_default_features else [])],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=lab.ROOT))
     binary=Path(metadata['target_directory'])/'debug/examples'/('client_probe.exe' if os.name=='nt' else 'client_probe')
     run([binary,'scene_motion_probe',resources,build,'--describe'],'describe')
@@ -825,12 +918,23 @@ def main():
     base.ensure_sources_unchanged(sources,tested)
     if resource_hash!=client.resource_fingerprint(resources) or input_hash!=lab.digest(build/'inputs.txt','sha256'):
         raise AssertionError('Motion inputs changed during verification')
+    if args.flight_only:
+        lab.write_json(report,dict(schema=2,minecraft=lock['minecraft']['version'],
+            fixtures=len(fixtures),operations=operations,references=references,
+            sources_sha256=tested,resources=resource_hash,input_sha256=input_hash,
+            scope='Actual Player.aiStep/travel in the resident scene, with independently set '
+                  'flying/mayfly abilities, zero/default flight speed, idle/forward input and '
+                  'an explicit update ending flight. Compares movement and stored state against '
+                  'both pinned jars. LocalPlayer double-tap handling and network packet ordering '
+                  'are outside this scene comparison.'))
+        print(f'Scoped forced flight parity passed: {report}',flush=True)
+        return
     lab.write_json(report,{'schema':2,'minecraft':lock['minecraft']['version'],'manifest_sha1':lock['minecraft']['manifest_sha1'],
         'platform':platform.platform(),'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),
         'java':subprocess.check_output(['java','--version'],text=True).splitlines()[0],'fixtures':len(fixtures),
         'operations':operations,'sources_sha256':tested,'resources':resource_hash,'input_sha256':input_hash,
         'references':references,
-        'scope':('Client sprint scene executes the real LocalPlayer.aiStep prefix through sprint decisions, stopping at the riding/parent movement boundary, followed by real LocalPlayer.modifyInput and the native server actor simulation. Sprint setters dispatch to that server actor, sharing its actual FoodData and collision conditions. Compares local sprint timer/input history and actual attribute changes, movement, distance exhaustion and hunger. Actual local crouch selection precedes new keyboard input; slowdown, sprint eligibility and pose-dependent dimensions share resident state. Water flags reach the sprint decisions (sprint-swimming starts under water, stops out of it), LocalPlayer.goDownInWater sinks the actor, and swimming/crawling poses follow Entity.updateSwimming. No effects, equipment or vehicles. Full client/server tick and networking remain unfinished. ' if args.sprint_input else '')+'Stored PlayerMotion binds resident client chunks and registered attributes/coefficients to air travel, jumping, Entity.move, step resolution, ground/support updates, restitution and speed factors. Repeated native Player.travel/jump/move and actual Player.aiStep / direct LivingEntity.aiStep compare position, velocity, bounds, collision/ground flags, support, climb state, fall-reset field, both sync flags, speed, head yaw, jump trigger and jump delay by exact bits. Prepared-local-input Player.aiStep paths verify the stored speed refresh after movement, with empty inventory and no nearby entities. Travel uses the actual Player.getSpeed movement-attribute query, independently of that stored base-living speed field; both getter and setter execute native bodies. Dry aiStep includes small-velocity cleanup, input damping, held/released jump timing and server frost-modifier removal. Snapshots also compare all allocated attribute instances, base/cache/dirty state, modifier values/operations/permanence and pending update/sync membership. Per-reference JVM holder/instance hashes are replayed so pending callback order and resulting ordered events also match. Dry resident scene with standing, crouching and crawling bounds, cached eye height, native pose-fit selection and ledge backoff; zero frozen ticks, empty equipment, no interpolation, vehicles, other effects than the scene flags, or other entities. The oracle controls pose storage and invokes actual native refreshDimensions on changes; full synchronized pose schema and network notifications remain separate. Actual pending attribute refresh runs after player movement and before pose selection in simulation operations, clamping health/absorption and rebuilding scale-dependent dimensions. Native ServerPlayer waypoint-receive and inherited transmit callbacks are compared as ordered requests; the waypoint manager and its network delivery remain controlled consumers. Direct refresh operations and the full enclosing tick remain separate boundaries. Actual LivingEntity.checkFallDamage, registered Block.fallOn/bounceOn and Player/LivingEntity.causeFallDamage are composed, including float-narrowed fall-distance accumulation, reset, last-climb clearing, safe-fall and damage-multiplier attributes, impulse exemptions and ordered landing particle/sound/statistic/hit-ground/damage requests. Farmland pushes the stored player and replaces actual chunk state; repeated turtle-egg changes preserve hatch. Block state at the landing fixture is compared after every operation. World RNG is a seeded native legacy stream. Actual ServerPlayer/Player/LivingEntity hurt dispatch now updates native synchronized health and player absorption, modified armor/toughness reduction, exhaustion, damage cooldown/last-source state and velocity synchronization. Native health storage and dirty flags are compared after every operation. Damage sources use actual decoded/tagged pinned damage registries. ServerPlayer jump statistics and exhaustion are included; dead-or-dying state disables movement input and jumping. Empty equipment/hands/effects, configurable difficulty and natural regeneration, damage gamerules enabled, loaded client and no spawn-extra fall particles define this scene domain. Ordered health/statistic/combat-record/broadcast/sound/criterion/death requests are compared; criterion argument payloads retain the separate combat gate. Actual health changes are applied, but audiovisual playback, persistent statistics, combat tracker internals, full death/drop/respawn services, block neighbor/drop/block-entity callbacks, movement emission, block-inside and networking remain controlled consumers. Actual FoodData.tick and ServerPlayer.tickRegeneration now share the same stored health, attributes, exhaustion and registered starvation damage. Snapshots compare food level, saturation, exhaustion, timer and tick count. Cases cover all four difficulties, regeneration rule changes, absorption during starvation, Peaceful recovery, timer overflow and nonfinite food values. Simulation operations compose clock setup, actual player movement and actual food ticking in their native order, including fall damage followed by regeneration in the same tick. Explicit clock operations establish cooldown/hurt-time/game-time/tick-count state; full enclosing native tick/doTick methods are not invoked by those setup operations. Input preparation has its own client comparison. ServerPlayer.checkMovementStatistics executes on accepted resident deltas after movement and before food ticking. Additional direct method fixtures cover all 512 overlapping passenger/swim/eye-water/water/climb/ground/sprint/crouch/glide flag combinations, invulnerable abilities, centimeter rounding, overflow, signed zero and nonfinite deltas. Those query contexts apply only to the statistics method; fluid/vehicle/glide physics remain unbound. ServerGamePacketListener packet acceptance/rejection and scheduling are not executed. Powder snow operations (snow_tick) run the clock, the powder snow flags and old position of baseTick, then actual aiStep with the real Entity.applyEffectsFromBlocks (movement-path block sweep, StepBasedCollector, PowderSnowBlock.entityInside: stuck multiplier, ALTERNATIVE snowflake particles from the level random, FREEZE/EXTINGUISH, ServerPlayer.onInsideBlock criteria; NetherPortalBlock.entityInside (setAsInsidePortal, with portal_tick running the cooldown and PortalProcessor of Entity.handlePortal without a destination), WebBlock.entityInside with and without Weaving and SweetBerryBushBlock.entityInside at every age through Player.makeStuckInBlock, with sweet_berry_bush damage on the known movement) and the server freezing phase (thaw, frost modifier, freeze damage every 40 ticks); leather boots are a component-less stack and #freeze_immune_wearables is emulated by them. Outside snow_tick block-inside effects stay disabled on both sides. Water operations (fluid_tick) run the fluid phase of Entity.baseTick alone with the real updateFluidInteraction over the vanilla #water/#lava fluid tags (EntityFluidInteraction heights, eyes, currents with Player.isPushedByFluid, fall reset, Entity.doWaterSplashEffect sound/BUBBLE/SPLASH particles/SPLASH game event from the level random, firstTick) and the fall halving in lava; every player tick runs that phase first. Scripted falls through the real Entity.move cover the FALLDAMAGE_RESETTING ray with ClipContext.Fluid.WATER (first-query fluid shape cache) and LivingEntity.checkFallDamage refreshing the fluids before applying the fall: source, flowing and falling water, waterlogged slabs/stairs/fences/trapdoors/lanterns/roots/ladders/grates/bars, bubble columns, kelp, seagrass and lava. Player travel in fluids (swim_corpus, simulation_tick): Player.travel swim steering, LivingEntity.travelInFluid (water drag 0.8/0.9 sprinting, water_movement_efficiency, dolphins_grace, lava 0.5 and gravity/4, jumpOutOfFluid, ladders), the jump phase (jumpInLiquid, jumpFromGround in shallow fluid), Entity.updateSwimming with Player.updateSwimming and the SWIMMING pose, the LivingEntity.baseTick air supply (Respiration, water breathing effects, drowning with entity event 67 and drown damage), swim sounds and muffled steps; BubbleColumnBlock.entityInside through snow_tick (Player.onInsideBubbleColumn/onAboveBubbleColumn, SPLASH/BUBBLE server particles; MagmaBlock.stepOn excluded). No full Player.tick, consumable item-use lifecycle, local input lifecycle, nonempty inventory/equipment ticks, full freezing, complete death lifecycle or full gameplay parity claim.'})
+        'scope':('Client sprint scene executes the real LocalPlayer.aiStep prefix through sprint decisions, stopping at the riding/parent movement boundary, followed by real LocalPlayer.modifyInput and the native server actor simulation. Sprint setters dispatch to that server actor, sharing its actual FoodData and collision conditions. Compares local sprint timer/input history and actual attribute changes, movement, distance exhaustion and hunger. Actual local crouch selection precedes new keyboard input; slowdown, sprint eligibility and pose-dependent dimensions share resident state. Water flags reach the sprint decisions (sprint-swimming starts under water, stops out of it), LocalPlayer.goDownInWater sinks the actor, and swimming/crawling poses follow Entity.updateSwimming. No effects, equipment or vehicles. Full client/server tick and networking remain unfinished. ' if args.sprint_input else '')+'Stored PlayerMotion binds resident client chunks and registered attributes/coefficients to air travel, jumping, Entity.move, step resolution, ground/support updates, restitution and speed factors. Repeated native Player.travel/jump/move and actual Player.aiStep / direct LivingEntity.aiStep compare position, velocity, bounds, collision/ground flags, support, climb state, fall-reset field, both sync flags, speed, head yaw, jump trigger and jump delay by exact bits. Prepared-local-input Player.aiStep paths verify the stored speed refresh after movement, with empty inventory and no nearby entities. Travel uses the actual Player.getSpeed movement-attribute query, independently of that stored base-living speed field; both getter and setter execute native bodies. Dry aiStep includes small-velocity cleanup, input damping, held/released jump timing and server frost-modifier removal. Snapshots also compare all allocated attribute instances, base/cache/dirty state, modifier values/operations/permanence and pending update/sync membership. Per-reference JVM holder/instance hashes are replayed so pending callback order and resulting ordered events also match. Dry resident scene with standing, crouching and crawling bounds, cached eye height, native pose-fit selection and ledge backoff; zero frozen ticks, empty equipment, no interpolation, vehicles beyond the passenger answer to the updatePlayerPose isPassenger query in the pose cases, other effects than the scene flags, or other entities. The oracle controls pose storage and invokes actual native refreshDimensions on changes; full synchronized pose schema and network notifications remain separate. Actual pending attribute refresh runs after player movement and before pose selection in simulation operations, clamping health/absorption and rebuilding scale-dependent dimensions. Native ServerPlayer waypoint-receive and inherited transmit callbacks are compared as ordered requests; the waypoint manager and its network delivery remain controlled consumers. Direct refresh operations and the full enclosing tick remain separate boundaries. Actual LivingEntity.checkFallDamage, registered Block.fallOn/bounceOn and Player/LivingEntity.causeFallDamage are composed, including float-narrowed fall-distance accumulation, reset, last-climb clearing, safe-fall and damage-multiplier attributes, impulse exemptions and ordered landing particle/sound/statistic/hit-ground/damage requests. Farmland pushes the stored player and replaces actual chunk state; repeated turtle-egg changes preserve hatch. Block state at the landing fixture is compared after every operation. World RNG is a seeded native legacy stream. Actual ServerPlayer/Player/LivingEntity hurt dispatch now updates native synchronized health and player absorption, modified armor/toughness reduction, exhaustion, damage cooldown/last-source state and velocity synchronization. Native health storage and dirty flags are compared after every operation. Damage sources use actual decoded/tagged pinned damage registries. ServerPlayer jump statistics and exhaustion are included; dead-or-dying state disables movement input and jumping. Empty equipment/hands/effects, configurable difficulty and natural regeneration, damage gamerules enabled, loaded client and no spawn-extra fall particles define this scene domain. Ordered health/statistic/combat-record/broadcast/sound/criterion/death requests are compared; criterion argument payloads retain the separate combat gate. Actual health changes are applied, but audiovisual playback, persistent statistics, combat tracker internals, full death/drop/respawn services, block neighbor/drop/block-entity callbacks, movement emission, block-inside and networking remain controlled consumers. Actual FoodData.tick and ServerPlayer.tickRegeneration now share the same stored health, attributes, exhaustion and registered starvation damage. Snapshots compare food level, saturation, exhaustion, timer and tick count. Cases cover all four difficulties, regeneration rule changes, absorption during starvation, Peaceful recovery, timer overflow and nonfinite food values. Simulation operations compose clock setup, actual player movement and actual food ticking in their native order, including fall damage followed by regeneration in the same tick. Explicit clock operations establish cooldown/hurt-time/game-time/tick-count state; full enclosing native tick/doTick methods are not invoked by those setup operations. Input preparation has its own client comparison. ServerPlayer.checkMovementStatistics executes on accepted resident deltas after movement and before food ticking. Additional direct method fixtures cover all 512 overlapping passenger/swim/eye-water/water/climb/ground/sprint/crouch/glide flag combinations, invulnerable abilities, centimeter rounding, overflow, signed zero and nonfinite deltas. Those query contexts apply only to the statistics method; fluid/vehicle/glide physics remain unbound. ServerGamePacketListener packet acceptance/rejection and scheduling are not executed. Powder snow operations (snow_tick) run the clock, the powder snow flags and old position of baseTick, then actual aiStep with the real Entity.applyEffectsFromBlocks (movement-path block sweep, StepBasedCollector, PowderSnowBlock.entityInside: stuck multiplier, ALTERNATIVE snowflake particles from the level random, FREEZE/EXTINGUISH, ServerPlayer.onInsideBlock criteria; NetherPortalBlock.entityInside (setAsInsidePortal, with portal_tick running the cooldown and PortalProcessor of Entity.handlePortal without a destination), WebBlock.entityInside with and without Weaving and SweetBerryBushBlock.entityInside at every age through Player.makeStuckInBlock, with sweet_berry_bush damage on the known movement) and the server freezing phase (thaw, frost modifier, freeze damage every 40 ticks); leather boots are a component-less stack and #freeze_immune_wearables is emulated by them. Outside snow_tick block-inside effects stay disabled on both sides. Water operations (fluid_tick) run the Player.tick underwater sample and the fluid phase of Entity.baseTick alone with the real updateFluidInteraction over the vanilla #water/#lava fluid tags (EntityFluidInteraction heights, eyes, currents with Player.isPushedByFluid, the entered-water splash through Entity.doWaterSplashEffect sound/BUBBLE/SPLASH particles/SPLASH game event from the level random, firstTick); every player tick runs that phase first. Scripted falls through the real Entity.move cover the FALLDAMAGE_RESETTING ray with ClipContext.Fluid.WATER (first-query fluid shape cache) and updateFallDistanceAndCheckFallDamage applying the fluid fall-distance multiplier (water 0, lava 0.5) before applying the fall: source, flowing and falling water, waterlogged slabs/stairs/fences/trapdoors/lanterns/roots/ladders/grates/bars, bubble columns, kelp, seagrass and lava. Player travel in fluids (swim_corpus, simulation_tick): Player.travel swim steering, LivingEntity.travelInFluid (water drag 0.8/0.9 sprinting, water_movement_efficiency, dolphins_grace, lava 0.5 and gravity/4, jumpOutOfFluid, ladders), the jump phase (jumpInLiquid, jumpFromGround in shallow fluid), Entity.updateSwimming with Player.updateSwimming and the SWIMMING pose, the LivingEntity.baseTick air supply (Respiration, water breathing effects, drowning with entity event 67 and drown damage), swim sounds and muffled steps; BubbleColumnBlock.entityInside through snow_tick (Player.onInsideBubbleColumn/onAboveBubbleColumn, SPLASH/BUBBLE server particles; MagmaBlock.stepOn excluded). No full Player.tick, consumable item-use lifecycle, local input lifecycle, nonempty inventory/equipment ticks, full freezing, complete death lifecycle or full gameplay parity claim.'})
     print(f'Scoped scene motion parity passed: {report}',flush=True)
 
 if __name__=='__main__':main()

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Compare registered movement properties, support positions and block factors with pinned vanilla."""
-import collections
 import json
 import os
 from pathlib import Path
@@ -61,7 +60,7 @@ def main():
              'dev.horizonlab.parity.VanillaMovementRegistryOracle', mode, build], side+'-'+mode)
     java('server', 'export')
     facts = json.loads((build/'registry-info.json').read_text())
-    if facts['states'] != 35723:raise AssertionError('Incomplete pinned registry')
+    if facts['states'] != 37840:raise AssertionError('Incomplete pinned registry')
     count = 0
     with (build/'inputs.txt').open('w') as output:
         for fixture in corpus(facts):
@@ -69,9 +68,9 @@ def main():
     fixture_paths = [build/name for name in ['inputs.txt', 'registry-info.json', 'movement-properties.nbt',
                                             'block-registry.nbt', 'tags.json']]
     fixtures = base.source_hashes(fixture_paths)
-    run(['cargo', 'build', '--locked', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
-    binary = Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary = Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary, 'movement_registry_fixture', build], 'rust');references = []
     for side, jar in jars.items():
         java(side, side)

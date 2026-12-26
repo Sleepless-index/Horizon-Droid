@@ -1,0 +1,878 @@
+//! The loading screen while the resources load (`Loading`), the window's app before the game
+//! takes over (`App`), and the checks a start makes first: missing or damaged prepared files,
+//! an unclean last exit, a fullscreen the window system could not show.
+use super::*;
+#[path = "loading_screen/app_hook.rs"]
+pub(in crate::game) mod app_hook;
+use app_hook::GameApp;
+use horizon_client::graphics::GraphicsApi;
+
+/// The window system ended the event loop with a failure (on Linux, a compositor dropping the
+/// connection after a protocol error) while fullscreen was on: the next start opens windowed, so a
+/// fullscreen the system can't show doesn't crash every launch (#2904).
+pub(super) fn leave_fullscreen_after(
+    result: &std::result::Result<(), EventLoopError>,
+    settings: &mut Settings,
+) {
+    if matches!(result, Err(EventLoopError::ExitFailure(_))) && settings.fullscreen {
+        settings.fullscreen = false;
+        settings.save(&Game::options_path());
+        log::warn!(
+            "the window system closed the game in fullscreen; the next start opens windowed"
+        );
+    }
+}
+
+pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
+    if game.options.headless {
+        // No display to open winit's loop on: the game's own loop.
+        game.run_headless();
+        // narrator::start ran for it too (options.txt's narrator setting).
+        narrator::stop();
+        let result =
+            write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
+        if game.options.is_client_start() {
+            game.native_client_stopped();
+            game.native_game_shutting_down();
+        }
+        return result;
+    }
+    // Before the event loop: AppKit starts napping apps once theirs runs.
+    #[cfg(target_os = "macos")]
+    app_nap::keep_away();
+    let mut app = app_hook::app_for(game);
+    let result = EventLoop::new()?.run_app(&mut app);
+    game = app.into_game();
+    narrator::stop();
+    leave_fullscreen_after(&result, &mut game.settings);
+    let result = result
+        .map_err(Into::into)
+        .and_then(|()| write_report(&game))
+        .and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
+    if game.options.is_client_start() {
+        game.native_client_stopped();
+        game.native_game_shutting_down();
+    }
+    result
+}
+
+/// The loading screen's state while the worker loads the resources.
+pub(super) struct Loading {
+    pub(super) window: Option<Arc<Window>>,
+    pub(super) renderer: Option<Renderer>,
+    /// The boot screen's atlas, until the pack's GUI atlas replaces it.
+    pub(super) boot: horizon_client::hud::HudAtlas,
+    pub(super) gui: Option<UiResources>,
+    pub(super) settings: Settings,
+    pub(super) fullscreen: horizon_client::window::FullscreenState,
+    pub(super) video_modes: horizon_client::window::VideoModeList,
+    pub(super) options: Option<Options>,
+    pub(super) vanilla_root: PathBuf,
+    pub(super) pack_error: Option<String>,
+    pub(super) started: Instant,
+    pub(super) panorama_rotation: horizon_client::gfx::panorama::Rotation,
+    pub(super) progress: Progress,
+    pub(super) receiver: Receiver<LoaderMsg>,
+    pub(super) loaded: Option<std::result::Result<Loaded, String>>,
+    /// The loader's `Done` arrived: its channel closing afterwards is expected.
+    pub(super) delivered: bool,
+    pub(super) handle: Option<JoinHandle<()>>,
+    pub(super) shown: bool,
+    /// When the menu bundle arrived (`set_ui`), and whether a title frame with
+    /// it was presented since: the world renderer waits for that frame
+    /// (`ready_for_handoff`).
+    pub(super) ui_at: Option<Instant>,
+    pub(super) title_drawn: bool,
+    pub(super) menu: startup_menu::StartupMenu,
+    /// How often this start has rebuilt its renderer after a device loss (`recover_device`).
+    pub(super) device_recoveries: u8,
+    pub(super) error: Option<Box<dyn std::error::Error>>,
+}
+/// How long the handoff waits for the first title frame before building the
+/// world renderer anyway (a hidden window may never be asked to redraw).
+pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// The API to rebuild the loading screen's renderer with after its device was lost on `lost`
+/// (`None`: a software adapter), `recoveries` rebuilds into this start: the same one first, then
+/// the next one of `os`, unless the player picked theirs. `None` gives up.
+fn api_after_loss(
+    recoveries: u8,
+    lost: Option<GraphicsApi>,
+    picked: GraphicsApi,
+    os: &str,
+) -> Option<GraphicsApi> {
+    match recoveries {
+        0 => Some(lost.unwrap_or(picked)),
+        1 | 2 if picked == GraphicsApi::Auto => {
+            horizon_client::gfx::safe_start::fallback_api_for_hang(lost?, os)
+        }
+        _ => None,
+    }
+}
+
+/// `api_after_loss` for `recover_renderer_with_retry`: the API to insist on (`None`: whichever
+/// opens, as Auto names none) and its fallback.
+fn recovery_apis(
+    recoveries: u8,
+    lost: Option<GraphicsApi>,
+    picked: GraphicsApi,
+) -> Result<(Option<GraphicsApi>, GraphicsApi)> {
+    let api = api_after_loss(recoveries, lost, picked, std::env::consts::OS)
+        .ok_or("the graphics device was lost again after recovery")?;
+    // A repeated loss moves on for good: falling back to `picked` would return to the API
+    // that keeps losing it.
+    let fallback = if recoveries == 0 { picked } else { api };
+    Ok(((api != GraphicsApi::Auto).then_some(api), fallback))
+}
+
+/// The window the game opens in, `size` in winit's units.
+fn create_window(
+    event_loop: &ActiveEventLoop,
+    size: winit::dpi::Size,
+    fullscreen: bool,
+    offscreen: bool,
+) -> Result<Arc<Window>> {
+    let attributes =
+        horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+    // Wayland names the window by its app id, which the horizon.desktop entry matches.
+    #[cfg(target_os = "linux")]
+    let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+        attributes, "horizon", "horizon",
+    );
+    // `--offscreen` renders into a texture: its window would only show white.
+    let attributes = attributes
+        .with_inner_size(size)
+        .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
+        .with_visible(!offscreen);
+    let window = Arc::new(event_loop.create_window(attributes)?);
+    horizon_client::window::settle_created_fullscreen(&window, fullscreen);
+    #[cfg(windows)]
+    if let Some(hwnd) = hwnd(&window) {
+        horizon_threads::system_menu::suppress(hwnd);
+    }
+    Ok(window)
+}
+impl Loading {
+    /// The world renderer is built on the main thread, so building it before
+    /// the title is on the screen holds the title back by that build. Wait for
+    /// one title frame first, unless a world is waiting to open.
+    pub(super) fn ready_for_handoff(&self) -> bool {
+        self.title_drawn
+            || self.menu.pending.is_some()
+            || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
+    }
+    /// `start_game` joins the world resources before the mods hear `client_setup`, and that join
+    /// blocks the event loop, as does the one of the textures' upload. The game takes over only
+    /// once both workers are done, so the title keeps answering meanwhile (#21696). A failed
+    /// worker is done as well: the join reports it.
+    fn world_resources_done(&self) -> bool {
+        match &self.loaded {
+            Some(Ok(loaded)) => {
+                (loaded.rest_loader.as_ref()).is_none_or(|loader| loader.handle.is_finished())
+                    && (loaded.renderer_upload.as_ref()).is_none_or(|upload| upload.is_finished())
+            }
+            _ => true,
+        }
+    }
+    /// The boot sound's volume. The sound is a Horizon extra; a fork without them boots silent.
+    pub(super) fn boot_volume(&self) -> f32 {
+        if cfg!(feature = "horizon-extras") {
+            self.settings.master_volume
+        } else {
+            0.0
+        }
+    }
+    pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
+        let fullscreen =
+            self.settings.fullscreen || self.options.as_ref().is_some_and(|o| o.fullscreen);
+        let size = self
+            .options
+            .as_ref()
+            .map_or([1280, 720], |o| o.window_size)
+            .map(f64::from);
+        self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+        let window_step = startup::step("window.create");
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        let size = winit::dpi::LogicalSize::new(size[0], size[1]).into();
+        let create = || create_window(event_loop, size, fullscreen, offscreen);
+        let window = match create() {
+            Ok(w) => w,
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+                return;
+            }
+        };
+        drop(window_step);
+        // The renderer takes seconds to build and winit's window sits white
+        // until the first frame presents, so a thread draws the boot animation
+        // on the CPU until the wgpu frames carry it on. GDI is unsafe:
+        // horizon-threads holds it (this crate forbids unsafe code).
+        #[cfg(windows)]
+        let paint_target =
+            |window: &Arc<Window>| hwnd(window).map(|handle| (handle, window.clone()));
+        #[cfg(windows)]
+        let paint = Arc::new(std::sync::Mutex::new(paint_target(&window)));
+        #[cfg(windows)]
+        let mut recreate = || {
+            let window = create()?;
+            // Wait for any paint on the old HWND before letting it go.
+            *paint.lock().unwrap() = paint_target(&window);
+            Ok(window)
+        };
+        #[cfg(windows)]
+        let window = {
+            let repaint = paint.clone();
+            let volume = self.boot_volume();
+            let root = self.vanilla_root.clone();
+            let device = self.settings.sound_device.clone();
+            // An `--offscreen` window is hidden: nothing to paint, and no boot sound from here.
+            let painting = move || {
+                let mut painter = horizon_client::ui_theme::BootPainter::default();
+                loop {
+                    {
+                        let target = repaint.lock().unwrap();
+                        let Some((hwnd, window)) = target.as_ref() else {
+                            break;
+                        };
+                        let [w, h]: [u32; 2] = window.inner_size().into();
+                        let frame = painter.frame([w, h], volume, &root, &device);
+                        horizon_threads::boot_paint::paint(*hwnd, frame, w, h);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            };
+            if !offscreen {
+                std::thread::spawn(painting);
+            }
+            horizon_client::gfx::RendererWindow::startup(window, &mut recreate)
+        };
+        #[cfg(not(windows))]
+        let window = window.into();
+        let boot_step = startup::step("renderer.boot");
+        let renderer = loading_renderer(
+            window,
+            offscreen,
+            Some(&self.boot),
+            None,
+            None,
+            self.settings.horizon.effective_api(),
+            shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+            self.settings.horizon.ray_tracing,
+        );
+        #[cfg(windows)]
+        {
+            *paint.lock().unwrap() = None;
+        }
+        match renderer {
+            Ok(r) => {
+                self.window = Some(r.surface_window().clone());
+                self.renderer = Some(r);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
+        }
+        drop(boot_step);
+    }
+    pub(super) fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        mut event: WindowEvent,
+    ) {
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        follow_keymap(&mut event);
+        if let Err(error) = self.menu_event(event_loop, event) {
+            self.error = Some(error);
+            event_loop.exit();
+        }
+    }
+    /// Rebuilds the renderer on a new device after its own was lost, as `Game::recover_device`
+    /// does once the game runs.
+    fn recover_device(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
+            return Ok(());
+        }
+        let old_window = self
+            .window
+            .clone()
+            .ok_or("no window for graphics recovery")?;
+        // Drop the old surface and device before opening another on this window, and the textures
+        // that went there: the handoff makes them again.
+        if let Some(Ok(loaded)) = &mut self.loaded {
+            loaded.renderer_upload = None;
+        }
+        let lost = self.renderer.take().and_then(|old| old.graphics_api());
+        let picked = self.settings.horizon.effective_api().with_env();
+        let (preferred, fallback) = recovery_apis(self.device_recoveries, lost, picked)?;
+        self.device_recoveries += 1;
+        log::warn!(
+            "Horizon: rebuilding the loading screen on {} after graphics device loss",
+            preferred.unwrap_or(fallback).name()
+        );
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        let ray_tracing_pack = shader_packs::picked_pack_shape(&self.settings).ray_tracing;
+        let fullscreen = old_window.fullscreen().is_some();
+        let (atlas, panorama) = match &self.gui {
+            Some(gui) => (&gui.atlas, Some(&gui.panorama)),
+            None => (&self.boot, None),
+        };
+        // Another API can refuse a window the lost one presented to (#25592).
+        #[cfg(windows)]
+        let mut recreate = || {
+            let size = old_window.inner_size().into();
+            create_window(event_loop, size, fullscreen, offscreen)
+        };
+        #[cfg(not(windows))]
+        let _ = event_loop;
+        let renderer = recover_renderer_with_retry(
+            preferred,
+            fallback,
+            &DEVICE_RECOVERY_RETRY_DELAYS,
+            std::thread::sleep,
+            Renderer::graphics_api,
+            |api| {
+                #[cfg(windows)]
+                let window =
+                    horizon_client::gfx::RendererWindow::startup(old_window.clone(), &mut recreate);
+                #[cfg(not(windows))]
+                let window = old_window.clone().into();
+                loading_renderer(
+                    window,
+                    offscreen,
+                    Some(atlas),
+                    panorama,
+                    None,
+                    api,
+                    ray_tracing_pack,
+                    self.settings.horizon.ray_tracing,
+                )
+            },
+        )?;
+        let window = renderer.surface_window().clone();
+        if window.id() != old_window.id() {
+            self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+            // The old window's key releases don't arrive any more.
+            self.menu.release_keys();
+        }
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.apply_menu_settings();
+        // The handoff waits for a frame of the new device.
+        self.title_drawn = false;
+        self.ui_at = self.gui.is_some().then(Instant::now);
+        log::info!("Horizon: graphics device recovered on the loading screen");
+        Ok(())
+    }
+    /// The menu bundle arrived: rebuild the loading screen with the real atlas
+    /// and title panorama.
+    pub(super) fn set_ui(
+        &mut self,
+        gui: UiResources,
+        root: PathBuf,
+        source: horizon_assets::resource_source::ResourceSource,
+    ) {
+        log::info!(
+            "Horizon: loading the title artwork after {} ms",
+            self.started.elapsed().as_millis()
+        );
+        let additional = self
+            .options
+            .as_ref()
+            .map_or_else(Vec::new, |options| pack_finders::data_packs(&options.mods));
+        super::startup_menu::list_menu_mods(&mut self.settings.mods);
+        self.menu.set_root(
+            root,
+            source,
+            &self.settings,
+            additional.into(),
+            &gui.splashes,
+        );
+        self.gui = Some(gui);
+        self.title_drawn = false;
+        horizon_client::ui_theme::reset_atlas();
+        self.apply_menu_settings();
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_surface();
+        }
+        let bundle = self.gui.as_ref().expect("the menu bundle was just set");
+        let _step = startup::step("renderer.title_artwork");
+        match loading_renderer(
+            window.into(),
+            offscreen,
+            Some(&bundle.atlas),
+            Some(&bundle.panorama),
+            self.renderer.as_ref(),
+            self.settings.horizon.effective_api(),
+            shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+            self.settings.horizon.ray_tracing,
+        ) {
+            Ok(r) => {
+                self.renderer = Some(r);
+                // The GPU holds the atlas now, and the world renderer takes it from there: keep
+                // this copy compressed, as the game does after its first frame.
+                if let Some(gui) = &mut self.gui {
+                    gui.atlas.pack_pixels();
+                }
+            }
+            // `recover_device` builds it again, with this bundle, on a new device.
+            Err(e) if self.renderer.as_ref().is_some_and(Renderer::device_lost) => {
+                log::warn!("Horizon: the title artwork did not load: {e}");
+            }
+            Err(e) => self.error = Some(e),
+        }
+        // The title frame's wait starts once its renderer is built.
+        self.ui_at = Some(Instant::now());
+    }
+    pub(super) fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // The loop may run once more after exit(): keep the first error, the
+        // one that ended loading.
+        if self.error.is_some() {
+            event_loop.exit();
+            return;
+        }
+        if horizon_threads::stop_requests() > 0 {
+            // No world is open yet: nothing to save.
+            event_loop.exit();
+            return;
+        }
+        if let Err(error) = self
+            .poll_menu_resources()
+            .and_then(|()| self.recover_device(event_loop))
+        {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        self.poll_menu_realms(event_loop);
+        if self.title_drawn
+            && self
+                .options
+                .as_ref()
+                .is_some_and(|o| o.benchmark.is_none() && !o.offscreen)
+        {
+            super::graphics_tuning::ready_at_title(&self.vanilla_root, &self.settings);
+        }
+        if let Some((redraw, next)) = super::graphics_tuning::title_redraw() {
+            if redraw && let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            return;
+        }
+        if let Some(w) = &self.window {
+            if self.options.as_ref().is_some_and(|o| o.offscreen) {
+                self.draw();
+            } else {
+                w.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Poll);
+    }
+    pub(super) fn draw(&mut self) {
+        let Some(size) = self
+            .renderer
+            .as_ref()
+            .map(|r| [r.config.width, r.config.height])
+        else {
+            return;
+        };
+        let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        self.draw_menu(&mut batch);
+        self.menu.frame_drawn((batch.width, batch.height));
+        let mut frame = loading_frame(&batch);
+        frame.yaw = self.panorama_rotation.update(
+            self.started.elapsed().as_secs_f32(),
+            self.settings.file.double("panoramaScrollSpeed") as f32,
+        );
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.render(&frame) {
+                Ok(true) if self.gui.is_some() && self.menu.pending.is_none() => {
+                    self.title_drawn = true;
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("Horizon: loading screen frame failed: {e}"),
+            }
+        }
+        if !self.shown {
+            self.shown = true;
+            startup::mark("loading_screen.shown");
+            log::info!(
+                "Horizon: loading screen shown after {} ms",
+                self.started.elapsed().as_millis()
+            );
+        }
+    }
+    pub(super) fn finish(
+        &mut self,
+        mut loaded: Loaded,
+    ) -> Result<Option<Box<dyn GameApp<'static>>>> {
+        let handoff_at = Instant::now();
+        let mut options = self.options.take().ok_or("loading already finished")?;
+        options.resources = loaded.root.clone();
+        // StartupMenu owns world selection until it can hand it to Game.
+        options.world = None;
+        options.server = None;
+        let gui = self.gui.take().ok_or("missing menu bundle")?;
+        let window = self.window.clone().ok_or("window closed")?;
+        // Keep the loader's device and swap in the real textures in one step. The loading
+        // screen draws no frame after this, so the world renderer takes its atlas texture: a
+        // phone never holds two (#15608), and the menu doesn't wait for another one (#27765).
+        let mut previous = self.renderer.take();
+        let atlas = previous.as_mut().and_then(|renderer| {
+            renderer.release_surface();
+            renderer.hud.atlas_texture.take()
+        });
+        let atlas = atlas
+            .filter(|atlas| (atlas.width(), atlas.height()) == (gui.atlas.width, gui.atlas.height));
+        let textures = match loaded.renderer_upload.take() {
+            Some(upload) => upload.join(),
+            None => loaded.renderer_cpu.take(),
+        };
+        let prepared = textures
+            .unwrap_or_else(|| prepare_renderer_textures(&loaded.pack))
+            .with_atlas(atlas);
+        let renderer_at = Instant::now();
+        let api = self.settings.horizon.effective_api();
+        let display = previous
+            .as_ref()
+            .map(|r| r.display_reading())
+            .unwrap_or_default();
+        let build = |previous: Option<&Renderer>, prepared, api| {
+            build_renderer(
+                window.clone(),
+                options.offscreen,
+                &loaded.pack,
+                &gui,
+                previous,
+                prepared,
+                api,
+                self.settings.horizon.translucent_batching,
+                self.settings.vsync,
+                &self.settings.horizon,
+                shader_packs::picked_pack_shape(&self.settings),
+                display,
+                (
+                    self.settings.file.int("textureFiltering"),
+                    self.settings.file.int("maxAnisotropyBit"),
+                ),
+            )
+        };
+        let renderer = startup::time("renderer.world", || -> Result<Renderer> {
+            match build(previous.as_ref(), Some(prepared), api) {
+                // The loading screen's device was lost under it: start over on a new one.
+                Err(e) if previous.as_ref().is_some_and(Renderer::device_lost) => {
+                    log::warn!("Horizon: rebuilding the world renderer: {e}");
+                    let lost = previous.take().and_then(|old| old.graphics_api());
+                    let (preferred, fallback) =
+                        recovery_apis(self.device_recoveries, lost, api.with_env())?;
+                    self.device_recoveries += 1;
+                    recover_renderer_with_retry(
+                        preferred,
+                        fallback,
+                        &DEVICE_RECOVERY_RETRY_DELAYS,
+                        std::thread::sleep,
+                        Renderer::graphics_api,
+                        |api| build(None, None, api),
+                    )
+                }
+                built => built,
+            }
+        })?;
+        log::info!(
+            "Horizon: world renderer ready after {} ms",
+            self.started.elapsed().as_millis()
+        );
+        let renderer_ms = renderer_at.elapsed().as_millis();
+        // Audio is created on the main thread, after the core is ready.
+        let audio = if !options.execution_role.is_client() {
+            Audio::silent(&loaded.pack.source)
+        } else {
+            let source = &loaded.pack.source;
+            Audio::with_registry(
+                source,
+                loaded
+                    .sounds
+                    .take()
+                    .unwrap_or_else(|| horizon_client::sound_events::SoundRegistry::load(source)),
+                &self.settings.sound_device,
+                self.settings.directional_audio(),
+            )
+        };
+        // The menu read its language from the prepared root alone (`set_root`) and
+        // `load_resources` skips it on this path: read it again with the mods' layers, in the
+        // language picked in the menu.
+        horizon_client::lang::set(horizon_client::lang::Language::load(
+            &[&loaded.pack.source],
+            &horizon_client::lang::code(),
+        ));
+        let pack_error = loaded.pack_error.or_else(|| self.pack_error.take());
+        // The game borrows its shared resources for the process's lifetime,
+        // like the single copy an integrated server would share.
+        let res: &'static Arc<Resources> = Box::leak(Box::new(loaded.resources));
+        let game_at = Instant::now();
+        let game_step = startup::step("handoff.start_game");
+        let Some(mut game) = start_game(
+            res,
+            loaded.pack,
+            gui,
+            options,
+            pack_error,
+            audio,
+            self.vanilla_root.clone(),
+            self.started,
+            loaded.rest_loader,
+            Some(self.settings.clone()),
+            loaded.game_cpu,
+            std::mem::take(&mut loaded.client_applies),
+            loaded.entity_models,
+        )?
+        else {
+            return Ok(None);
+        };
+        drop(game_step);
+        let game_ms = game_at.elapsed().as_millis();
+        game.dynamic_textures
+            .set_max_side(renderer.max_texture_side());
+        game.renderer = Some(renderer);
+        game.apply_first_launch_preset();
+        game.resize_state = Some(game.resize_state_of(window.inner_size()));
+        game.window = Some(window);
+        game.world_renderer_ready = true;
+        game.fullscreen = self.fullscreen;
+        game.panorama_rotation = self.panorama_rotation;
+        self.menu.handoff(&mut game);
+        if game.title.is_some() && game.options.benchmark.is_none() && !game.options.offscreen {
+            super::graphics_tuning::ready_at_title(&self.vanilla_root, &game.settings);
+        }
+        game.apply_settings();
+        game.previous = Instant::now();
+        // Minecraft.onGameLoadFinished: a start that made it this far is clean.
+        game.settings.file.set(
+            "startedCleanly",
+            horizon_client::options_file::V::Bool(true),
+        );
+        game.settings.save(&Game::options_path());
+        log::info!(
+            "Horizon: startup handoff {} ms (renderer {} ms, start_game {} ms)",
+            handoff_at.elapsed().as_millis(),
+            renderer_ms,
+            game_ms
+        );
+        Ok(Some(app_hook::app_for(game)))
+    }
+}
+
+/// The application: the loading screen until the resources are ready, then
+/// the game itself, on the same event loop and window.
+pub(super) enum App {
+    Loading(Box<Loading>),
+    Ready(Box<dyn GameApp<'static>>),
+}
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            App::Loading(loading) => loading.resumed(event_loop),
+            App::Ready(game) => game.resumed(event_loop),
+        }
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match self {
+            App::Loading(loading) => loading.window_event(event_loop, id, event),
+            App::Ready(game) => game.window_event(event_loop, id, event),
+        }
+    }
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        if let App::Ready(game) = self {
+            game.device_event(event_loop, id, event);
+        }
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        enum Step {
+            Waiting,
+            Ready(Box<dyn GameApp<'static>>),
+            Done,
+            Failed(Box<dyn std::error::Error>),
+        }
+        let step = match self {
+            App::Ready(game) => {
+                game.about_to_wait(event_loop);
+                return;
+            }
+            App::Loading(loading) => {
+                loading.about_to_wait(event_loop);
+                if loading.error.is_some() {
+                    event_loop.exit();
+                    return;
+                }
+                match if loading.menu.reload_packs
+                    || !loading.ready_for_handoff()
+                    || !loading.world_resources_done()
+                {
+                    None
+                } else {
+                    loading.loaded.take()
+                } {
+                    None => Step::Waiting,
+                    Some(Err(e)) => Step::Failed(e.into()),
+                    Some(Ok(loaded)) => match loading.finish(loaded) {
+                        Ok(Some(game)) => Step::Ready(game),
+                        Ok(None) => Step::Done,
+                        Err(e) => Step::Failed(e),
+                    },
+                }
+            }
+        };
+        match step {
+            Step::Waiting => {}
+            Step::Ready(game) => *self = App::Ready(game),
+            Step::Done => event_loop.exit(),
+            Step::Failed(e) => {
+                if let App::Loading(loading) = self {
+                    loading.error = Some(e);
+                }
+                event_loop.exit();
+            }
+        }
+    }
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if let App::Ready(game) = self {
+            game.exiting(event_loop);
+        }
+    }
+}
+
+/// Every launch reads the prepared game files (`horizon-prepare`'s output, whose
+/// manifest is `horizon-resources.json`): without them, say where they were
+/// looked for and how to get them, before a window or a loader starts. `get` is
+/// the page a hook sends the player to (`horizon_hooks::engine::get_the_game`).
+pub(super) fn missing_resources(
+    root: &std::path::Path,
+    get: Option<horizon_hooks::GetTheGame>,
+) -> Option<String> {
+    let shown = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    if !root.join("horizon-resources.json").is_file() {
+        let launcher = get.map_or(String::new(), |get| {
+            format!(
+                "Horizon is started from its launcher: download it at {} (Download). It needs \
+                 your own Minecraft: Java Edition; the launcher signs you in and prepares the \
+                 game files.\nDevelopers: ",
+                get.address
+            )
+        });
+        return Some(format!(
+            "Horizon's prepared game files are missing: no horizon-resources.json in {}\n\
+             {launcher}horizon-prepare --prepare, or pass --resources <folder>",
+            shown.display(),
+        ));
+    }
+    damaged_prepared(root).map(|problem| {
+        format!(
+            "Horizon's prepared game files are damaged: {problem} in {}\n\
+             Prepare them again with the launcher, or: horizon-prepare --prepare",
+            shown.display()
+        )
+    })
+}
+
+/// Which top-level prepared file a killed preparation or an interrupted copy
+/// left unusable. The loader parses these before it can start; naming one
+/// beats serde's bare "expected value at line 1 column 1".
+pub(super) fn damaged_prepared(root: &std::path::Path) -> Option<String> {
+    let manifest = root.join("horizon-resources.json");
+    let bytes = std::fs::read(&manifest).ok()?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Some("horizon-resources.json is empty".into());
+    }
+    if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+        return Some("horizon-resources.json is not valid JSON".into());
+    }
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(std::ffi::OsStr::new("json")) {
+            continue;
+        }
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 0) {
+            return Some(format!("{} is empty", entry.file_name().to_string_lossy()));
+        }
+    }
+    None
+}
+
+/// `Minecraft.<init>`: `startedCleanly` left false means the previous start
+/// died before `onGameLoadFinished`. Vanilla then leaves fullscreen
+/// ("resetting fullscreen mode") so a start that died on the display mode can
+/// come back; the resource packs are rolled back only when their load fails
+/// (`rollbackResourcePacks`), not here. True when the last start was unclean.
+pub(super) fn unclean_start_recovery(settings: &mut Settings) -> bool {
+    // Vanilla's field defaults true: only an explicit `false` is an unclean
+    // start; an options file that never had the key is not one.
+    let unclean = matches!(
+        settings.file.get("startedCleanly"),
+        Some(horizon_client::options_file::V::Bool(false))
+    );
+    if unclean {
+        settings.fullscreen = false;
+        settings.file.fullscreen_resolution = None;
+        settings.horizon.msaa4x = false;
+    }
+    unclean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_lost_again_while_loading_moves_to_the_next_api() {
+        use GraphicsApi::{Auto, Dx12, OpenGl, Vulkan};
+        let windows = |n, lost, picked| api_after_loss(n, Some(lost), picked, "windows");
+        assert_eq!(windows(0, Vulkan, Auto), Some(Vulkan));
+        assert_eq!(windows(1, Vulkan, Auto), Some(Dx12));
+        assert_eq!(windows(2, Dx12, Auto), Some(OpenGl));
+        assert_eq!(windows(3, OpenGl, Auto), None);
+        assert_eq!(api_after_loss(1, Some(Vulkan), Auto, "linux"), Some(OpenGl));
+        // The player's own pick is retried, never replaced.
+        assert_eq!(windows(0, Vulkan, Vulkan), Some(Vulkan));
+        assert_eq!(windows(1, Vulkan, Vulkan), None);
+        // Auto is no API a renderer can match, so the first one that opens is taken.
+        assert_eq!(recovery_apis(0, None, Auto).unwrap(), (None, Auto));
+        assert_eq!(
+            recovery_apis(0, Some(Vulkan), Auto).unwrap(),
+            (Some(Vulkan), Auto)
+        );
+        // The API that keeps losing its device is not the fallback.
+        let (preferred, fallback) = recovery_apis(1, Some(Vulkan), Auto).unwrap();
+        assert_eq!(preferred, Some(fallback));
+        assert_ne!(fallback, Vulkan);
+    }
+
+    #[test]
+    fn unclean_start_recovery_resets_msaa4x() {
+        let mut settings = Settings::default();
+        settings.horizon.msaa4x = true;
+        // Clean start leaves msaa4x untouched.
+        assert!(!unclean_start_recovery(&mut settings));
+        assert!(settings.horizon.msaa4x);
+
+        // Unclean start resets msaa4x to false.
+        settings.file.set(
+            "startedCleanly",
+            horizon_client::options_file::V::Bool(false),
+        );
+        assert!(unclean_start_recovery(&mut settings));
+        assert!(!settings.horizon.msaa4x);
+    }
+}

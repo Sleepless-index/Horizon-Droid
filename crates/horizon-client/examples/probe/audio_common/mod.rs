@@ -1,6 +1,5 @@
 //! Shared by the audio fixtures: a backend recording what an OpenAL source
 //! would hold, and the per-step dump the Java oracles print.
-#![allow(dead_code)]
 use horizon_client::sound_engine::{Backend, ChannelId, InstanceId, PlayResult, SoundEngine};
 use horizon_client::sound_events::Sound;
 use std::collections::HashMap;
@@ -161,7 +160,7 @@ pub fn flush(engine: &mut SoundEngine, out: &mut impl Write) {
     let [used, streaming] = engine.used_channels();
     writeln!(
         out,
-        "  Sounds: {used}/{} + {streaming}/{}",
+        "  {used}/{} static + {streaming}/{} streaming",
         engine.limits[0], engine.limits[1]
     )
     .expect("write");

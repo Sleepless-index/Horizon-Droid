@@ -5,7 +5,7 @@
 
 use crate::api::Shared;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
-use serde::{Deserialize, Serialize};
+use horizon_server_launch::config::Discord;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -20,59 +20,11 @@ const BATCH: Duration = Duration::from_secs(2);
 const GAP: Duration = Duration::from_secs(2);
 /// Lines in one picture; more in a burst are counted and skipped.
 const MAX_LINES: usize = 20;
-const EVENTS: [&str; 5] = ["chat", "join", "leave", "death", "kick"];
 /// Zero-width joiner: after an `@` or a `<`, Discord no longer reads a mention.
 const ZWJ: char = '\u{200D}';
 
-/// The `[discord]` table of server.toml.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Settings {
-    pub enabled: bool,
-    pub webhook: String,
-    pub events: Vec<String>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            webhook: String::new(),
-            events: ["chat", "join", "leave", "death"].map(String::from).into(),
-        }
-    }
-}
-
-impl Settings {
-    pub fn check(&self) -> Result<(), String> {
-        let hook = self.webhook.trim();
-        let discord = [
-            "discord.com",
-            "discordapp.com",
-            "ptb.discord.com",
-            "canary.discord.com",
-        ];
-        if !hook.is_empty()
-            && !discord.iter().any(|host| {
-                hook.strip_prefix("https://")
-                    .and_then(|h| h.strip_prefix(host))
-                    .is_some_and(|path| path.starts_with("/api/webhooks/"))
-            })
-        {
-            return Err("discord.webhook must be a Discord webhook URL (https://discord.com/api/webhooks/...)".into());
-        }
-        match self.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
-            Some(e) => Err(format!(
-                "discord.events has \"{e}\": use {}",
-                EVENTS.join(", ")
-            )),
-            None => Ok(()),
-        }
-    }
-}
-
 /// Starts the forwarder when `[discord]` has a webhook and is enabled.
-pub fn start(shared: Arc<Shared>, settings: Settings) {
+pub fn start(shared: Arc<Shared>, settings: Discord) {
     if !settings.enabled || settings.webhook.trim().is_empty() {
         return;
     }
@@ -81,7 +33,7 @@ pub fn start(shared: Arc<Shared>, settings: Settings) {
         .spawn(move || forward(&shared, &settings));
 }
 
-fn forward(shared: &Shared, settings: &Settings) {
+fn forward(shared: &Shared, settings: &Discord) {
     let wanted = |kind: &str| settings.events.iter().any(|e| e == kind);
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
@@ -159,6 +111,7 @@ struct Run {
 const WHITE: u32 = 0xFFFFFF;
 const YELLOW: u32 = 0xFFFF55;
 const GRAY: u32 = 0xAAAAAA;
+const GOLD: u32 = 0xFFAA00;
 /// ChatFormatting's colours, by their code `0`-`f`.
 const PALETTE: [u32; 16] = [
     0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA, 0x555555,
@@ -176,6 +129,8 @@ impl Line {
             "join" => vec![Run::plain(&format!("{name} joined the game"), YELLOW)],
             "leave" => vec![Run::plain(&format!("{name} left the game"), YELLOW)],
             "kick" => vec![Run::plain(&format!("{name} was kicked"), YELLOW)],
+            // A line a native server mod posts (`native_server_event`), drawn like a broadcast.
+            "announce" => legacy(text("message"), GOLD),
             // The game writes this message itself: should a nickname stand for the player there, the real name
             // follows it. Lines say who someone is only by `name` (their account), never by a nickname.
             "death" if !text("message").contains(name.as_str()) => {
@@ -379,6 +334,8 @@ fn retry_after(response: ureq::Response) -> Duration {
 fn secs(value: Option<&str>) -> Duration {
     let s = value
         .and_then(|v| v.trim().parse::<f64>().ok())
+        // "NaN" parses, stays NaN through clamp, and from_secs_f64 panics on it.
+        .filter(|s| s.is_finite())
         .unwrap_or(2.0);
     Duration::from_secs_f64(s.clamp(0.0, 60.0))
 }
@@ -510,6 +467,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_nan_rate_limit_waits_the_default() {
+        assert_eq!(secs(Some("NaN")), Duration::from_secs(2));
+        assert_eq!(secs(Some("inf")), Duration::from_secs(2));
+        assert_eq!(secs(Some("1.5")), Duration::from_secs_f64(1.5));
+    }
+
+    #[test]
     fn nothing_posted_can_ping() {
         for (input, banned) in [
             ("@everyone look", "@everyone"),
@@ -537,6 +501,25 @@ mod tests {
             assert!(p.contains(r#""allowed_mentions":{"parse":[]}"#), "{p}");
             assert!(!p.contains("@everyone") && p.contains("Kim0"), "{p}");
         }
+    }
+
+    #[test]
+    fn an_announcement_is_its_message_in_gold_and_cannot_ping() {
+        let line = Line::from_event(
+            &json!({"type": "announce", "name": "", "message": "Jackpot! @everyone"}),
+        )
+        .unwrap();
+        assert_eq!(line.plain(), "Jackpot! @everyone");
+        assert!(line.runs.iter().all(|r| r.color == GOLD));
+        assert!(!defuse(&line.plain(), false).contains("@everyone"));
+        assert!(
+            Discord {
+                events: vec!["announce".into()],
+                ..Discord::default()
+            }
+            .check()
+            .is_ok()
+        );
     }
 
     #[test]
@@ -581,14 +564,6 @@ mod tests {
             death("Bob fell from a high place"),
             "Bob fell from a high place (Kim0)"
         );
-        // A message the server's chat filter held back never reaches Discord, whatever the settings say.
-        let filtered = json!({"type": "chat_filtered", "name": "Kim0", "message": "x"});
-        assert!(Line::from_event(&filtered).is_none());
-        let asked = Settings {
-            events: vec!["chat_filtered".into()],
-            ..Settings::default()
-        };
-        assert!(asked.check().is_err());
     }
 
     #[test]
@@ -634,9 +609,9 @@ mod tests {
     #[test]
     fn only_discord_webhooks() {
         let with = |hook: &str| {
-            Settings {
+            Discord {
                 webhook: hook.into(),
-                ..Settings::default()
+                ..Discord::default()
             }
             .check()
         };
@@ -645,9 +620,9 @@ mod tests {
         assert!(with("http://discord.com/api/webhooks/1/abc").is_err());
         assert!(with("https://discord.com.evil.example/api/webhooks/1").is_err());
         assert!(with("https://example.com/api/webhooks/1").is_err());
-        let bad = Settings {
+        let bad = Discord {
             events: vec!["log".into()],
-            ..Settings::default()
+            ..Discord::default()
         };
         assert!(bad.check().is_err());
     }

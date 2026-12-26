@@ -9,7 +9,9 @@ holds the key that encrypts the game between them.
 It is built on Open to LAN: the integrated server (`crates/horizon-client/src/lan`) listens on a local
 TCP port and speaks the vanilla protocol. Play with friends puts an encrypted tunnel in front of that
 port. Neither the integrated server nor the guest's client changes: the tunnel carries exactly the
-bytes vanilla's protocol would send, between a loopback port on each side.
+bytes vanilla's protocol would send, between a loopback port on each side. On the guest's side the
+client first sends a one-time 16-byte token the tunnel handed it, so no other process on the computer
+that finds the port takes the session.
 
 ```
  guest's game                                                              host's game
@@ -24,7 +26,7 @@ bytes vanilla's protocol would send, between a loopback port on each side.
 ## How it works
 
 **Hosting.** The pause menu's Friends button (vanilla's icon, beside Player Reporting) opens **Play
-with Friends** (`friends_screen.rs`); its **Start Sharing** opens the world to LAN if it isn't (Open to
+with Friends** (`game/network/friends/screen.rs`); its **Start Sharing** opens the world to LAN if it isn't (Open to
 LAN's defaults), then the host's game, on its own:
 
 1. listens on its **direct port**, TCP 25580 by default (the same port every time, so a port forwarded
@@ -46,6 +48,16 @@ LAN's defaults), then the host's game, on its own:
 **Joining.** The guest's game dials every endpoint in the code at once. The first that answers as a
 Horizon host gets the handshake, the others are dropped. On the same LAN, over a VPN, with IPv6, with a
 router that opened the port, or with a forwarded port, that's it: no server took part.
+
+**In the code.** The engine knows only the address form `friend:<code>` and a hook, `Hooks::tunnel`
+(`horizon_hooks::tunnel`, `horizon_platform::hooks::tunnel` for the Horizon layer): the resolver a hook offers
+reads codes and opens the tunnel, which the join (`net.rs`) then reaches on a loopback port like any server.
+horizon-friends' `game` side offers it, and the official executable (`horizon-official`) registers it;
+horizon-client's own executable has none, so there a `friend:` address is refused and the title screen's
+Friends icon, which opens Join a Friend, is inactive (`net::joins_friends`). Hosting needs no hook: the
+host end connects to the world's LAN port over loopback, so tunnelled guests are LAN guests. It still lives in
+horizon-client (`game/network/friends.rs`, `game/network/friends/screen.rs`, the `friends` feature, which comes with
+`horizon-extras`) until the pause menu and `horizon-ctl` offer entries to crates above the engine.
 
 **Codes.** Crockford base32 (`0-9 A-Z` without `I L O U`; input ignores case, spaces and dashes and reads
 `O` as `0`, `I`/`L` as `1`) in groups of five, with a 16-bit checksum so a typo is caught before
@@ -97,15 +109,14 @@ run at once there, and each must finish within 10 seconds however slowly its byt
 - **A relay** (only if one is configured) sees the IP addresses of the host and the guests, the short
   code's first half, when sessions start and end and the size of encrypted frames. It can't see the
   secret, the key or the game (names, chat, the world). It logs counts every five minutes, nothing else.
-- **Horizon** runs no service for it. The game's anonymous "I'm playing" ping says only whether a
-  LAN or friends world is open, never its address, code or name ([telemetry.md](telemetry.md)).
+- **Horizon** runs no service for it, and the game sends nothing about it ([telemetry.md](telemetry.md)).
 
 ## Identity
 
 Like LAN, and like vanilla's `IntegratedServer`: a host signed in with a Microsoft account runs the world
 in online mode, so each guest signs in through Mojang's session servers and arrives with their own
-UUID, skin and cape. A host playing under an offline name runs it in offline mode, where a guest joins
-with the name their game uses. Either way the host's own profile is reserved. Every tunnelled guest
+UUID, skin and cape. A host playing without a session (the services couldn't be reached at Play) runs it in
+offline mode, where a guest joins with the name their game uses. Either way the host's own profile is reserved. Every tunnelled guest
 reaches the integrated server from `127.0.0.1`.
 
 ## Relays (optional)
@@ -154,41 +165,73 @@ shows the address the relay sees for you: behind a proxy that hides client addre
 platforms' TCP proxies), set `RELAY_PER_ADDRESS_LIMITS=0`. Run **one** instance per address: codes live
 in its memory.
 
-Settings, all optional:
+Settings, all optional (an empty variable counts as unset; one that is set and does not parse, such as
+`RELAY_PER_ADDRESS_LIMITS=false` (a flag is a number, `0` for off), stops the relay at start with a
+message that names it):
 
 | Variable | Default | |
 | --- | --- | --- |
 | `PORT` | 7000 | the TCP port (also answers `GET /health` and `GET /whoami`) |
 | `RELAY_BIND` | all addresses | listen on one address only (e.g. a tailnet address) |
 | `RELAY_MAX_HOSTS` | 1000 | short codes at once |
+| `RELAY_MAX_HOSTS_PER_ADDRESS` | 4 | short codes one client address holds at once (IPv6 by /64; a /48 holds 4 times as many); with `RELAY_PER_ADDRESS_LIMITS` |
+| `RELAY_MAX_OPEN_PER_ADDRESS` | 64 | connections of any kind one client address holds open at once (IPv6 by /64; a /48 holds 4 times as many); past it a connection is closed at once; with `RELAY_PER_ADDRESS_LIMITS` |
+| `RELAY_MAX_BRIDGES_PER_ADDRESS` | 32 | relayed streams one client address is an end of at once, as guest or as host (IPv6 by /64; a /48 holds 4 times as many); past it a guest is told the relay is full; with `RELAY_PER_ADDRESS_LIMITS` |
 | `RELAY_MAX_BRIDGES` | 200 | relayed streams at once |
 | `RELAY_MAX_PENDING_PER_HOST` | 8 | guests joining one host at the same time |
 | `RELAY_MAX_CONNECTIONS` | 4096 | connections open at once, of every kind (more are closed unanswered) |
 | `RELAY_SESSION_KBPS` | 1024 | KiB/s each way per relayed stream |
 | `RELAY_TOTAL_MBPS` | 100 | Mbit/s for everything relayed |
-| `RELAY_GLOBAL_UNKNOWN_PER_MIN` | 120 | unknown short codes a minute, all clients together |
+| `RELAY_GLOBAL_UNKNOWN_PER_MIN` | 120 | unknown short codes a minute, all clients together; the site budget below is checked first |
+| `RELAY_NAMEPLATE_UNKNOWN_PER_MIN` | 5 | unknown short codes a minute for one short code, from every client together, checked before the lookup so one address set cannot spend the global budget on a single short code. Only joins whose short code is unknown count; a wrong secret for a code that exists is the host's limit, five and then it retires the code |
+| `RELAY_NAMEPLATE_UNKNOWN_BURST` | 10 | burst allowed for one unknown short code across all clients |
 | `RELAY_PER_ADDRESS_LIMITS` | 1 | per-address rate limits (see below) |
 | `RELAY_PROXY_PROTOCOL` | 0 | read the client address from a PROXY protocol v1 line |
+| `RELAY_PROXY_FROM` | none | with `RELAY_PROXY_PROTOCOL=1`, required: the load balancers' addresses or CIDR ranges (`10.0.0.0/8,fd00::/8`). Connections from anywhere else are closed unanswered; the relay refuses to start with the protocol on and this empty |
 
-Fixed limits: per client address (IPv6 by /64), 6 host registrations a minute (burst 3), 12 joins a
-minute (burst 6), 5 unknown short codes in 10 minutes block joins for 10 minutes; a relayed stream idle
-for 120 s is closed (the game's keep-alive sends every 15 s); the first line must be complete within 10 s;
-hosts answer pings within 60 s; five wrong secrets on a short code and the host retires it for a new one.
+#### Fixed limits
+
+With `RELAY_PER_ADDRESS_LIMITS` enabled, an address is one IPv4 address or an IPv6 /64.
+A site is an IPv4 /24 or an IPv6 /48. The site budget is shared across its addresses.
+
+| Rate limit | Per minute | Burst |
+| --- | ---: | ---: |
+| Host registrations per address | 6 | 3 |
+| Host registrations per site | 30 | 10 |
+| Joins per address | 12 | 6 |
+| Unknown short codes per site | 24 | 6 |
+
+| Limit | Value | What happens |
+| --- | --- | --- |
+| Unknown short codes per address | 5 | Reaching this count within the window blocks joins from that address when per-address limits are enabled. |
+| Unknown code window | 10 min | Only attempts in this window count. |
+| Join block | 10 min | Joins from the blocked address are refused for this long. |
+| Stream idle timeout | 120 s | The relay closes the stream. The game's keep-alive runs every 15 s. |
+| First line timeout | 10 s | The first line must be complete by this deadline. |
+| Ping interval | 20 s | The relay pings each host. |
+| Host timeout | 60 s | The relay disconnects a silent host. |
+| Ended code retention | 15 min | The relay remembers the code after its host leaves. |
+
+Five wrong secrets on a short code and the host retires it for a new one,
+waiting 1 s before registering again, then twice as long for each code it retires (at most 5 minutes);
+after 50 wrong secrets in one sharing session it leaves the relay (the full code still works directly).
+A relayed key exchange that ends without the guest's confirmation counts as a wrong secret, and only as
+many run at once as wrong secrets are left, so a relay gets at most 50 guesses at 20-bit secrets.
 
 ### The relay protocol
 
-One TCP port. The first line of each connection is a JSON object (at most 4 KiB, within 10 seconds); a
+One TCP port. The first line of each connection is a JSON object (at most 4 KiB, within the [first line timeout](#fixed-limits)); a
 connection starting with `GET ` gets an HTTP answer instead.
 
 | From | Line | Meaning |
 | --- | --- | --- |
-| host | `{"op":"host","v":1,"protocol":P,"game":"26.3"}` | register; answer `{"op":"registered","nameplate":"K7QM","token":T,"observed":"ip:port"}` |
-| guest | `{"op":"join","v":1,"nameplate":"K7QM","protocol":P,"game":"26.3"}` | resolve; the relay announces the session to the host and waits for its attach, then answers `{"op":"bridged","session":S,"observed":…}` or `{"op":"error","code":…}` |
+| host | `{"op":"host","v":1,"protocol":P,"game":"26.4.1"}` | register; answer `{"op":"registered","nameplate":"K7QM","token":T,"observed":"ip:port"}` |
+| guest | `{"op":"join","v":1,"nameplate":"K7QM","protocol":P,"game":"26.4.1"}` | resolve; the relay announces the session to the host and waits for its attach, then answers `{"op":"bridged","session":S,"observed":…}` or `{"op":"error","code":…}` |
 | relay → host | `{"op":"join","session":S}` | open a new connection and attach |
 | host | `{"op":"attach","v":1,"session":S,"token":T}` | paired with the guest; both get `bridged`, then raw bytes |
-| relay ↔ host | `{"op":"ping"}` / `{"op":"pong"}` | every 20 s |
+| relay ↔ host | `{"op":"ping"}` / `{"op":"pong"}` | see [ping interval and host timeout](#fixed-limits) |
 
-Errors: `unknown_code`, `ended` (kept 15 minutes after a host leaves), `version_mismatch` (with the
+Errors: `unknown_code`, `ended` (see [ended code retention](#fixed-limits)), `version_mismatch` (with the
 host's version), `host_unreachable`, `full`, `rate_limited`, `bad_request`.
 
 ## Troubleshooting
@@ -216,7 +259,7 @@ host's version), `host_unreachable`, `full`, `rate_limited`, `bad_request`.
   leases (725), taken ports (718), `DeletePortMapping`), the verdicts and endpoint order, gateway
   parsing for Linux, macOS and Windows, the key exchange and frames (wrong secret, tampering), the direct
   race.
-- `crates/horizon-relay/tests/tunnel.rs`: the code alone with no server (1 MiB, two guests at once); a
+- `crates/horizon-relay/tests/it/tunnel.rs`: the code alone with no server (1 MiB, two guests at once); a
   self-hosted relay with the short code (relayed, then its direct race); dead endpoints falling back to
   the relay named in the code; wrong secrets (full and short codes, the short code retired after five);
   unknown and ended codes, version mismatch, rate limits, bandwidth caps, `/health`.

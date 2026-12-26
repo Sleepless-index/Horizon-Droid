@@ -147,15 +147,24 @@ Geist (400, 500, 600) and Geist Mono (400), bundled under the SIL Open Font Lice
   sunset) behind the hero. Light and dark follow the system, with a toggle. A giant wordmark in
   pixels sits in the footer.
 - **Game**: vanilla's screens. The on-screen keyboard is a rounded plate of keys in the page
-  colour, the focused key in the accent.
+  colour, the focused key in the accent. Horizon's graphics, controller, Extras and Shaders
+  settings screens take the Blocks palette below in a lighter form (`graphics_style.rs`, through
+  the shared `settings_shell.rs`); with no style given, they draw on vanilla's own surfaces
+  ([docs/ui-kit.md](ui-kit.md#its-look)).
 
 ## Blocks
 
-A blocky, Minecraft-like look in Horizon's purple, for the website and the redesigned launcher:
+A blocky, Minecraft-like look in Horizon's purple, for the website, the redesigned launcher and
+the game's graphics, controller, Extras and Shaders settings screens:
 Minecraft's inventory rather than a document. Its colours are `horizon_theme::Blocks`
 (`BLOCKS_LIGHT`, `BLOCKS_DARK`), which `tokens.css` carries under the same names as before plus
 `--panel`, `--raised`, `--button`, `--well`, `--bevel`, `--lip`, `--outline` and the `--face`
-of the main action. The game's menus keep `LIGHT` and `DARK`.
+of the main action. The game's other menus keep `LIGHT` and `DARK`.
+
+In the game these settings screens draw the Blocks palette in GUI pixels, lighter than the
+website's blocks so the world stays in view: square panels of the page colour, see-through, with a
+1 px edge and no bevel or lip, flat controls, the violet face on Done, and vanilla's font rather
+than Pixelify. Hover and focus are vanilla's white edge.
 
 - **Pixel type for what names and what you act on.** Headings, navigation, buttons and the
   wordmark use Pixelify Sans (OFL; Medium, SemiBold, Bold); paragraphs and numbers stay in Geist
@@ -169,23 +178,19 @@ of the main action. The game's menus keep `LIGHT` and `DARK`.
 - **Inventory tabs** switch the kinds in Mods: the open tab joins the panel under it.
 - **Slots** hold pictures: a mod's or pack's own icon and gallery images from its source,
   downloaded when first shown and kept on disk (`launcher/src/browser/images.rs`); the launcher
-  ships no third-party pictures. The Horizon instance shows a grass block drawn from the player's
-  own prepared Minecraft textures. Sources are named in text ("from Modrinth"): Modrinth's logo is
+  ships no third-party pictures. Plain Minecraft shows Horizon's own grass block
+  (`tools/launcher_grass_block.py`), Horizon the brand icon (`docs/media/brand/icon.svg`). Sources are named in text ("from Modrinth"): Modrinth's logo is
   all rights reserved, so it is not shown.
 - **Partner banner**: the one exception to shipping no third-party pictures. Sculk, a server host,
   sponsors Horizon: its banner (`launcher/assets/sculk-banner.webp`, `launcher/src/partner.rs`) sits
   under a muted mono "Partner" label at the end of the Servers page and opens Sculk's page in the
-  browser. The sidebar of the other pages shows a card made for its width instead: Sculk's characters
-  and logo cropped from the same banner, and the text drawn by the launcher in its language, so it
-  stays readable; it keeps Sculk's dark card, cyan and rounded corners in both themes, as an ad does,
-  and turns compact (characters beside the text) when the window is too short. After three minutes
-  on screen, over every start and on any page, a "Hide" appears beside the label of the card and of
-  the Servers banner alike; either one hides both for good (`Settings::partner_hidden`). The website shows the
-  banner the same way on Home and the hosting docs, as a `rel="sponsored"` link.
+  browser. After three minutes, over every start, a "Hide" appears beside the banner's label and
+  hides it for good (`Settings::partner_hidden`). The website shows the banner the same way on Home
+  and the hosting docs, as a `rel="sponsored"` link.
 - **Pixel art drawn in code.** The stone behind the pages is close shades of the page colour
   (`TILE_SHADES`), never Minecraft's stone; the landscape is a banded sky, a sun cut in slices like
   the mark, hills and square trees (a sunset in dark, a dawn in light). The launcher bakes them in
-  `launcher/src/art.rs` at the window's scale so each texel covers whole device pixels; the website
+  `launcher/scenery/src/art.rs` at the window's scale so each texel covers whole device pixels; the website
   draws them in its `scripts/art.mjs`.
 - **Icons**: Pixelarticons (MIT), 24 unit pixel SVGs in `crates/horizon-theme/icons/pixel/`, tinted
   with the text colour.
@@ -243,7 +248,7 @@ Light); `tokens.css` carries them as `--night-*`. The game's menus don't use it.
 
 - **Motion that means something**: the sky drifts slowly and stops when the window is hidden or
   unfocused; the interface moves only to show cause and effect (a row arrives where it was added,
-  progress fills). Reduced motion: nothing moves. The launcher's sky (`launcher/src/sky.rs`) moves
+  progress fills). Reduced motion: nothing moves. The launcher's sky (`launcher/scenery/src/sky.rs`) moves
   in whole texels on a half-second beat, so it asks for two frames a second at most;
   `HORIZON_LAUNCHER_MOTION=off` stills it, `always` keeps it moving unfocused (for recordings).
 - **Copy says what happens** ("Downloads 26.3 and Java 21, about 600 MB"), never praises.
@@ -295,9 +300,56 @@ Light); `tokens.css` carries them as `--night-*`. The game's menus don't use it.
   code for screenshots).
 - **New instance** (`launcher/src/new_instance.rs`): an opaque plate over the dimmed launcher,
   tabs for the kind (Horizon, Vanilla, Modded). A Java kind lists Mojang's versions (search,
-  Snapshots, Old; the newest release chosen), Modded adds the loader (Fabric or Quilt, at its newest
+  Snapshots, Old; the newest release chosen), Modded adds the loader (Fabric, Quilt, Forge or NeoForge, with its logo, at its newest
   stable version), and the name follows the choice ("Fabric 1.21.4") until the player types one.
   Create is the main action.
+
+## Glass
+
+The launcher's next look, designed by Anthony S. (dezer-x) as a web mockup: playhorizon.dev/launcher,
+source in horizon-site `app/launcher/` and `components/launcher/`. The launcher ports it one to one,
+screen by screen, replacing Night where they differ; the mockup is the reference for every size,
+colour, state and motion. Its tokens are `horizon_theme::glass`; `tokens.css` carries the colours
+as `--glass-*`.
+
+- **The scene is the background**: a pixel sunset over three ridges with trees, clouds, stars, a
+  meteor now and then and fireflies (`launcher/scenery/src/scene.rs`), a port of the website's
+  `HorizonScene` with its seeds and sums, so a window shows the picture the mockup shows at the
+  same size. It eases with the pointer and stops 10 s after the window loses focus;
+  `HORIZON_LAUNCHER_MOTION` works as for Night. Dark appearance only so far; Light keeps the dawn.
+- **Frosted plates, round corners, no borders.** A plate is the scene behind it blurred 24 px and
+  saturated 140 %, under white at 6 % and the accent's dark violet (`base`) at 22 %. Menus and
+  popovers take the same glass with a shadow (the mockup's darker `hzl-float` read as another
+  material beside the cards); toasts keep it. Corners (`glass::radius`): dialogs 28, panels 20,
+  menus 16, the Play group 14, rows and chips 12, buttons and tabs 10. No pixel steps, no strokes.
+- **Motion as the website plays it** (`launcher/src/motion.rs`): hovers ease over `quick`'s
+  150 ms curve, toasts and a new page arrive as `hzl-pop` (a fade and a 6 px rise over 200 ms,
+  `cubic-bezier(0.2, 0.7, 0.2, 1)`), a switch's knob slides for 200 ms, a mouse wheel's notch
+  glides over `move` (trackpads scroll as they are; Performance mode jumps). Menus open at once.
+  Under reduced motion each is drawn where it ends.
+- **Light**: plates are white at 84 % over the dawn sky washed with white (55 %), so the page
+  reads white; icons and text on the accent keep `on-accent`.
+- **One accent, mixed like the mockup.** `accent` (`#6b4bff`) fills the main action;
+  `accent-soft` (half accent, half white in OKLab) draws progress, ticks, links and the focus ring;
+  text on the accent turns dark when a player's accent is light. `Glass::new` does the mockup's
+  `color-mix` sums, so a player's own accent comes out as the website's would.
+- **White text at a few opacities** (`glass::ink`: 100, 80, 70, 60, 50, 45, 40 %) and white fills
+  for states (`glass::fill`: hover 5 %, field 7 %, button 8 %, selected 10 %, active 12 %).
+  Live `#4ade80`, busy `#f2c46b`, destructive `#ff8a8a`.
+- **Type**: Geist for everything; Bricolage Grotesque SemiBold for page, instance and dialog names,
+  at the optical size a browser picks for them: `Bricolage Grotesque Display` (56) and
+  `Bricolage Grotesque Heading` (28), cut by `tools/bake_bricolage.py`.
+- **OpenType features**: Apply `glass_ui::tabular` (OpenType `tnum` in GPUI) or
+  `font-variant-numeric: tabular-nums` (CSS) to live numbers — percentages, timers, download
+  counts and telemetry — so adjacent words and progress bars stay still as digits change, without
+  switching to monospace when a font lacks `tnum`. Theme and font authors can check custom UI
+  fonts in `HORIZON_LAUNCHER_PAGE=specimen` to see whether digits stay aligned, and use GPUI's
+  `.font_features(...)` for other OpenType features (`case`, `liga`, `frac`) in bundled TrueType
+  fonts.
+- **Proxy field** (Settings → Network): the address uses the full padded width of the
+  field and scrolls horizontally to keep the caret visible.
+- **Icons**: Hugeicons' free set (MIT), the ones the mockup uses, stroked 1.6 in the text colour
+  (`crates/horizon-theme/icons/glass/`, served as `icons/glass/<name>.svg`).
 
 ## The mark
 

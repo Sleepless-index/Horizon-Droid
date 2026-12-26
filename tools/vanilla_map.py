@@ -23,12 +23,20 @@ import re
 import subprocess
 import sys
 
+if __package__:
+    from .parity_harness_settings import harness_settings
+else:
+    from parity_harness_settings import harness_settings
+
 ROOT = Path(__file__).resolve().parents[1]
 ORACLES = "mods/horizon/src/test/java/dev/horizonlab/parity"
 COMMENT_NAME = re.compile(r"\b([A-Z][A-Za-z0-9]*)(?:(?:\.|::|#)([A-Za-z][A-Za-z0-9]*))?")
 JAVA_IMPORT = re.compile(r"\bimport\s+(static\s+)?((?:net\.minecraft|com\.mojang)\.[\w.]+?)(\.\*)?\s*;")
 JAVA_QUALIFIED = re.compile(r"\b((?:net\.minecraft|com\.mojang)(?:\.[a-z][a-z0-9_]*)+(?:\.[A-Z]\w*)+)")
 RUST_USE = re.compile(r"\b(horizon_[a-z_]+|crate)((?:::[a-z_][a-z0-9_]*)+)")
+# Comment markers and literal openers, in the order a Rust line is scanned. Group 1 is a raw string's `#` run.
+COMMENT_TOKEN = re.compile(r'(?<![\w])[bc]?r(#*)"|//|/\*|"|\'')
+STRING_REST = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
 
 
 def humps(name):
@@ -76,8 +84,34 @@ class Names:
 
 
 def comment_text(line):
-    at = line.find("//")
-    return line[at:] if at >= 0 else ""
+    """The `//` comment of a Rust line, ignoring markers inside string, raw-string and char literals."""
+    i, end = 0, len(line)
+    while token := COMMENT_TOKEN.search(line, i):
+        start, pos, hashes = token.start(), token.end(), token.group(1)
+        if hashes is not None:  # r"...", r#"..."#, br#"..."# — skip to its closing quote and hashes
+            close = line.find('"' + hashes, pos)
+            i = end if close < 0 else close + 1 + len(hashes)
+            continue
+        kind = token.group()
+        if kind == "//":
+            return line[start:]
+        if kind == "/*":
+            close = line.find("*/", pos)
+            i = end if close < 0 else close + 2
+            continue
+        if kind == '"':
+            rest = STRING_REST.match(line, pos)
+            i = rest.end() if rest else end
+            continue
+        # A char literal ('x', '\'', '\u{7b}') is skipped; a lifetime or label ('a) is code.
+        if line.startswith("\\", pos):
+            close = line.find("'", pos + 2)
+            i = end if close < 0 else close + 1
+        elif line.startswith("'", pos + 1):
+            i = pos + 2
+        else:
+            i = pos
+    return ""
 
 
 def rust_references(files, names, read=lambda f: (ROOT / f).read_text(errors="replace")):
@@ -188,16 +222,26 @@ def lookup(mapping, cls):
     return entry or {"rust": {}, "harnesses": []}
 
 
-def recorded_dependencies(shared):
-    """tools/parity.py's dependency records ({harness: [paths]}), from parity-shared/dependencies."""
+def recorded_dependencies(shared, root=ROOT):
+    """Merge the recorded dependencies for each local harness's current shard layout."""
     directory = Path(shared) / "dependencies"
-    found = {}
-    for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
-        try:
-            found[path.stem.split("#")[0]] = json.loads(path.read_text())["dependencies"]
-        except (ValueError, KeyError):
+    found = defaultdict(set)
+    names = {path.stem.partition("#")[0] for path in directory.glob("*.json")}
+    for name in sorted(names):
+        script = Path(root) / "tools" / f"test_{name}_parity.py"
+        if not script.is_file():
             continue
-    return found
+        count = harness_settings(script).get("PARITY_SHARDS", 1)
+        current = [f"{name}#{shard}" for shard in range(1, count + 1)] if count > 1 else [name]
+        for key in current:
+            try:
+                record = json.loads((directory / f"{key}.json").read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                continue
+            dependencies = record.get("dependencies") if isinstance(record, dict) else None
+            if isinstance(dependencies, list) and all(isinstance(dep, str) for dep in dependencies):
+                found[name].update(dependencies)
+    return {name: sorted(dependencies) for name, dependencies in found.items()}
 
 
 def default_shared():

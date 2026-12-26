@@ -5,11 +5,11 @@ use super::dynamic::{
     as_bool, as_float, as_int, as_int_stream, as_number, as_str, boolean, empty_map, is_list,
     namespaced, remove, set, stream, string,
 };
-use super::flat_tables as t;
 use super::schema::flat::entity_tree_known;
 use super::schema::{Key, Ty, block_entity_known, key};
-use super::{Cx, FixFn, drop_typed, items, mark_read, reread, reread_as};
-use crate::nbt::{JavaString, Tag};
+use super::tables as t;
+use super::{Cx, FixFn, drop_typed, items, mark_read, reread, reread_as, uuid_from_string};
+use horizon_core::nbt::{JavaString, Tag};
 
 pub(super) fn register(out: &mut Vec<(Key, FixFn)>) {
     out.push((key(100, 0), equipment_to_armor_and_hands));
@@ -150,7 +150,7 @@ fn item_ids(cx: &mut Cx) {
         let new = match s.get("id") {
             Some(Tag::String(id)) => namespaced(&id.to_string_lossy()),
             Some(other) => match as_number(other) {
-                Some(n) => lookup_int(t::ITEM_IDS, n.int_value())
+                Some(n) => lookup_int(t::tables().item_ids, n.int_value())
                     .unwrap_or("minecraft:air")
                     .to_owned(),
                 None => return,
@@ -173,7 +173,8 @@ fn item_potions(cx: &mut Cx) {
             if let Some(tag) = s.get_mut("tag")
                 && !matches!(tag.get("Potion"), Some(Tag::String(_)))
             {
-                let potion = lookup_int(t::ITEM_POTIONS, damage & 127).unwrap_or("minecraft:water");
+                let potion =
+                    lookup_int(t::tables().item_potions, damage & 127).unwrap_or("minecraft:water");
                 set(tag, "Potion", string(potion));
                 if damage & 16384 == 16384 {
                     set(s, "id", string("minecraft:splash_potion"));
@@ -195,7 +196,7 @@ fn spawn_egg_entities(cx: &mut Cx) {
         |id| id == "minecraft:spawn_egg",
         |s| {
             let damage = i32::from(as_short(s.get("Damage"), 0));
-            if let Some(entity) = lookup_int(t::SPAWN_EGG_ENTITIES, damage & 0xFF) {
+            if let Some(entity) = lookup_int(t::tables().spawn_egg_entities, damage & 0xFF) {
                 // The entity tree is typed only if its id is one of the schema's.
                 let typed = s
                     .get("tag")
@@ -284,32 +285,20 @@ fn minecart_identifiers(cx: &mut Cx) {
 
 // ------------------------------------------------------------------ 108
 
-/// `UUID.fromString`.
-fn parse_uuid(s: &str) -> Option<(i64, i64)> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 5 {
-        return None;
-    }
-    let part = |i: usize| i64::from_str_radix(parts[i], 16).ok();
-    let mut most = part(0)? & 0xFFFF_FFFF;
-    most = (most << 16) | (part(1)? & 0xFFFF);
-    most = (most << 16) | (part(2)? & 0xFFFF);
-    let mut least = part(3)? & 0xFFFF;
-    least = (least << 48) | (part(4)? & 0xFFFF_FFFF_FFFF);
-    Some((most, least))
-}
-
 /// `EntityStringUuidFix`: the string UUID becomes a most/least pair.
 fn entity_string_uuid(cx: &mut Cx) {
-    cx.each(Ty::Entity, |e| {
-        if let Some(uuid) = as_str(e.get("UUID"))
-            && let Some((most, least)) = parse_uuid(&uuid)
-        {
-            remove(e, "UUID");
-            set(e, "UUIDMost", Tag::Long(most));
-            set(e, "UUIDLeast", Tag::Long(least));
-        }
-    });
+    cx.each(Ty::Entity, entity_string_uuid_tag);
+}
+
+/// One entity of [`entity_string_uuid`].
+pub(super) fn entity_string_uuid_tag(e: &mut Tag) {
+    if let Some(uuid) = as_str(e.get("UUID"))
+        && let Some((most, least)) = uuid_from_string(&uuid)
+    {
+        remove(e, "UUID");
+        set(e, "UUIDMost", Tag::Long(most));
+        set(e, "UUIDLeast", Tag::Long(least));
+    }
 }
 
 // ------------------------------------------------------------------ 109
@@ -534,14 +523,14 @@ fn zombie_villager_type(cx: &mut Cx) {
             return;
         }
         if e.get("ZombieType").is_none() {
-            let profession = as_int(e.get("VillagerProfession"), -1);
-            // Vanilla picks a random profession for an invalid one: nothing to match there.
-            let profession = if (0..6).contains(&profession) {
+            // 26.4: ZombieType is the profession plus one; an invalid profession gives 0 (a plain zombie).
+            let profession = as_int(e.get("VillagerProfession"), 0);
+            let profession = if (0..=4).contains(&profession) {
                 profession
             } else {
-                0
+                -1
             };
-            set(e, "ZombieType", Tag::Int(profession));
+            set(e, "ZombieType", Tag::Int(profession + 1));
         }
         remove(e, "IsVillager");
     });
@@ -611,7 +600,7 @@ fn block_entity_ids(cx: &mut Cx) {
     cx.each(Ty::ItemStack, |s| items::add_names_at(s, k));
     cx.each(Ty::BlockEntity, |be| {
         if let Some(id) = as_str(be.get("id"))
-            && let Some(new) = lookup_str(t::BLOCK_ENTITY_IDS, &id)
+            && let Some(new) = lookup_str(t::tables().block_entity_ids, &id)
         {
             set(be, "id", string(new));
         }
@@ -624,7 +613,7 @@ fn entity_ids(cx: &mut Cx) {
     cx.each(Ty::ItemStack, |s| items::add_names_at(s, k));
     cx.each(Ty::Entity, |e| {
         if let Some(id) = as_str(e.get("id"))
-            && let Some(new) = lookup_str(t::ENTITY_IDS, &id)
+            && let Some(new) = lookup_str(t::tables().entity_ids, &id)
         {
             set(e, "id", string(new));
         }

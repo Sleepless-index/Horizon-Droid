@@ -1,7 +1,7 @@
 //! Weather's unsplit quads, using the entity atlas/lightmap resources.
 use crate::weather::{Time, Vertex};
 
-pub(super) struct Weather {
+pub struct Weather {
     pipeline: wgpu::RenderPipeline,
     /// The layouts of groups 0 (the entities') and 1 (the fall clock), for a native pack's
     /// weather pipeline.
@@ -12,11 +12,29 @@ pub(super) struct Weather {
     vertices: wgpu::Buffer,
     capacity: usize,
     count: u32,
+    /// `fs_weather`'s pixels from the texture's visible streaks only.
+    streak_pipeline: wgpu::RenderPipeline,
+    /// Rain's and snow's `WeatherCover`.
+    covers: [Cover; 2],
+    /// Quad instances of the frame that are rain; the rest are snow.
+    rain: u32,
 }
+struct Cover {
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    streaks: u32,
+    /// Atlas origin of the sprite the streaks were read from.
+    rect: [f32; 2],
+    /// Streak quads each column draws this frame.
+    slots: u32,
+}
+/// `WeatherCover`: the counts, then the rectangles.
+const COVER_BYTES: u64 = 16 + 16 * crate::weather::MAX_STREAKS as u64;
 impl Weather {
+    /// The weather's pipeline onto a frame of `format`, holding linear light when `linear`.
     pub fn new(
         device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        (format, linear): (wgpu::TextureFormat, bool),
         entities: &wgpu::BindGroupLayout,
         shader: &wgpu::ShaderModule,
     ) -> Self {
@@ -62,7 +80,10 @@ impl Weather {
             fragment: Some(wgpu::FragmentState {
                 module: shader,
                 entry_point: Some("fs_weather"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &super::linear_blend::frame_constants(format, linear),
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -86,7 +107,52 @@ impl Weather {
                 resource: uniform.as_entire_binding(),
             }],
         });
+        let cover_bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Weather streaks"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let streak_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Weather streak layout"),
+            bind_group_layouts: &[Some(entities), Some(&bindings), Some(&cover_bindings)],
+            ..Default::default()
+        });
+        let streak_pipeline = streak_pipeline(device, (format, linear), &streak_layout, shader);
+        let covers = std::array::from_fn(|_| {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Weather streaks"),
+                size: COVER_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Weather streaks"),
+                layout: &cover_bindings,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            Cover {
+                uniform,
+                group,
+                streaks: 0,
+                rect: [0.0; 2],
+                slots: 0,
+            }
+        });
         Self {
+            streak_pipeline,
+            covers,
+            rain: 0,
             pipeline,
             entity_layout: entities.clone(),
             time_layout: bindings,
@@ -117,12 +183,83 @@ impl Weather {
         if vertices.is_empty() {
             return;
         }
+        // Vanilla draws every rain column before the snow ones.
+        let quads = vertices.as_chunks::<4>().0.iter();
+        self.rain = quads.clone().take_while(|q| q[0].snow == 0).count() as u32;
+        for (snow, cover) in (0..).zip(&mut self.covers) {
+            // The most texture repeats any of the kind's columns runs down.
+            let down = (quads.clone())
+                .filter(|q| q[0].snow == snow)
+                .map(|q| (q[2].uv[1] - q[0].uv[1]).ceil() as u32 + 1)
+                .max();
+            let across = 1 + snow;
+            let drawn = cover.streaks > 0
+                && (quads.clone())
+                    .find(|q| q[0].snow == snow)
+                    .is_some_and(|q| q[0].rect[..2] == cover.rect);
+            cover.slots = down
+                .filter(|_| drawn)
+                .map_or(0, |d| cover.streaks * across * d);
+            if cover.slots > 0 {
+                let info = [cover.streaks, across, 0, 0];
+                uploads.buffer(encoder, &cover.uniform, 0, bytemuck::cast_slice(&info));
+            }
+        }
         if vertices.len() > self.capacity {
-            self.capacity = vertices.len().next_power_of_two();
-            self.vertices = Self::buffer(device, self.capacity);
+            let capacity = vertices.len().next_power_of_two();
+            let kind = super::frame_targets::Kind::Buffers;
+            // Without the room (#13624) the frame draws no weather, and the old buffer stays.
+            let Some(buffer) =
+                super::frame_targets::made(device, kind, || Self::buffer(device, capacity))
+            else {
+                self.count = 0;
+                return;
+            };
+            self.capacity = capacity;
+            self.vertices = buffer;
         }
         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
+    }
+    /// The visible streaks of the rain (`kind` 0) or snow (1) sprite at atlas
+    /// origin `rect` (`crate::weather::streaks`), or `None` to draw whole quads.
+    pub fn set_streaks(
+        &mut self,
+        queue: &wgpu::Queue,
+        kind: usize,
+        rect: [f32; 2],
+        streaks: Option<&[[u32; 4]]>,
+    ) {
+        let cover = &mut self.covers[kind];
+        cover.rect = rect;
+        cover.streaks = streaks.map_or(0, |s| s.len() as u32);
+        cover.slots = 0;
+        if let Some(streaks) = streaks {
+            queue.write_buffer(&cover.uniform, 16, bytemuck::cast_slice(streaks));
+        }
+    }
+    /// `draw`'s pixels from the streaks alone, for a frame without dynamic or
+    /// colored lights or a world warp (they change a column's vertices between its
+    /// corners). `quads` is the index count the shared quad indices hold.
+    pub fn draw_streaks(&self, pass: &mut wgpu::RenderPass<'_>, entities: &wgpu::BindGroup) {
+        let instances = self.count / 4;
+        let kinds = [0..self.rain, self.rain..instances];
+        // A kind with columns but no streaks keeps the whole-quad path for both.
+        if self.count == 0
+            || (kinds.iter().zip(&self.covers)).any(|(k, c)| !k.is_empty() && c.slots == 0)
+        {
+            return self.draw(pass, entities);
+        }
+        pass.set_pipeline(&self.streak_pipeline);
+        pass.set_bind_group(0, entities, &[]);
+        pass.set_bind_group(1, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        for (instances, cover) in kinds.into_iter().zip(&self.covers) {
+            if !instances.is_empty() {
+                pass.set_bind_group(2, &cover.group, &[]);
+                pass.draw_indexed(0..cover.slots * 6, 0, instances);
+            }
+        }
     }
     /// The classic pipeline, for its layouts.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -135,39 +272,77 @@ impl Weather {
         pipeline: &wgpu::RenderPipeline,
         entities: &wgpu::BindGroup,
     ) {
-        if self.count == 0 {
-            return;
-        }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, entities, &[]);
-        pass.set_bind_group(1, &self.group, &[]);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw_indexed(0..self.count / 4 * 6, 0, 0..1);
+        self.draw_bound(pass, entities, |pass| pass.set_pipeline(pipeline));
     }
-    /// Draws the streaks, through a native pack's weather stage when `native` is given (its
-    /// pipeline and the pack's frame group).
-    pub fn draw(
+    /// Draws the streaks.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, entities: &wgpu::BindGroup) {
+        self.draw_bound(pass, entities, |pass| pass.set_pipeline(&self.pipeline));
+    }
+    /// Draws the streaks, if any, through the pipeline `bind` sets with any groups of its own
+    /// beyond 0 and 1.
+    pub fn draw_bound(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         entities: &wgpu::BindGroup,
-        native: Option<(&wgpu::RenderPipeline, &wgpu::BindGroup)>,
+        bind: impl FnOnce(&mut wgpu::RenderPass<'_>),
     ) {
         if self.count == 0 {
             return;
         }
-        match native {
-            Some((pipeline, frame)) => {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(horizon_shader_api::stages::GROUP, frame, &[]);
-            }
-            None => pass.set_pipeline(&self.pipeline),
-        }
+        bind(pass);
         pass.set_bind_group(0, entities, &[]);
         pass.set_bind_group(1, &self.group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         // The renderer binds the shared triangle-list quad indices.
         pass.draw_indexed(0..self.count / 4 * 6, 0, 0..1);
     }
+}
+
+fn streak_pipeline(
+    device: &wgpu::Device,
+    (format, linear): (wgpu::TextureFormat, bool),
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    const VERTEX: u64 = std::mem::size_of::<Vertex>() as u64;
+    // One instance is a column's four vertices: the first (top left) whole, and
+    // the third's (bottom right) position and uv.
+    let mut attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4,
+        3=>Float32x4,4=>Uint32x4,5=>Unorm8x4,6=>Uint8x4,7=>Uint32,8=>Float32x3,9=>Float32x2];
+    attributes[8].offset = 2 * VERTEX;
+    attributes[9].offset = 2 * VERTEX + 12;
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Weather streaks"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_weather_streaks"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 4 * VERTEX,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(depth_stencil()),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_weather_streaks"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &super::linear_blend::frame_constants(format, linear),
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// RenderPipelines.WEATHER: depth-tested, but no depth write, so the water
@@ -203,7 +378,7 @@ struct HorizonWeatherOut {
     let v = horizon_entity_entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
     var out: HorizonWeatherOut;
     out.clip = v.clip;
-    out.uv = v.uv;
+    out.uv = v.uv_glint.xy;
     out.color = v.color;
     out.rect = rect;
     // entity_vertex's light: block in y, sky in x, 0..240.
@@ -217,15 +392,19 @@ struct HorizonWeatherOut {
         textureDimensions(horizon_entity_atlas));
     let color = textureLoad(horizon_entity_atlas, texel, 0) * in.color;
     if color.a < 0.1 { discard; }
-    return weather(WeatherInput(color, in.light, in.position, in.snow != 0u));
+    let input = WeatherInput(vec4(horizon_line_in(color.rgb), color.a), in.light, in.position,
+        in.snow != 0u);
+    let out = weather(input);
+    return vec4(horizon_line_out(out.rgb), out.a);
 }
 ";
 
 /// The shader of a native pack's weather stage `source`.
-fn native_source(source: &str) -> String {
+fn native_source(source: &str, linear: bool) -> String {
     format!(
-        "{source}\n// Horizon's weather (entity.wgsl)\n{}{NATIVE_ENTRIES}",
-        super::wgsl_prefix::prefixed(&super::entity_shader(), "horizon_entity_")
+        "{source}\n// Horizon's weather (entity.wgsl)\n{}{}{NATIVE_ENTRIES}",
+        super::wgsl_prefix::prefixed(&super::entity_shader(), "horizon_entity_"),
+        super::native_post::line_helpers(linear)
     )
 }
 
@@ -242,7 +421,7 @@ pub(super) fn native_pipeline(
     constants: &[(String, f64)],
 ) -> Result<wgpu::RenderPipeline, String> {
     use horizon_shader_api::stages::GROUP;
-    let text = native_source(&stage.source);
+    let text = native_source(&stage.source, frame.linear);
     let module = naga::front::wgsl::parse_str(&text)
         .map_err(|e| format!("{}: {}", stage.file, e.emit_to_string(&text)))?;
     let present = super::native_post::present_constants(&module, constants);
@@ -250,65 +429,66 @@ pub(super) fn native_pipeline(
     groups[0] = Some(entities);
     groups[1] = Some(time_layout);
     groups[GROUP as usize] = Some(&frame.layout);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Native shader pack weather"),
-        bind_group_layouts: &groups,
-        ..Default::default()
-    });
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&stage.label),
-        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-    });
-    let options = wgpu::PipelineCompilationOptions {
-        constants: &present,
-        ..Default::default()
-    };
-    let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4,
-        3=>Float32x4,4=>Uint32x4,5=>Unorm8x4,6=>Uint8x4,7=>Uint32];
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Native shader pack weather"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("horizon_weather_vs"),
-            compilation_options: options.clone(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &attributes,
-            })],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+    let layout = super::native_pack::checked(device, || {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Native shader pack weather"),
+            bind_group_layouts: &groups,
             ..Default::default()
-        },
-        depth_stencil: Some(depth_stencil()),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("horizon_weather_fs"),
-            compilation_options: options,
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendState::ALPHA_BLENDING.color,
-                    // The frame's alpha stays as the surfaces left it (entities mark it 0).
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(format!("{}: {e}", stage.file));
-    }
+        })
+    })?;
+    let pipeline = super::native_pack::checked(device, || {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&super::dx12_compiler::module_label(&stage.label)),
+            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+        });
+        let options = wgpu::PipelineCompilationOptions {
+            constants: &present,
+            ..Default::default()
+        };
+        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4,
+            3=>Float32x4,4=>Uint32x4,5=>Unorm8x4,6=>Uint8x4,7=>Uint32];
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Native shader pack weather"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("horizon_weather_vs"),
+                compilation_options: options.clone(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(depth_stencil()),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("horizon_weather_fs"),
+                compilation_options: options,
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendState::ALPHA_BLENDING.color,
+                        // The frame's alpha stays as the surfaces left it.
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    })
+    .map_err(|e| format!("{}: {e}", stage.file))?;
     Ok(pipeline)
 }
 
@@ -319,10 +499,10 @@ mod tests {
     #[test]
     fn a_native_weather_stage_validates() {
         use horizon_shader_api::stages::StageKind;
-        let source = StageKind::Weather.prelude(horizon_shader_api::Api::V0_1)
+        let source = StageKind::Weather.prelude()
             + "fn weather(input: WeatherInput) -> vec4<f32> {\n    \
                return input.color * vec4(input.light, input.position.x, f32(input.snow));\n}\n";
-        let text = native_source(&source);
+        let text = native_source(&source, false);
         let module = naga::front::wgsl::parse_str(&text)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
         naga::valid::Validator::new(
@@ -361,13 +541,16 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan/Metal/DX12 adapter"]
     fn weather_shader_uvs_match_legacy_bits() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-                .unwrap();
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
         eprintln!("weather parity adapter: {:?}", adapter.get_info());
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &wgpu::DeviceDescriptor::default())
+        else {
+            return;
+        };
         let mut cases = Vec::new();
         let mut expected = Vec::new();
         for i in 0..4096i32 {
@@ -451,16 +634,16 @@ mod tests {
         let source = format!(
             "{math}\n{}",
             r#"
-struct Case { animation: vec4<f32>, bases: vec4<u32>, time: vec4<f32>, uv: vec2<f32>, snow: u32, pad: u32 }
-@group(0) @binding(0) var<storage, read> cases: array<Case>;
-@group(0) @binding(1) var<storage, read_write> results: array<vec4<u32>>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    struct Case { animation: vec4<f32>, bases: vec4<u32>, time: vec4<f32>, uv: vec2<f32>, snow: u32, pad: u32 }
+    @group(0) @binding(0) var<storage, read> cases: array<Case>;
+    @group(0) @binding(1) var<storage, read_write> results: array<vec4<u32>>;
+    @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= arrayLength(&cases) { return; }
     let c = cases[id.x];
     let uv = c.uv + weather_phase(c.animation, c.bases, c.snow, c.time);
     let texel = weather_texel(uv, vec4(0.25, 0.5, 0.015625, 0.03125), vec2(1024u));
     results[id.x] = vec4(bitcast<vec2<u32>>(uv), vec2<u32>(texel));
-}"#
+    }"#
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Weather parity"),

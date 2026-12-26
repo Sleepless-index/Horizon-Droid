@@ -33,6 +33,107 @@ pub struct ColumnVertex {
     pub light_coords: i32,
 }
 
+/// The most streak rectangles a weather texture may split into; `entity.wgsl`'s
+/// `WeatherCover` holds this many.
+pub const MAX_STREAKS: usize = 256;
+
+/// The texels of a `width` by `height` rain or snow texture that can ever pass
+/// `fs_weather`'s alpha test, boxed: disjoint `[x0, y0, x1, y1]` rectangles, one
+/// a streak or flake. Vanilla's textures are over 97 % transparent, so drawing
+/// only these parts of a column shades a fraction of its fragments. `None` when
+/// the texture isn't sparse enough for that to pay off, or isn't a power of two
+/// on each side (the streak shader's texel lookup assumes so).
+pub fn streaks(width: u32, height: u32, alpha: impl Fn(u32, u32) -> u8) -> Option<Vec<[u32; 4]>> {
+    if !width.is_power_of_two() || !height.is_power_of_two() {
+        return None;
+    }
+    // A texel below 26/255 stays below the 0.1 test whatever the column's alpha.
+    let mut left: Vec<bool> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| alpha(x, y) >= 26)
+        .collect();
+    let visible = left.iter().filter(|&&v| v).count();
+    if visible > left.len() / 4 {
+        return None;
+    }
+    // The bounding box of each group of touching texels.
+    let mut rects: Vec<[u32; 4]> = Vec::new();
+    let mut open = Vec::new();
+    for start in 0..left.len() {
+        if !std::mem::take(&mut left[start]) {
+            continue;
+        }
+        let (x, y) = (start as u32 % width, start as u32 / width);
+        let mut rect = [x, y, x + 1, y + 1];
+        open.push((x, y));
+        while let Some((x, y)) = open.pop() {
+            rect = union(rect, [x, y, x + 1, y + 1]);
+            for y in y.saturating_sub(1)..(y + 2).min(height) {
+                for x in x.saturating_sub(1)..(x + 2).min(width) {
+                    if std::mem::take(&mut left[(y * width + x) as usize]) {
+                        open.push((x, y));
+                    }
+                }
+            }
+        }
+        rects.push(rect);
+        if rects.len() > 4 * MAX_STREAKS {
+            return None;
+        }
+    }
+    // Boxes that overlap would blend their shared texels twice: join them.
+    let mut i = 0;
+    while i < rects.len() {
+        let [x0, y0, x1, y1] = rects[i];
+        match (i + 1..rects.len()).find(|&j| {
+            let r = rects[j];
+            r[0] < x1 && x0 < r[2] && r[1] < y1 && y0 < r[3]
+        }) {
+            Some(j) => {
+                rects[i] = union(rects[i], rects.swap_remove(j));
+                // The grown box may now reach an earlier one.
+                i = 0;
+            }
+            None => i += 1,
+        }
+    }
+    let area: u32 = rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
+    (rects.len() <= MAX_STREAKS && area <= width * height / 4).then_some(rects)
+}
+
+/// The rain's and the snow's sprite in the atlas.
+pub(crate) const SPRITES: [&str; 2] = ["environment/rain", "environment/snow"];
+
+/// [`streaks`] of [`SPRITES`] in the atlas `pixels`, `width` texels wide. None for a sprite that
+/// isn't there, or one that is `animated`: a pack's animated sheet changes its streaks.
+pub(crate) fn atlas_streaks(
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    sprite: impl Fn(&str) -> Option<crate::hud::Rect>,
+    animated: impl Fn(&crate::hud::Rect) -> bool,
+) -> [Option<Vec<[u32; 4]>>; 2] {
+    SPRITES.map(|name| {
+        let r = sprite(name).filter(|r| !animated(r))?;
+        let (x, y) = (
+            (r.u0 * width as f32).round() as u32,
+            (r.v0 * height as f32).round() as u32,
+        );
+        let (w, h) = r.texels((width, height));
+        streaks(w, h, |i, j| {
+            pixels[((y + j) * width + x + i) as usize * 4 + 3]
+        })
+    })
+}
+
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
 /// The random seed of a column (`extractRenderState`).
 pub fn column_seed(x: i32, z: i32) -> i32 {
     (x.wrapping_mul(x)
@@ -81,7 +182,6 @@ impl Parameters {
 
     /// CPU reference for fixtures and GPU differential tests. The public random
     /// source helpers below retain their original draw/advancement semantics.
-    #[allow(clippy::too_many_arguments)]
     pub fn column(
         self,
         snow: bool,
@@ -219,7 +319,6 @@ pub fn vertices(
 }
 
 /// `createRainColumnInstance`.
-#[allow(clippy::too_many_arguments)]
 pub fn rain_column(
     random: &mut impl RandomSource,
     ticks: i64,
@@ -252,7 +351,6 @@ pub fn rain_column(
 }
 
 /// `createSnowColumnInstance`: snow drifts sideways and is brightened.
-#[allow(clippy::too_many_arguments)]
 pub fn snow_column(
     random: &mut impl RandomSource,
     ticks: i64,
@@ -294,6 +392,25 @@ fn column_size(index: usize) -> (f32, f32) {
         })
     });
     SIZES[index]
+}
+
+/// Camera-relative bounding box for a weather column, enclosing its
+/// quad with padding for vertex rounding and sub-pixel jitter.
+pub fn column_bounds(
+    x: i32,
+    bottom_y: i32,
+    top_y: i32,
+    z: i32,
+    camera: [f64; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let rel_x = (f64::from(x) + 0.5 - camera[0]) as f32;
+    let rel_z = (f64::from(z) + 0.5 - camera[2]) as f32;
+    let y0 = (f64::from(bottom_y) - camera[1]) as f32;
+    let y1 = (f64::from(top_y) - camera[1]) as f32;
+    (
+        [rel_x - 1.0, y0, rel_z - 1.0],
+        [rel_x + 1.0, y1, rel_z + 1.0],
+    )
 }
 
 /// `prepareInstances` for one column: rain uses `max_alpha` 1, snow 0.8.
@@ -394,6 +511,32 @@ fn pieces(a: f32, b: f32) -> impl Iterator<Item = (f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaks_cover_each_visible_texel_once() {
+        // A diagonal with a texel inside its box, a lone one, and one too faint.
+        let visible = [(1, 1), (2, 2), (3, 3), (3, 1), (6, 7)];
+        let rects = streaks(8, 8, |x, y| match (x, y) {
+            (4, 4) => 25,
+            at if visible.contains(&at) => 26,
+            _ => 0,
+        })
+        .unwrap();
+        let covered: Vec<(u32, u32)> = rects
+            .iter()
+            .flat_map(|&[x0, y0, x1, y1]| (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (x, y))))
+            .collect();
+        let count = |at| covered.iter().filter(|&&c| c == at).count();
+        assert!(visible.iter().all(|&at| count(at) == 1));
+        // The diagonal's 3 by 3 box and the lone texel, nothing else.
+        assert_eq!(covered.len(), 10);
+        assert_eq!(
+            streaks(8, 8, |_, _| 255),
+            None,
+            "dense textures keep the plain quad"
+        );
+        assert_eq!(streaks(6, 8, |_, _| 0), None);
+    }
 
     #[test]
     fn column_size_table_matches_original_arithmetic() {
@@ -559,6 +702,39 @@ mod tests {
             assert!(vertex.pos[0].is_nan());
             assert!(vertex.pos[2].is_nan());
             assert!(vertex.pos[1].is_finite());
+        }
+    }
+
+    #[test]
+    fn column_bounds_strictly_encloses_all_quad_vertices() {
+        let camera = [10.25, 72.5, -15.75];
+        let cx = 10.25f64.floor() as i32;
+        let cz = (-15.75f64).floor() as i32;
+        for dx in -15..=15 {
+            for dz in -15..=15 {
+                let x = cx + dx;
+                let z = cz + dz;
+                let bottom_y = 60;
+                let top_y = 90;
+                let column = Column {
+                    x,
+                    z,
+                    bottom_y,
+                    top_y,
+                    u_offset: 0.0,
+                    v_offset: 0.0,
+                    light_coords: 0,
+                };
+                let quad = column_quad(&column, camera, 1.0, 15, 1.0);
+                let (lo, hi) = column_bounds(x, bottom_y, top_y, z, camera);
+                for vertex in quad {
+                    if vertex.pos[0].is_finite() {
+                        assert!(vertex.pos[0] >= lo[0] && vertex.pos[0] <= hi[0]);
+                        assert!(vertex.pos[1] >= lo[1] && vertex.pos[1] <= hi[1]);
+                        assert!(vertex.pos[2] >= lo[2] && vertex.pos[2] <= hi[2]);
+                    }
+                }
+            }
         }
     }
 }

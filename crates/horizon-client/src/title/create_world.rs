@@ -11,17 +11,36 @@ use crate::{
 const TAB_BAR: f32 = 24.0;
 /// HeaderAndFooterLayout's default footer height.
 const FOOTER: f32 = 33.0;
-const TABS: [&str; 3] = [
-    "createWorld.tab.game.title",
-    "createWorld.tab.world.title",
-    "createWorld.tab.more.title",
+const TABS: [(&str, &str); 3] = [
+    ("createWorld.tab.game.title", "game"),
+    ("createWorld.tab.world.title", "world"),
+    ("createWorld.tab.more.title", "more"),
 ];
 /// Difficulty ids, in the cycle button's order.
 pub const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 
+/// Whether a restored dimension snapshot also records its original preset id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoredPreset {
+    Named,
+    Unnamed,
+}
+
 /// WorldCreationUiState beyond the name and seed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldOptions {
+    /// Selected data-pack preset; none selects `world_type`.
+    pub custom_preset: Option<String>,
+    /// Committed editor output, saved as the world's dimension stems.
+    pub preset_dimensions: Option<horizon_core::nbt::Tag>,
+    /// A saved choice persists through pack refresh until World Type is changed.
+    pub restored_preset: Option<RestoredPreset>,
+    /// Available enabled data-pack presets, refreshed when the pack selection changes.
+    pub presets: std::collections::BTreeMap<String, horizon_core::nbt::Tag>,
+    /// The enabled `minecraft:normal` world-preset tag's selection order.
+    pub preset_order: Vec<String>,
+    /// The enabled `minecraft:extended` world-preset tag's Alt-selection order.
+    pub alt_preset_order: Vec<String>,
     /// The open tab: Game, World or More.
     pub tab: usize,
     /// Survival locked to Hard, one life (`SelectedGameMode.HARDCORE`).
@@ -32,6 +51,9 @@ pub struct WorldOptions {
     pub commands: Option<bool>,
     /// The world preset the world is created with.
     pub world_type: crate::save::WorldPreset,
+    /// The biome the single-biome preset fixes (`CreateBuffetWorldScreen`'s
+    /// choice), `minecraft:plains` until another is picked.
+    pub single_biome: String,
     /// CreateFlatWorldScreen's layers and biome, kept with the world type.
     pub flat_settings: Option<super::flat::FlatSettings>,
     pub structures: bool,
@@ -43,33 +65,138 @@ pub struct WorldOptions {
     /// The folder of packs for the new world (vanilla's `mcworld-`
     /// temporary folder), made when Data Packs first opens.
     pub pack_dir: Option<std::path::PathBuf>,
+    /// Additional repository sources retained for this creation configuration.
+    pub additional_data_packs: std::sync::Arc<[std::sync::Arc<crate::datapack::DataPack>]>,
+    /// Alt is held (`CycleButton.DEFAULT_ALT_LIST_SELECTOR`): the world type
+    /// button cycles the extended list, with Debug Mode.
+    pub alt_down: bool,
+}
+impl crate::save::WorldPreset {
+    /// `WorldPresetTags.EXTENDED`: the list the button cycles while Alt is held.
+    pub const EXTENDED: [Self; 6] = [
+        Self::Normal,
+        Self::Flat,
+        Self::LargeBiomes,
+        Self::Amplified,
+        Self::SingleBiomeSurface,
+        Self::Debug,
+    ];
+    /// `CycleButton.cycleValue`: the preset `step` places on in the Alt
+    /// list (`EXTENDED`) or the normal one (`ALL`). The button's position
+    /// is the preset's place in the extended list, which the normal list
+    /// then wraps (`Mth.positiveModulo`).
+    pub fn step(self, step: i32, alt: bool) -> Self {
+        let index = Self::EXTENDED.iter().position(|p| *p == self).unwrap_or(0);
+        let list: &[Self] = if alt { &Self::EXTENDED } else { &Self::ALL };
+        list[(index as i32 + step).rem_euclid(list.len() as i32) as usize]
+    }
+}
+impl super::Title {
+    /// The live Alt state (`Minecraft.hasAltDown`) for an open Create New World screen
+    /// and the flat and buffet screens it returns from.
+    pub fn set_alt_down(&mut self, alt: bool) {
+        use super::Mode;
+        if let Mode::Create { options, .. }
+        | Mode::CreateFlat { options, .. }
+        | Mode::CreateBuffet { options, .. } = &mut self.mode
+        {
+            options.alt_down = alt;
+        }
+    }
 }
 impl Default for WorldOptions {
     fn default() -> Self {
         Self {
+            custom_preset: None,
+            preset_dimensions: None,
+            restored_preset: None,
+            presets: Default::default(),
+            preset_order: crate::save::WorldPreset::ALL
+                .iter()
+                .map(|p| p.id().into())
+                .collect(),
+            alt_preset_order: crate::save::WorldPreset::EXTENDED
+                .iter()
+                .map(|p| p.id().into())
+                .collect(),
             tab: 0,
             hardcore: false,
             difficulty: 2,
             commands: None,
             world_type: crate::save::WorldPreset::Normal,
+            single_biome: "minecraft:plains".into(),
             flat_settings: None,
             structures: true,
             bonus_chest: false,
             rules: crate::gamerules::GameRules::default(),
             data_packs: vec!["vanilla".into()],
             pack_dir: None,
+            additional_data_packs: std::sync::Arc::from([]),
+            alt_down: false,
         }
     }
 }
 impl WorldOptions {
+    /// Refresh additional sources and insert required packs while preserving
+    /// the chosen ids, including folder packs already copied to the new world.
+    pub fn set_additional_data_packs(
+        &mut self,
+        packs: std::sync::Arc<[std::sync::Arc<crate::datapack::DataPack>]>,
+    ) {
+        let mut available: Vec<_> = packs
+            .iter()
+            .filter_map(|pack| pack.selection.as_ref())
+            .map(crate::pack_screen::PackInfo::selectable)
+            .collect();
+        for id in &self.data_packs {
+            if !available.iter().any(|pack| pack.id == *id) {
+                available.push(crate::packs::Selectable::optional(id, true));
+            }
+        }
+        self.data_packs = crate::packs::SelectionModel::new(available, &self.data_packs)
+            .selected
+            .into_iter()
+            .rev()
+            .map(|pack| pack.id)
+            .collect();
+        self.additional_data_packs = packs;
+    }
+    /// A fresh Create New World in the game folder (the working directory): the defaults, with
+    /// the packs this game folder gives every new world.
+    pub(super) fn for_new_world() -> Self {
+        let seeded = std::env::current_dir()
+            .ok()
+            .and_then(|dir| crate::datapack::seed_create_world(&dir));
+        let mut options = Self::default();
+        if let Some((dir, ids)) = seeded {
+            options.pack_dir = Some(dir);
+            options.data_packs.extend(ids);
+        }
+        options
+    }
     /// Re-Create: the saved world's choices.
     pub(super) fn of_world(
         level: &crate::save::Level,
         commands: bool,
         dir: &std::path::Path,
+        registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
     ) -> Self {
         let generation = crate::save::WorldGen::read(dir).unwrap_or_default();
-        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir);
+        let (preset, preset_dimensions, restored_preset) = match crate::save::read_saved_preset(dir)
+        {
+            Some((preset, dimensions)) => {
+                let restored = if preset.is_some() {
+                    RestoredPreset::Named
+                } else {
+                    RestoredPreset::Unnamed
+                };
+                (preset, Some(dimensions), Some(restored))
+            }
+            None => (None, None, None),
+        };
+        let vanilla_preset = preset.as_deref().and_then(crate::save::WorldPreset::of_id);
+        let saved = crate::datapack::legacy_selection(dir).or_else(|| level.data_packs.clone());
+        let (pack_dir, data_packs) = crate::datapack::for_recreate(dir, saved.as_ref());
         Self {
             hardcore: level.hardcore,
             difficulty: DIFFICULTIES
@@ -77,17 +204,146 @@ impl WorldOptions {
                 .position(|d| *d == level.difficulty)
                 .unwrap_or(2),
             commands: Some(commands),
-            world_type: generation.preset,
+            custom_preset: preset.filter(|_| vanilla_preset.is_none()),
+            preset_dimensions,
+            restored_preset,
+            world_type: vanilla_preset.unwrap_or(generation.preset),
+            single_biome: fixed_biome(dir).unwrap_or_else(|| "minecraft:plains".into()),
             flat_settings: (generation.preset == crate::save::WorldPreset::Flat)
                 .then(|| super::flat::FlatSettings::from_world(dir))
                 .flatten(),
             structures: generation.structures,
             bonus_chest: generation.bonus_chest,
-            rules: crate::gamerules::GameRules::load(dir),
+            rules: crate::gamerules::GameRules::load_with_registry(
+                dir,
+                &level.enabled_features,
+                registry,
+            ),
             data_packs,
             pack_dir,
             ..Self::default()
         }
+    }
+    /// Re-Create's repository enables the original world's feature packs.
+    pub(super) fn restore_feature_packs(
+        &mut self,
+        resources: &std::path::Path,
+        level: &crate::save::Level,
+    ) {
+        let packs = self.available_packs(resources);
+        if let Some((enabled, disabled)) = &level.data_packs {
+            let mut selected: Vec<_> = enabled
+                .iter()
+                .filter(|id| id.as_str() == "vanilla" || packs.iter().any(|p| &p.id == *id))
+                .cloned()
+                .collect();
+            for id in &self.data_packs {
+                if !selected.contains(id) && !disabled.contains(id) {
+                    selected.push(id.clone());
+                }
+            }
+            self.data_packs = selected;
+        }
+        let provided: Vec<_> = packs
+            .iter()
+            .filter(|p| self.data_packs.contains(&p.id))
+            .flat_map(|p| p.features())
+            .collect();
+        let mut missing: Vec<_> = level
+            .enabled_features
+            .iter()
+            .filter(|f| f.as_str() != "minecraft:vanilla" && !provided.contains(f))
+            .cloned()
+            .collect();
+        for pack in packs.iter().filter(|p| !p.id.starts_with("file/")) {
+            let required = pack.features();
+            if required.iter().any(|f| missing.contains(f))
+                && required.iter().all(|f| level.enabled_features.contains(f))
+                && !self.data_packs.contains(&pack.id)
+            {
+                self.data_packs.push(pack.id.clone());
+                missing.retain(|f| !required.contains(f));
+            }
+        }
+    }
+    /// `ResourceManagerRegistryLoadTask.REGISTRATION_INFO_CACHE` over the selected packs: the
+    /// world creation's registry lifecycle (lifecycleFromRegistries) is not stable. An entry of a
+    /// world registry comes from a pack that is no known vanilla pack (`KnownPack.isVanilla`, so
+    /// it is registered as experimental), or the baked dimensions are not stable
+    /// (`WorldDimensions.bake`).
+    ///
+    /// For registry entries, the built-in vanilla pack and the feature packs are known vanilla
+    /// packs, and so are the packs installed mods supply (vanilla has none; a mod's content is no
+    /// experiment of the player's). The world's own packs (`file/`) are not. An entry counts for
+    /// the pack that wins it, the highest selected one that has it. Dimensions are judged by
+    /// content alone, as `bake` does, whichever pack supplies a stem.
+    pub fn registries_unstable(&self, resources: &std::path::Path) -> bool {
+        let packs = self.available_packs(resources);
+        let known_vanilla: Vec<String> = crate::datapack::feature_packs(resources)
+            .into_iter()
+            .map(|pack| pack.id)
+            .chain(
+                self.additional_data_packs
+                    .iter()
+                    .map(|pack| pack.id.clone()),
+            )
+            .collect();
+        let selected: Vec<&crate::datapack::DataPack> = (self.data_packs.iter())
+            .filter_map(|id| packs.iter().find(|pack| &pack.id == id))
+            .collect();
+        let mut winners = std::collections::BTreeMap::new();
+        for pack in &selected {
+            let vanilla = known_vanilla.contains(&pack.id);
+            for file in pack.list_kinds(&crate::save::level_mods::WORLD_REGISTRY_DIRS) {
+                if file.ends_with(".json") {
+                    winners.insert(file, vanilla);
+                }
+            }
+        }
+        // `WorldDimensions.bake`: the dimensions creation will use (a restored or edited preset, else
+        // the built-in world type), with each data-pack stem replacing the stem of its key.
+        let mut dimensions: std::collections::BTreeMap<String, horizon_core::nbt::Tag> =
+            match self.editor_dimensions() {
+                Some(horizon_core::nbt::Tag::Compound(dimensions)) => dimensions
+                    .into_iter()
+                    .map(|(key, stem)| (key.to_string_lossy(), stem))
+                    .collect(),
+                _ => std::collections::BTreeMap::new(),
+            };
+        dimensions.extend(
+            crate::datapack::dimension_stems(&selected)
+                .into_iter()
+                .map(|(key, json)| (key, crate::save::json_tag(&json))),
+        );
+        winners.values().any(|vanilla| !vanilla) || crate::save::dimensions_unstable(&dimensions)
+    }
+    pub(super) fn available_packs(
+        &self,
+        resources: &std::path::Path,
+    ) -> Vec<crate::datapack::DataPack> {
+        let mut packs = crate::datapack::feature_packs(resources);
+        packs.extend(
+            self.additional_data_packs
+                .iter()
+                .map(|pack| (**pack).clone()),
+        );
+        if let Some(dir) = &self.pack_dir {
+            packs.extend(crate::datapack::discover_folder(dir));
+        }
+        packs
+    }
+    /// WorldDataConfiguration's selected feature packs over vanilla's flags.
+    pub fn enabled_features(&self, resources: &std::path::Path) -> Vec<String> {
+        let mut features = vec!["minecraft:vanilla".to_owned()];
+        features.extend(
+            self.available_packs(resources)
+                .iter()
+                .filter(|pack| self.data_packs.contains(&pack.id))
+                .flat_map(|pack| pack.features()),
+        );
+        features.sort();
+        features.dedup();
+        features
     }
     /// `getDifficulty`: Hardcore is always Hard.
     pub fn difficulty(&self) -> usize {
@@ -108,8 +364,15 @@ impl WorldOptions {
             bonus_chest: self.bonus_chest(),
         }
     }
+    /// The biome the single-biome preset fixes, as
+    /// `write_world_gen_settings_with` takes it; none for another preset,
+    /// which has no fixed biome to honour.
+    pub fn single_biome(&self) -> Option<&str> {
+        (self.world_type == crate::save::WorldPreset::SingleBiomeSurface)
+            .then_some(self.single_biome.as_str())
+    }
     /// The custom layers, as `write_world_gen_settings_with` takes them.
-    pub fn flat_settings(&self) -> Option<horizon_world::nbt::Tag> {
+    pub fn flat_settings(&self) -> Option<horizon_core::nbt::Tag> {
         self.flat_settings
             .as_ref()
             .map(super::flat::FlatSettings::to_tag)
@@ -135,21 +398,32 @@ impl WorldOptions {
             }
             24 => self.commands = Some(!self.commands(*creative)),
             25 => {
-                self.world_type = if step >= 0 {
-                    self.world_type.next()
-                } else {
-                    self.world_type.prev()
-                };
+                self.cycle_preset(step);
                 if self.world_type == crate::save::WorldPreset::Flat {
                     // setWorldType starts the generator from the flat preset.
                     self.flat_settings = Some(super::flat::FlatSettings::default());
                 }
+                // ...and its dimensions replace the ones the preset before it
+                // had, so a fixed biome the player chose starts over at the
+                // single-biome preset's own.
+                self.single_biome = "minecraft:plains".into();
             }
             27 => self.structures = !self.structures,
             28 => self.bonus_chest = !self.bonus_chest,
             _ => {}
         }
     }
+}
+
+/// The biome a saved world's fixed biome source names
+/// (`CreateBuffetWorldScreen`'s initial selection).
+fn fixed_biome(dir: &std::path::Path) -> Option<String> {
+    let settings = crate::save::world_gen_settings(dir)?;
+    let generator = settings
+        .get("dimensions")?
+        .get("minecraft:overworld")?
+        .get("generator")?;
+    crate::save::text(generator.get("biome_source")?.get("biome"))
 }
 
 /// `Mth.roundToward`: up to a multiple of `step`.
@@ -168,8 +442,50 @@ fn tabs(w: f32) -> (f32, f32) {
 pub(super) fn tab_at(w: f32, (x, y): (f32, f32)) -> Option<usize> {
     let (x0, width) = tabs(w);
     ((0.0..TAB_BAR).contains(&y) && x >= x0)
-        .then(|| ((x - x0) / width) as usize)
+        .then_some(((x - x0) / width) as usize)
         .filter(|i| *i < TABS.len())
+}
+/// `TabNavigationBar.tabs.size()`: the last tab Ctrl+0 and Ctrl+4..9 land on.
+pub(super) fn tab_count() -> usize {
+    TABS.len()
+}
+/// `InputConstants.Key.getNumericKeyValue`: the digit a key stands for, on the
+/// number row or the keypad, and 0 for the `0` key. `None` for every other key.
+fn numeric_key(key: winit::keyboard::KeyCode) -> Option<u8> {
+    use winit::keyboard::KeyCode;
+    Some(match key {
+        KeyCode::Digit0 | KeyCode::Numpad0 => 0,
+        KeyCode::Digit1 | KeyCode::Numpad1 => 1,
+        KeyCode::Digit2 | KeyCode::Numpad2 => 2,
+        KeyCode::Digit3 | KeyCode::Numpad3 => 3,
+        KeyCode::Digit4 | KeyCode::Numpad4 => 4,
+        KeyCode::Digit5 | KeyCode::Numpad5 => 5,
+        KeyCode::Digit6 | KeyCode::Numpad6 => 6,
+        KeyCode::Digit7 | KeyCode::Numpad7 => 7,
+        KeyCode::Digit8 | KeyCode::Numpad8 => 8,
+        KeyCode::Digit9 | KeyCode::Numpad9 => 9,
+        _ => return None,
+    })
+}
+/// `TabNavigationBar.getNextTabIndex`: the tab Ctrl plus `key` asks for, before
+/// `Mth.clamp` to the tabs there are. A digit is `floorMod(key - 1, 10)`, so
+/// Ctrl+1 is the first tab and Ctrl+0 the tenth; Tab steps one tab forward,
+/// or back with Shift, wrapping. Every Create World tab is active, so the
+/// walk never has to skip one. `None` where the key is neither a digit nor
+/// Tab, which the bar ignores and the screen reads itself.
+pub(super) fn next_tab_index(
+    tab: usize,
+    key: winit::keyboard::KeyCode,
+    shift: bool,
+) -> Option<usize> {
+    if let Some(digit) = numeric_key(key) {
+        return Some((i32::from(digit) - 1).rem_euclid(10) as usize);
+    }
+    if key != winit::keyboard::KeyCode::Tab {
+        return None;
+    }
+    let next = tab as i32 + if shift { -1 } else { 1 };
+    Some(next.rem_euclid(TABS.len() as i32) as usize)
 }
 /// GridLayoutTab.doLayout: the open tab's grid, aligned at (0.5, 1/6) in the
 /// area between the tab bar and the footer.
@@ -226,17 +542,25 @@ fn game_mode(creative: bool, hardcore: bool) -> &'static str {
 }
 
 /// The open tab's buttons and the footer's.
-pub(super) fn buttons(w: f32, h: f32, creative: bool, o: &WorldOptions) -> Vec<Button> {
+pub(super) fn buttons(
+    w: f32,
+    h: f32,
+    creative: bool,
+    o: &WorldOptions,
+    editors_ready: bool,
+) -> Vec<Button> {
     let b = |x: f32, y: f32, w: f32, label: String, enabled: bool, id: u8| Button {
         x,
         y,
         w,
         label,
+        label_key: None,
         enabled,
         id,
+        agent_id: None,
         icon: None,
         trailing: None,
-        hanger: false,
+        action: None,
     };
     let (gx, gy) = grid(w, h, o.tab);
     let mut buttons = match o.tab {
@@ -248,7 +572,8 @@ pub(super) fn buttons(w: f32, h: f32, creative: bool, o: &WorldOptions) -> Vec<B
                 labelled("selectWorld.gameMode", tr(game_mode(creative, o.hardcore))),
                 true,
                 20,
-            ),
+            )
+            .identified("game-mode"),
             b(
                 gx,
                 gy + 69.0,
@@ -262,7 +587,8 @@ pub(super) fn buttons(w: f32, h: f32, creative: bool, o: &WorldOptions) -> Vec<B
                 ),
                 !o.hardcore,
                 23,
-            ),
+            )
+            .identified("difficulty"),
             b(
                 gx,
                 gy + 97.0,
@@ -270,28 +596,40 @@ pub(super) fn buttons(w: f32, h: f32, creative: bool, o: &WorldOptions) -> Vec<B
                 labelled("selectWorld.allowCommands", on_off(o.commands(creative))),
                 !o.hardcore,
                 24,
-            ),
+            )
+            .identified("allow-cheats"),
         ],
         1 => vec![
             b(
                 gx,
                 gy,
                 150.0,
-                labelled("selectWorld.mapType", tr(o.world_type.label())),
+                labelled("selectWorld.mapType", o.preset_label()),
                 true,
                 25,
-            ),
-            // CreateFlatWorldScreen: only a flat generator has a preset editor.
+            )
+            .identified("world-type"),
+            // PresetEditor.EDITORS: flat worlds have CreateFlatWorldScreen, the
+            // single-biome preset CreateBuffetWorldScreen; the other presets
+            // have no editor, so the button is disabled for them.
             b(
                 gx + 160.0,
                 gy,
                 150.0,
                 tr("selectWorld.customizeType"),
-                o.world_type == crate::save::WorldPreset::Flat,
+                (editors_ready && super::preset_editors::editor(o.preset_id()).is_some())
+                    || (o.custom_preset.is_none()
+                        && matches!(
+                            o.world_type,
+                            crate::save::WorldPreset::Flat
+                                | crate::save::WorldPreset::SingleBiomeSurface
+                        )),
                 26,
-            ),
+            )
+            .identified("customize"),
             // SwitchGrid: 44-wide value-only buttons at the grid's right.
-            b(gx + 266.0, gy + 73.0, 44.0, on_off(o.structures), true, 27),
+            b(gx + 266.0, gy + 73.0, 44.0, on_off(o.structures), true, 27)
+                .identified("generate-structures"),
             b(
                 gx + 266.0,
                 gy + 97.0,
@@ -299,38 +637,48 @@ pub(super) fn buttons(w: f32, h: f32, creative: bool, o: &WorldOptions) -> Vec<B
                 on_off(o.bonus_chest()),
                 !o.hardcore,
                 28,
-            ),
+            )
+            .identified("bonus-chest"),
         ],
         // The More tab, as vanilla lays it out: Game Rules, Experiments
         // (the resources' feature packs), Data Packs.
         _ => [
-            "selectWorld.gameRules",
-            "selectWorld.experiments",
-            "selectWorld.dataPacks",
+            ("selectWorld.gameRules", "game-rules"),
+            ("selectWorld.experiments", "experiments"),
+            ("selectWorld.dataPacks", "data-packs"),
         ]
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, key)| b(gx, gy + 28.0 * i as f32, 210.0, tr(key), true, 29 + i as u8))
+        .map(|(i, (key, id))| {
+            b(gx, gy + 28.0 * i as f32, 210.0, tr(key), true, 29 + i as u8).identified(id)
+        })
         .collect(),
     };
     // The footer: two 150-wide buttons 8 apart, centred in its 33 pixels.
     let x = ((w - 308.0) * 0.5).trunc();
-    buttons.push(b(
-        x,
-        h - 27.0,
-        150.0,
-        crate::lang::get_or("selectWorld.create", "Create New World"),
-        true,
-        21,
-    ));
-    buttons.push(b(
-        x + 158.0,
-        h - 27.0,
-        150.0,
-        crate::lang::get_or("gui.cancel", "Cancel"),
-        true,
-        22,
-    ));
+    buttons.push(
+        b(
+            x,
+            h - 27.0,
+            150.0,
+            crate::lang::get_or("selectWorld.create", "Create New World"),
+            true,
+            21,
+        )
+        .identified("create-new-world"),
+    );
+    buttons.push(
+        b(
+            x + 158.0,
+            h - 27.0,
+            150.0,
+            crate::lang::get_or("gui.cancel", "Cancel"),
+            true,
+            22,
+        )
+        .identified("cancel")
+        .does(crate::widgets::Action::Cancel),
+    );
     buttons
 }
 
@@ -392,8 +740,8 @@ pub(super) fn button_narration(
         ))),
         24 => cycle(on_off(!o.commands(creative))).hint(tr("selectWorld.allowCommands.info")),
         25 => {
-            let n = cycle(tr(o.world_type.next().label()));
-            if o.world_type == crate::save::WorldPreset::Amplified {
+            let n = cycle(super::preset_editors::preset_label(o.cycled_preset(1)));
+            if o.custom_preset.is_none() && o.world_type == crate::save::WorldPreset::Amplified {
                 n.hint(tr("generator.minecraft.amplified.info"))
             } else {
                 n
@@ -418,7 +766,6 @@ pub(super) fn button_narration(
 
 impl Title {
     /// Everything but the buttons, which `draw` adds after.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_create(
         &self,
         atlas: &HudAtlas,
@@ -428,6 +775,7 @@ impl Title {
         seed: &str,
         focus: u8,
         o: &WorldOptions,
+        phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
         // extractMenuBackground: the tab header strip, the menu background under it.
@@ -443,6 +791,7 @@ impl Title {
             u32::MAX,
         );
         ui::menu_background(batch, atlas, 0.0, TAB_BAR, w, h - TAB_BAR, false);
+        phases(crate::screen_draw::RenderPhase::Background, batch);
         // MenuTabBar: header separators either side of the tabs.
         let (x0, tw) = tabs(w);
         let right = x0 + tw * TABS.len() as f32;
@@ -451,7 +800,7 @@ impl Title {
         crate::widgets::narratable(|| {
             use crate::widgets::{ListKind, Narratable, Row};
             let tab = |i: usize| {
-                let mut row = Row::new(i, tr(TABS[i]));
+                let mut row = Row::new(i, tr(TABS[i].0));
                 row.hint = Some(String::new());
                 row
             };
@@ -478,11 +827,18 @@ impl Title {
                 u32::MAX,
             );
         }
-        for (i, key) in TABS.iter().enumerate() {
+        for (i, &(key, id)) in TABS.iter().enumerate() {
             let x = x0 + tw * i as f32;
             let selected = o.tab == i;
             let label = Text::translate(key, &[]);
-            crate::widgets::record(&label.plain(), [x, 0.0, tw, TAB_BAR], true);
+            crate::widgets::record_with_id(
+                Some(id),
+                &label.plain(),
+                [x, 0.0, tw, TAB_BAR],
+                true,
+                crate::widgets::Kind::Button,
+            );
+            crate::widgets::target_as([x, 0.0, tw, TAB_BAR], crate::widgets::Kind::Tab(selected));
             let sprite = match (selected, ui::hovered(cursor, x, 0.0, tw, TAB_BAR)) {
                 (true, true) => "gui/sprites/widget/tab_selected_highlighted",
                 (true, false) => "gui/sprites/widget/tab_selected",
@@ -504,15 +860,14 @@ impl Title {
                     u32::MAX,
                 );
             }
-            // The label sits 3 pixels lower on unselected tabs.
-            let top = if selected { 0.0 } else { 3.0 };
-            batch.text_styled(
+            ui::menu_tab_label(
+                batch,
                 atlas,
                 &label,
-                x + (tw / 2.0).floor() - (lw / 2.0).floor(),
-                ((top + TAB_BAR - 9.0) / 2.0).floor() + 1.0,
-                u32::MAX,
+                (x, 0.0, tw, TAB_BAR),
+                selected,
                 true,
+                crate::hud_overlays::now_ms(),
             );
         }
         let (gx, gy) = grid(w, h, o.tab);
@@ -526,6 +881,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_NAME, name, 32),
                     [gx + 1.0, gy + 13.0, 208.0],
                     focus == 0,
@@ -547,6 +903,7 @@ impl Title {
                 self.create_field(
                     atlas,
                     batch,
+                    cursor,
                     (super::WORLD_SEED, seed, 32),
                     [gx, gy + 41.0, 308.0],
                     focus == 1,
@@ -576,15 +933,23 @@ impl Title {
         &self,
         atlas: &HudAtlas,
         batch: &mut HudBatch,
+        cursor: (f32, f32),
         (id, value, max): (crate::clipboard::FieldId, &str, usize),
         [x, y, width]: [f32; 3],
         focused: bool,
         hint: Option<&str>,
     ) {
         let rect = [x, y, width, 20.0];
-        self.caret
-            .borrow_mut()
-            .draw(batch, atlas, (id, value, max), rect, focused, self.started);
+        let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+        self.caret.borrow_mut().draw_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            self.started,
+            hovered,
+        );
         crate::widgets::name_last_edit_box(|| {
             tr(if id == super::WORLD_NAME {
                 "selectWorld.enterName"
@@ -637,7 +1002,10 @@ impl Title {
                 Some(Text::translate("selectWorld.allowCommands.info", &[]))
             }
             // WorldTab: the Amplified preset's help text on the type button.
-            1 if o.world_type == crate::save::WorldPreset::Amplified && over(gx, gy, 150.0) => {
+            1 if o.custom_preset.is_none()
+                && o.world_type == crate::save::WorldPreset::Amplified
+                && over(gx, gy, 150.0) =>
+            {
                 Some(Text::translate("generator.minecraft.amplified.info", &[]))
             }
             1 if over(gx + 266.0, gy + 73.0, 44.0) => {

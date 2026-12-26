@@ -1,0 +1,57 @@
+use super::*;
+
+impl Game<'_> {
+    /// `PlayerAdvancements.save`: the existing network player's advancement file.
+    pub(in crate::game) fn save_guest_advancements(
+        &self,
+        host: &LanHost,
+        guest: &horizon_client::lan::guest::Guest,
+    ) {
+        if guest.advancements_read_failed
+            || !guest.placed
+            || guest.released
+            || !guest.participates_in_player_simulation()
+            || self.adv.tree.list.is_empty()
+            || self.region_abandoned()
+        {
+            return;
+        }
+        let Some(uuid) = self.records_uuid(host, guest.uuid) else {
+            return;
+        };
+        let path = super::stats::player_json(&self.world_root, "advancements", uuid);
+        let json = guest
+            .advancements
+            .to_json(&self.adv.tree, horizon_world::WORLD_DATA_VERSION);
+        if let Err(e) =
+            super::stats::write_player_json_fenced(&path, &json, self.regions.abandoned.as_deref())
+        {
+            log::warn!("{e}");
+        }
+    }
+    /// `PlayerAdvancements.save` and `ServerStatsCounter.save` of a network player.
+    pub(in crate::game) fn save_guest_records(
+        &self,
+        host: &LanHost,
+        guest: &horizon_client::lan::guest::Guest,
+    ) {
+        if !guest.placed
+            || guest.released
+            || !guest.participates_in_player_simulation()
+            || self.adv.tree.list.is_empty()
+            || self.region_abandoned()
+        {
+            return;
+        }
+        let Some(uuid) = self.records_uuid(host, guest.uuid) else {
+            return;
+        };
+        self.save_guest_advancements(host, guest);
+        if let Some(play) = host.play.get(&guest.conn) {
+            play.stats.write_fenced(
+                &super::stats::player_json(&self.world_root, "stats", uuid),
+                self.regions.abandoned.as_deref(),
+            );
+        }
+    }
+}

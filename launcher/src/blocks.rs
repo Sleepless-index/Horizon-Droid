@@ -13,6 +13,12 @@ pub struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(name) = path
+            .strip_prefix("icons/glass/")
+            .and_then(|p| p.strip_suffix(".svg"))
+        {
+            return Ok(horizon_theme::glass_icons::get(name).map(Cow::Borrowed));
+        }
         let name = path
             .strip_prefix("icons/")
             .and_then(|p| p.strip_suffix(".svg"));
@@ -23,6 +29,11 @@ impl gpui::AssetSource for Assets {
         Ok(horizon_theme::icons::ALL
             .iter()
             .map(|(name, _)| format!("icons/{name}.svg").into())
+            .chain(
+                horizon_theme::glass_icons::ALL
+                    .iter()
+                    .map(|(name, _)| format!("icons/glass/{name}.svg").into()),
+            )
             .collect())
     }
 }
@@ -70,11 +81,13 @@ pub fn edges(top: Hsla, bottom: Hsla, lip: f32) -> [AnyElement; 2] {
 
 /// A panel: rows, cards, notices, dialogs.
 pub fn panel(t: &Theme) -> Div {
+    // The glass look: a glass plate, round at 16 (its tokens leave no border or bevel to see).
+    if t.glass {
+        return crate::glass::plate(horizon_theme::glass::radius::POPOVER);
+    }
     div()
         .relative()
         .bg(t.panel)
-        .border_2()
-        .border_color(t.outline)
         .children(edges(t.bevel, t.lip, theme::BEVEL))
 }
 
@@ -91,8 +104,6 @@ pub fn badge(label: impl Into<SharedString>, color: Hsla, t: &Theme) -> Div {
         .h(px(22.))
         .px(px(8.))
         .bg(color.opacity(tint))
-        .border_2()
-        .border_color(t.outline)
         .child(div().size(px(6.)).bg(color))
         .child(
             pixel(12., FontWeight::MEDIUM)
@@ -125,9 +136,6 @@ pub fn tabs<T: Copy + PartialEq + 'static>(
                 .gap(px(8.))
                 .h(px(if open { 42. } else { 38. }))
                 .px(px(14.))
-                .border_2()
-                .border_b_0()
-                .border_color(t.outline)
                 .cursor_pointer()
                 .bg(if open { t.panel } else { t.side })
                 .child(
@@ -154,20 +162,25 @@ pub fn tabs<T: Copy + PartialEq + 'static>(
 }
 
 /// A square slot for an icon: the picture at `source` when there is one, else the first letter of
-/// `name` on a raised block.
-pub fn slot(source: Option<ImageSource>, name: &str, size: f32, t: &Theme) -> Div {
+/// `name` on a raised block. Round at `r`.
+pub fn slot(source: Option<ImageSource>, name: &str, size: f32, r: f32, t: &Theme) -> Div {
+    // The picture lies 2 px inside, so the slot's curve takes less off its corners: this much.
+    let picture = (r - 2. * std::f32::consts::SQRT_2 / (std::f32::consts::SQRT_2 - 1.)).max(0.);
     let frame = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(px(size))
-        .overflow_hidden()
-        .border_2()
-        .border_color(t.outline)
+        .rounded(px(r))
         .bg(t.well);
     match source {
-        Some(source) => frame.child(img(source).size(px(size - 4.)).object_fit(ObjectFit::Cover)),
+        Some(source) => frame.child(
+            img(source)
+                .size(px(size - 4.))
+                .rounded(px(picture))
+                .object_fit(ObjectFit::Cover),
+        ),
         None => frame.bg(t.raised).child(
             pixel((size * 0.42).round(), FontWeight::BOLD)
                 .text_color(t.muted)

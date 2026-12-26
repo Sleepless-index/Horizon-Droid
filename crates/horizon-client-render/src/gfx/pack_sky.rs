@@ -4,7 +4,7 @@
 //! uniform (set 1) that the vertex inputs read. `gbuffers_skytextured` draws the frame's sun and
 //! moon quads, textured from the shared atlas.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Mutex};
 
 use wgpu::util::DeviceExt;
 
@@ -22,6 +22,8 @@ const SUNSET_APEX: u32 = 1;
 const SUNSET_RIM: u32 = 2;
 const STAR: u32 = 3;
 const VOID: u32 = 4;
+/// The End's fan (`fan`): `pos.xz` of a rim vertex is its direction, scaled by the radius.
+const FAN: u32 = 5;
 
 /// The frame's sky (std140).
 #[repr(C)]
@@ -33,7 +35,7 @@ struct Uniform {
     color: [f32; 4],
     /// Sunset colour and alpha.
     sunrise: [f32; 4],
-    /// cos and sin of the sunset fan's turn, star brightness.
+    /// cos and sin of the sunset fan's turn, star brightness, the End fan's radius.
     sun: [f32; 4],
 }
 
@@ -77,6 +79,8 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
          }} else if (hz_v_kind == {STAR}u) {{\n        \
              hz_p = (hz_sky_stars * vec4(hz_v_pos, 1.0)).xyz;\n        \
              hz_Color = vec4(hz_sky_sun.z);\n    \
+         }} else if (hz_v_kind == {FAN}u) {{\n        \
+             hz_p = vec3(hz_v_pos.x * hz_sky_sun.w, hz_v_pos.y, hz_v_pos.z * hz_sky_sun.w);\n    \
          }} else if (hz_v_kind == {VOID}u) {{\n        \
              hz_Color = vec4(0.0, 0.0, 0.0, 1.0);\n    \
          }}\n    \
@@ -90,15 +94,22 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         declarations,
         body,
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
-        // At the far plane: the sky shows only where nothing else drew, and it writes no depth.
+        // Tested at the far plane: the sky shows only where nothing else drew, and it writes no
+        // depth. Its fragments read their own depth, as in Iris.
         after: String::new(),
         alpha_test: None,
+        parts: None,
+        item_id_declared: false,
         far_depth: true,
-        ..Default::default()
+        paged_maps: false,
+        water_mask: false,
+        water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -117,15 +128,21 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
              hz_Normal = vec3(0.0, 0.0, 1.0);\n"
             .into(),
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaUV0".into(), "hz_v_uv".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_v_uv"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
         after: String::new(),
         alpha_test: None,
+        parts: None,
+        item_id_declared: false,
         far_depth: true,
-        ..Default::default()
+        paged_maps: false,
+        water_mask: false,
+        water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -136,39 +153,77 @@ pub(super) struct Part {
     pub range: Range<u32>,
 }
 
-/// A subdivided hemisphere dome of radius 128 (`y >= 0` for `sign > 0`, `y <= 0` for `sign < 0`),
-/// plus a lower-hemisphere extension when `kind == SKY` so `gbuffers_skybasic` covers the full
-/// 360x180 skybox (including the horizon and below-horizon reflections/sky) without clipping.
+/// A disc fan at height `y`, radius 512, as triangles (SkyRenderer's sky and void discs).
 fn disc(y: f32, kind: u32, out: &mut Vec<Vertex>) {
     let sign = y.signum();
-    let radius = 128.0f32;
-    let rings = 6i32;
-    let slices = 24i32;
-    let pt = |elev_rad: f32, azim_rad: f32| -> Vertex {
-        let ce = elev_rad.cos();
-        let se = elev_rad.sin();
+    let rim = |i: i32| {
+        let a = (i as f32).to_radians();
         Vertex {
-            pos: [
-                sign * radius * ce * azim_rad.cos(),
-                sign * radius * se,
-                radius * ce * azim_rad.sin(),
-            ],
+            pos: [sign * 512.0 * a.cos(), y, 512.0 * a.sin()],
             kind,
         }
     };
-    let start_ring = if kind == SKY { -rings } else { 0 };
-    for r in start_ring..rings {
-        let e0 = (r as f32 / rings as f32) * std::f32::consts::FRAC_PI_2;
-        let e1 = ((r + 1) as f32 / rings as f32) * std::f32::consts::FRAC_PI_2;
-        for s in 0..slices {
-            let a0 = (s as f32 / slices as f32) * std::f32::consts::TAU;
-            let a1 = ((s + 1) as f32 / slices as f32) * std::f32::consts::TAU;
-            let v00 = pt(e0, a0);
-            let v01 = pt(e0, a1);
-            let v10 = pt(e1, a0);
-            let v11 = pt(e1, a1);
-            out.extend([v00, v01, v11, v00, v11, v10]);
+    let centre = Vertex {
+        pos: [0.0, y, 0.0],
+        kind,
+    };
+    for i in (-180..180).step_by(45) {
+        out.extend([centre, rim(i), rim(i + 45)]);
+    }
+}
+
+/// Cover the horizon and downward sky rays as well as the upper vanilla disc.
+/// Uncovered directions retain the buffer's clear colour, affecting later sky/fog
+/// compositing. Enclosing the camera gives the sky program fragments there too.
+/// Depth stays at the far plane through `inputs`, so terrain remains in front.
+fn horizon(out: &mut Vec<Vertex>) {
+    let corners = [
+        [-512.0, -512.0, -512.0],
+        [512.0, -512.0, -512.0],
+        [512.0, 512.0, -512.0],
+        [-512.0, 512.0, -512.0],
+        [-512.0, -512.0, 512.0],
+        [512.0, -512.0, 512.0],
+        [512.0, 512.0, 512.0],
+        [-512.0, 512.0, 512.0],
+    ];
+    for [a, b, c, d] in [
+        [0, 1, 2, 3],
+        [4, 7, 6, 5],
+        [0, 4, 5, 1],
+        [3, 2, 6, 7],
+        [0, 3, 7, 4],
+        [1, 5, 6, 2],
+    ] {
+        for i in [a, b, c, a, c, d] {
+            out.push(Vertex {
+                pos: corners[i],
+                kind: SKY,
+            });
         }
+    }
+}
+
+/// The fan a pack's `gbuffers_skybasic` draws in the End while the dragon fight's fog leaves out
+/// vanilla's sky (`super::end_fog_sky`): from (0, -16, 0) under the eye to eight rim vertices 16
+/// above it, every 45° from +Z, at the render distance (the `far` uniform; scaled in the vertex
+/// stage). Fitted to the `gl_Vertex` our probe packs' fragments read in Iris 1.11.7 at render
+/// distances 12 and 8: 289 of 291 samples lie within 0.05 block of these eight planes (one of
+/// the other two, checked, sat on a terrain edge), and nothing drew above the rim.
+fn fan(out: &mut Vec<Vertex>) {
+    let rim = |i: i32| {
+        let a = (i as f32 * 45.0).to_radians();
+        Vertex {
+            pos: [a.sin(), 16.0, a.cos()],
+            kind: FAN,
+        }
+    };
+    let apex = Vertex {
+        pos: [0.0, -16.0, 0.0],
+        kind: FAN,
+    };
+    for i in 0..8 {
+        out.extend([apex, rim(i), rim(i + 1)]);
     }
 }
 
@@ -178,13 +233,15 @@ pub(super) struct PackSky {
     uniform: wgpu::Buffer,
     pub layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
-    /// Vertex ranges of the sky disc, the sunset fan, the stars and the void.
-    ranges: [Range<u32>; 4],
+    celestial_scratch: Mutex<Vec<Celestial>>,
+    /// Vertex ranges of the sky disc, the sunset fan, the stars, the void and the End's fan.
+    ranges: [Range<u32>; 5],
 }
 
 impl PackSky {
     pub fn new(device: &wgpu::Device) -> Self {
         let mut v = Vec::new();
+        horizon(&mut v);
         disc(16.0, SKY, &mut v);
         let sky = 0..v.len() as u32;
         let apex = Vertex {
@@ -210,6 +267,8 @@ impl PackSky {
         let stars = sunset.end..v.len() as u32;
         disc(-4.0, VOID, &mut v);
         let void = stars.end..v.len() as u32;
+        fan(&mut v);
+        let end_fan = void.end..v.len() as u32;
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Shader pack sky"),
             contents: bytemuck::cast_slice(&v),
@@ -254,7 +313,8 @@ impl PackSky {
             uniform,
             layout,
             group,
-            ranges: [sky, sunset, stars, void],
+            celestial_scratch: Mutex::new(Vec::new()),
+            ranges: [sky, sunset, stars, void, end_fan],
         }
     }
 
@@ -277,20 +337,37 @@ impl PackSky {
     /// Writes the frame's sky and returns its draws in vanilla's order: the disc, the sunset
     /// fan while the sun is near the horizon, the sun and the moon, the stars and, with the
     /// camera low, the void. `tilt` is the pack's `sunPathRotation` (degrees): the sun, moon
-    /// and stars turn with it (7.1).
-    pub fn prepare(&self, queue: &wgpu::Queue, frame: &super::Frame, tilt: f32) -> Vec<Part> {
+    /// and stars turn with it (7.1). In the End under the dragon fight's fog, only the End's fan,
+    /// in the fog colour (`fogColor`), as stage SKY.
+    pub fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        frame: &super::Frame,
+        tilt: f32,
+        visibility: horizon_shaders::SkyVisibility,
+    ) -> Vec<Part> {
         let turn = super::pack_uniforms::tilt_matrix(tilt);
         let sun_angle = frame.sky.sun_angle.to_radians();
         // The fan turns to the other horizon in the afternoon (terrain.wgsl's sunrise_weight).
         let flip = if sun_angle.sin() < 0.0 { 180f32 } else { 0.0 };
         let theta = (flip + 90.0).to_radians();
         let (rotation, brightness) = frame.stars.unwrap_or_default();
-        let [r, g, b] = frame.sky.sky_color;
+        let end_fan = super::end_fog_sky(frame);
+        let [r, g, b] = match &frame.fog {
+            Some(f) if end_fan => [f.color[0], f.color[1], f.color[2]],
+            None if end_fan => frame.sky.fog_color,
+            _ => frame.sky.sky_color,
+        };
         let uniform = Uniform {
             stars: (turn * rotation).to_cols_array_2d(),
             color: [r, g, b, 1.0],
             sunrise: frame.sky.sunrise_color,
-            sun: [theta.cos(), theta.sin(), brightness.clamp(0.0, 1.0), 0.0],
+            sun: [
+                theta.cos(),
+                theta.sin(),
+                brightness.clamp(0.0, 1.0),
+                frame.detail_distance,
+            ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // The sun's quad, then the moon's (Game::celestial_geometry), as triangles.
@@ -300,36 +377,23 @@ impl PackSky {
             .0
             .iter()
             .take(CELESTIAL_QUADS);
-        let triangles: Vec<Celestial> = quads
-            .clone()
-            .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q[i]))
-            .map(|v| Celestial {
-                pos: turn.transform_vector3(v.pos.into()).into(),
-                uv: v.uv,
-                color: v.color,
-            })
-            .collect();
+        let mut triangles = self
+            .celestial_scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        triangles.clear();
+        triangles.extend(
+            quads
+                .clone()
+                .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q[i]))
+                .map(|v| Celestial {
+                    pos: turn.transform_vector3(v.pos.into()).into(),
+                    uv: v.uv,
+                    color: v.color,
+                }),
+        );
         queue.write_buffer(&self.celestial, 0, bytemuck::cast_slice(&triangles));
-        let [sky, sunset, stars, void] = self.ranges.clone();
-        let part = |stage, textured, range| Part {
-            stage,
-            textured,
-            range,
-        };
-        let mut parts = vec![part("SKY", false, sky)];
-        if frame.sky.sunrise_color[3] > 0.001 {
-            parts.push(part("SUNSET", false, sunset));
-        }
-        for (i, stage) in ["SUN", "MOON"].into_iter().enumerate().take(quads.len()) {
-            parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
-        }
-        if frame.stars.is_some() {
-            parts.push(part("STARS", false, stars));
-        }
-        if frame.dark_disc {
-            parts.push(part("VOID", false, void));
-        }
-        parts
+        parts(self.ranges.clone(), frame, quads.len(), visibility)
     }
 
     /// Binds the vertices of the `textured` (sun and moon) or other parts.
@@ -341,4 +405,67 @@ impl PackSky {
             pass.set_vertex_buffer(0, self.vertices.slice(..));
         }
     }
+}
+
+/// The vanilla sky request covers its disc, horizon, sunset and void. The End fog fan
+/// is independent of the Overworld sky and returns before filtering.
+pub(super) fn parts(
+    ranges: [Range<u32>; 5],
+    frame: &super::Frame,
+    quads: usize,
+    visibility: horizon_shaders::SkyVisibility,
+) -> Vec<Part> {
+    let [sky, sunset, stars, void, fan] = ranges;
+    let part = |stage, textured, range| Part {
+        stage,
+        textured,
+        range,
+    };
+    if super::end_fog_sky(frame) {
+        return vec![part("SKY", false, fan)];
+    }
+    let mut parts = vec![part("SKY", false, sky)];
+    if frame.sky.sunrise_color[3] > 0.001
+        && (frame.end_sky || !frame.celestial_visibility.hide_sunrise)
+    {
+        parts.push(part("SUNSET", false, sunset));
+    }
+    for (i, quad) in frame
+        .celestial
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(quads)
+        .enumerate()
+    {
+        // The moon is the low-tier quad; identify it by the vertex, since the sun sprite may be absent.
+        let stage = if (quad[0].layer >> 16) & 0xff == u32::from(crate::mesher::LOW) {
+            "MOON"
+        } else {
+            "SUN"
+        };
+        let hidden = !frame.end_sky
+            && match stage {
+                "SUN" => frame.celestial_visibility.hide_sun,
+                "MOON" => frame.celestial_visibility.hide_moon,
+                _ => false,
+            };
+        if !hidden {
+            parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
+        }
+    }
+    if frame.stars.is_some() {
+        parts.push(part("STARS", false, stars));
+    }
+    if frame.dark_disc {
+        parts.push(part("VOID", false, void));
+    }
+    parts.retain(|part| match part.stage {
+        "SKY" | "SUNSET" | "VOID" => visibility.sky,
+        "STARS" => visibility.stars,
+        "SUN" => visibility.sun,
+        "MOON" => visibility.moon,
+        _ => true,
+    });
+    parts
 }

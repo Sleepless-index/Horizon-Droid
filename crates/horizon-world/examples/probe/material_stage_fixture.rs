@@ -8,37 +8,6 @@ use horizon_core::{
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::{
-    DATA_VERSION,
-    heightmap::{HeightmapState, HeightmapType},
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec},
-    worldgen::{
-        DecodeError,
-        anchor::WorldGenerationContext,
-        aquifer::{
-            AquiferConfig, AquiferError, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer,
-            RegistryAquiferBlockStates,
-        },
-        biome_chunk::BiomeChunk,
-        biome_source::{BiomeSourceCatalog, BiomeSourceResolver},
-        biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
-        carver::{CarverCatalog, WorldCarver, generate_carving_mask},
-        carving::{CarvingBlocks, apply_carving_mask},
-        decode_noise,
-        density::DensityRegistry,
-        material_condition::{
-            MaterialConditionRegistry, MaterialNoiseSources, MaterialRuleError,
-            MaterialRuleLibrary, MaterialSurfaceQueries,
-        },
-        material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
-        material_stage::{SurfaceInputs, TopMaterialInputs, build_surface, top_material},
-        material_surface::{ClayBandBlocks, MaterialSurface},
-        router::{NoiseRouter, RouterField},
-        tags::TagDefinitions,
-        terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
-    },
-};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,6 +15,39 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::{Arc, Mutex},
+};
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        DATA_VERSION,
+        heightmap::{HeightmapState, HeightmapType},
+        registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec},
+        worldgen::{
+            DecodeError,
+            anchor::WorldGenerationContext,
+            aquifer::{
+                AquiferConfig, AquiferError, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer,
+                RegistryAquiferBlockStates,
+            },
+            biome_chunk::BiomeChunk,
+            biome_source::{BiomeSourceCatalog, BiomeSourceResolver},
+            biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
+            carver::{CarverCatalog, WorldCarver, generate_carving_mask},
+            carving::{CarvingBlocks, apply_carving_mask},
+            decode_noise,
+            density::DensityRegistry,
+            material_condition::{
+                MaterialConditionRegistry, MaterialNoiseSources, MaterialRuleError,
+                MaterialRuleLibrary, MaterialSurfaceQueries,
+            },
+            material_extensions::{ExtensionBlocks, ExtensionNoises, MaterialExtensions},
+            material_stage::{SurfaceInputs, TopMaterialInputs, build_surface, top_material},
+            material_surface::{ClayBandBlocks, MaterialSurface},
+            router::{NoiseRouter, RouterField},
+            tags::TagDefinitions,
+            terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+        },
+    },
 };
 #[derive(Clone, Copy)]
 struct State {
@@ -272,7 +274,7 @@ where
         .map(|json| {
             data.source_catalog
                 .decode(&json.to_string())?
-                .resolve(&data.presets)
+                .resolve(&data.presets, seed)
         })
         .transpose()?;
     let climate = router.as_ref().map(|r| r.climate_sampler());
@@ -607,13 +609,24 @@ impl<P: PositionalRandom> MaterialSurfaceQueries for CarverSurface<'_, '_, P> {
         self.surface.bind_noise(name)
     }
     fn biome(&mut self, p: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {
-        raw_biome(
-            self.resolver,
-            self.context,
-            self.zoom.quart_at_block(p),
-            &self.trace,
-        )
-        .map(Some)
+        // Vanilla's carving replacement goes through BiomeManager: the
+        // zoomed quart lookup traces "quart", then the manager traces
+        // "biome" — unlike the mask generator's raw quart resolver.
+        let quart = self.zoom.quart_at_block(p);
+        let name = self
+            .resolver
+            .sample(self.context, quart)
+            .map(Arc::from)
+            .map_err(|_| MaterialRuleError::BiomeQueryFailed)?;
+        self.trace.lock().unwrap().push(format!(
+            "quart {} {} {} {name}",
+            quart[0], quart[1], quart[2]
+        ));
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("biome {} {} {} {name}", p.x, p.y, p.z));
+        Ok(Some(name))
     }
     fn cold_enough_to_snow(
         &mut self,

@@ -8,7 +8,7 @@ use horizon_core::{
     position::BlockPos,
 };
 
-fn compare_positions(left: BlockPos, right: BlockPos) -> i32 {
+pub fn compare_positions(left: BlockPos, right: BlockPos) -> i32 {
     // Vec3i.compareTo uses signed wrapping subtraction in Y/Z/X order.
     if left.y != right.y {
         left.y.wrapping_sub(right.y)
@@ -27,8 +27,8 @@ pub fn find_supporting_block<W: BlockCollisionWorld>(
 ) -> Result<Option<BlockPos>, CollisionScanError<W::Error>> {
     let mut selected = None;
     let mut closest = f64::MAX;
-    for hit in BlockCollisionScan::new(world, context, bounds, false, candidate_budget)? {
-        let p = hit?.position;
+    let mut scan = BlockCollisionScan::new(world, context, bounds, false, candidate_budget)?;
+    scan.for_each_position(|p| {
         let dx = f64::from(p.x) + 0.5 - entity_position.x;
         let dy = f64::from(p.y) + 0.5 - entity_position.y;
         let dz = f64::from(p.z) + 0.5 - entity_position.z;
@@ -39,7 +39,8 @@ pub fn find_supporting_block<W: BlockCollisionWorld>(
             selected = Some(p);
             closest = distance;
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    })?;
     Ok(selected)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

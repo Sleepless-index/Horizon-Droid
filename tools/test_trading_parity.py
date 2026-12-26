@@ -20,7 +20,13 @@ same cases:
   level-ups with their new offers and regeneration, offer uses and prices, the
   experience orbs and the merchant's random;
 - nbt: villagers and wandering traders saved by vanilla, read and written back
-  (Offers, Xp, VillagerData, LastRestock, RestocksToday).
+  (Offers, Xp, VillagerData, LastRestock, RestocksToday); the m cases carry a
+  crafted tag= compound instead, which both sides load as written, so the
+  malformed-codec outcomes match too (a VillagerData field that defaults or
+  discards the record, a dropped recipe, a lone RestocksToday).
+- nbtpartial: a vanilla villager loaded from a tag carrying only
+  RestocksToday (no Offers, Xp or LastRestock key, as a summon's NBT may),
+  compared on the loaded restock count, xp, last restock and offer count.
 
 Every line of both outputs must match.
 """
@@ -169,6 +175,79 @@ def corpus(wants):
                 kv.append(f'lastrestock={rng.randrange(0, 10**6)}')
                 kv.append(f'restocks={rng.randrange(3)}')
         cases.append(f'nbt n{k} ' + ' '.join(kv))
+    # The restock gaps exactly: the second restock of a day needs more than
+    # 2400 ticks since the last one and a third never happens, while a new day
+    # needs more than 12000; and the cheapest offers under a major-positive
+    # reputation with Hero of the Village, where the discount cannot take a
+    # price below one item.
+    cases.append('restock b0 seed=3 v=farmer:plains:1 lastrestock=100 restocks=0 '
+                 'steps=use:0:4,check:2400:0,check:2401:0,use:0:1,check:2500:0,use:0:1,check:2520:0')
+    cases.append('restock b1 seed=3 v=farmer:plains:1 lastrestock=100 restocks=2 '
+                 'steps=use:0:4,check:3000:0,use:0:1,check:12100:0,check:12101:0')
+    cases.append('restock b2 seed=3 v=librarian:plains:3 lastrestock=0 restocks=2 '
+                 'steps=use:1:6,check:12000:1,check:12001:1,use:1:1,check:12600:1,check:24001:2')
+    cases.append('price b3 seed=5 v=fisherman:plains:1 gossip=major_positive:100 hero=4')
+    cases.append('price b4 seed=5 v=shepherd:plains:1 gossip=major_positive:100 gossip=major_positive:100 '
+                 'hero=1 uses=0:3 uses=1:3')
+    # Crafted compounds loaded as written by both sides: each VillagerData
+    # getter's coercion, the MerchantOffers partial decode, and the fields
+    # Villager reads unconditionally when nothing else was saved. The tags
+    # carry no spaces, so each stays one kv token.
+    pos = '{id:"minecraft:villager",Pos:[0.0d,64.0d,0.0d]'
+    data = lambda body: f'{pos},VillagerData:{body}}}'
+    cooked = [
+        # level:"three" is not a number: the level takes its default 1 and
+        # the record still decodes (taiga/farmer apply, finalized).
+        data('{type:"minecraft:taiga",profession:"minecraft:farmer",level:"three"}'),
+        # Absent level takes the codec default 1; its siblings still apply.
+        data('{type:"minecraft:taiga",profession:"minecraft:farmer"}'),
+        # A type that is not an identifier defaults to plains on its own.
+        data('{type:"NotAnId!",profession:"minecraft:farmer",level:3}'),
+        data('{type:3,profession:"minecraft:farmer",level:2}'),
+        # A profession that is not an identifier defaults to none on its own.
+        data('{type:"minecraft:taiga",profession:3,level:3}'),
+        data('{type:"minecraft:taiga",profession:"NotAnId!",level:3}'),
+        # The level INT codec reads every numeric tag (intValue narrowing):
+        # short, truncating double, long, and the constructor's max(1, level).
+        data('{type:"minecraft:desert",profession:"minecraft:librarian",level:2s}'),
+        data('{type:"minecraft:snow",profession:"minecraft:cleric",level:2.9d}'),
+        data('{type:"minecraft:swamp",profession:"minecraft:mason",level:4L}'),
+        data('{type:"minecraft:jungle",profession:"minecraft:butcher",level:0}'),
+        # A non-compound VillagerData does not decode at all.
+        f'{pos},VillagerData:"junk"}}',
+        # Absent type/profession take plains/none; the record still decodes.
+        data('{level:3}'),
+        # One recipe without buy is dropped, the rest survive whole: the
+        # full-field recipe rides as written, and uses:"many" takes the
+        # lenient default 0 without dropping its recipe.
+        pos + ',VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:2},Xp:30,'
+        'Offers:{Recipes:[{sell:{id:"minecraft:glass",count:3}},'
+        '{buy:{id:"minecraft:emerald",count:4},buyB:{id:"minecraft:stick",count:2},'
+        'sell:{id:"minecraft:glass",count:3},uses:5,maxUses:9,rewardExp:0b,specialPrice:-2,'
+        'demand:7,priceMultiplier:0.25,xp:12},'
+        '{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},uses:"many"}]}}',
+        # Every recipe bad: a present but empty offer list (saved as Offers:{}).
+        pos + ',VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},'
+        'Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:4}},{sell:{id:"minecraft:glass",count:3}}]}}',
+        # A non-list Recipes takes the field default: empty offers, saved
+        # back as a present Offers key.
+        pos + ',VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:2},Xp:7,'
+        'Offers:{Recipes:"many"}}',
+        # An absent Recipes is the empty list, not null offers.
+        pos + ',VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{}}',
+        # A lone RestocksToday counts: Villager reads it unconditionally.
+        f'{pos},RestocksToday:5}}',
+        # Xp / LastRestock / RestocksToday read through the numeric getters.
+        pos + ',VillagerData:{type:"minecraft:desert",profession:"minecraft:farmer",level:3},'
+        'Xp:7s,LastRestock:12345L,RestocksToday:2.9d}',
+    ]
+    cases += [f'nbt m{k} seed=0 v=farmer:plains:1 tag={tag}' for k, tag in enumerate(cooked)]
+    # The partial-NBT load: the tag carries only RestocksToday beside
+    # VillagerData (no Offers, Xp or LastRestock key). Vanilla's reader
+    # restores each field with its own default, so the count survives.
+    cases.append('nbtpartial pb0 seed=3 v=farmer:plains:1 restocks=2')
+    cases.append('nbtpartial pb1 seed=5 v=librarian:plains:3 restocks=2')
+    cases.append('nbtpartial pb2 seed=7 v=farmer:plains:5 restocks=1')
     return cases
 
 
@@ -219,7 +298,7 @@ def main():
     if args.java_only:
         print(f'{len(vanilla)} oracle lines')
         return
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     binary = lab.cargo_target() / 'fast/examples/client_probe'
     run([binary, 'trading_fixture', resources, inputs, build / 'server.txt', build / 'rust.txt'], 'rust')
     rust = (build / 'rust.txt').read_text().splitlines()

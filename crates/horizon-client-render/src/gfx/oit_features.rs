@@ -14,6 +14,7 @@ pub struct Features {
     pub entity: Set,
     /// `OIT_TEXT_POLYGON_OFFSET`.
     pub text: Set,
+    pub normal_text: Set,
     /// `OIT_CRUMBLING`.
     pub crumbling: Set,
     /// `OIT_ENTITY_SHADOW`.
@@ -55,6 +56,7 @@ impl Features {
         entity: &wgpu::BindGroupLayout,
         weather: &wgpu::BindGroupLayout,
         border: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
     ) -> Self {
         let entity_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon improved transparency features"),
@@ -68,7 +70,7 @@ impl Features {
         let border_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon improved transparency world border"),
             source: wgpu::ShaderSource::Wgsl(
-                (include_str!("../border.wgsl").to_owned()
+                (super::border_shader()
                     + include_str!("../oit.wgsl")
                     + include_str!("../oit_border.wgsl"))
                 .into(),
@@ -113,6 +115,15 @@ impl Features {
                     bind_group_layouts: &[groups[0], groups[1], Some(&layouts[stage as usize])],
                     ..Default::default()
                 });
+                let fragment = if kind.label == "text" && stage == Stage::Accumulate {
+                    "fs_oit_text_accumulate".to_owned()
+                } else {
+                    format!("fs_oit_{}_{suffix}", kind.name)
+                };
+                let constants = [(
+                    "HDR_WRITE_LIGHT",
+                    f64::from(u8::from(format == super::LINEAR_FRAME)),
+                )];
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(&format!("OIT {} {suffix}", kind.label)),
                     layout: Some(&layout),
@@ -136,8 +147,15 @@ impl Features {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module,
-                        entry_point: Some(&format!("fs_oit_{}_{suffix}", kind.name)),
-                        compilation_options: Default::default(),
+                        entry_point: Some(&fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: if kind.name == "border" {
+                                &[]
+                            } else {
+                                &constants
+                            },
+                            ..Default::default()
+                        },
                         targets: &stage_targets(stage),
                     }),
                     multiview_mask: None,
@@ -160,6 +178,13 @@ impl Features {
             slope_scale: 1.0,
             clamp: 0.0,
         };
+        // The entities' (gfx.rs `entity_bias`): a layer on a model (the eyes, horse markings)
+        // ties with the opaque model under it only when lifted as much.
+        let entity_bias = wgpu::DepthBiasState {
+            constant: 128,
+            slope_scale: 0.0,
+            clamp: 0.0,
+        };
         let shadow_bias = wgpu::DepthBiasState {
             constant: 128,
             slope_scale: 0.015,
@@ -170,13 +195,19 @@ impl Features {
                 &entity_module,
                 entities,
                 &entity_buffers,
-                kind("entities", "entity", None, PLAIN),
+                kind("entities", "entity", None, entity_bias),
             ),
             text: set(
                 &entity_module,
                 entities,
                 &entity_buffers,
                 kind("text", "entity", Some(wgpu::Face::Back), offset),
+            ),
+            normal_text: set(
+                &entity_module,
+                entities,
+                &entity_buffers,
+                kind("text", "entity", Some(wgpu::Face::Back), PLAIN),
             ),
             crumbling: set(
                 &entity_module,
@@ -221,7 +252,7 @@ impl Features {
                     "additive entities",
                     "lightning",
                     Some(wgpu::Face::Back),
-                    PLAIN,
+                    entity_bias,
                 ),
             ),
             weather: set(

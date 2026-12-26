@@ -2,11 +2,11 @@
 """Make sample worlds with older vanilla servers, for the DataFixer harness.
 
 For each listed version, the official server jar (cached under
-.local/datafix/servers/VERSION/server.jar, beside the shared vanilla data) generates a default world around spawn,
+.local/datafix/servers/VERSION/server.jar, in the private writable root) generates a default world around spawn,
 gets a scene of block entities, entities and items in that version's own save
 format (tools/datafix_scene.py), and a bot player joins (with its inventory filled)
-so that player data exists. The saved world is kept in datafix/worlds/VERSION beside the shared vanilla data
-(.local/datafix in a plain checkout), where every worktree finds it.
+so that player data exists. The saved world is kept in datafix/worlds/VERSION in the private writable root
+(default .local/datafix; override with HORIZON_DATAFIX_ROOT).
 
   datafix_worlds.py [--force] [VERSION...]      (default: every version below)
 """
@@ -25,29 +25,30 @@ import time
 import urllib.request
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+_saved_path = sys.path[:]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import datafix_scene as scene  # noqa: E402
 import datafix_scene_12 as scene12  # noqa: E402
 import lab  # noqa: E402
+import datafix_paths  # noqa: E402
+sys.path[:] = _saved_path  # importing must not leave tools/ shadowing unittest discovery
 
 ROOT = Path(__file__).resolve().parent.parent
-LOCAL = ROOT / '.local' / 'datafix'
-# Old server jars and their worlds are inputs, not outputs: keep them beside the
-# vanilla data, which parallel worktrees share (.local/minecraft links there).
-SHARED = (ROOT / '.local' / 'minecraft').resolve().parent / 'datafix'
-# Worlds saved before 1.17 are only read by branches that carry the fixes for them: until those are
-# integrated they stay in the worktree's own .local, not in the folder every worktree's harness reads.
+writable_root = datafix_paths.writable_root
+
+LOCAL = writable_root()
 LEGACY = {'1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5'}
 
 
 def worlds_dir(name):
-    return LOCAL / 'worlds-pre-1.17' if name.split('-')[0] in LEGACY else SHARED / 'worlds'
+    return LOCAL / 'worlds-pre-1.17' if name.split('-')[0] in LEGACY else LOCAL / 'worlds'
 
 
 VERSIONS = ['1.8.9', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.1', '1.16.5', '1.17.1', '1.18.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.5', '1.20.6', '1.21.1',
-            '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.10', '1.21.11', '26.1', '26.1.2', '26.2']
+            '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.10', '1.21.11', '26.1', '26.1.2', '26.2', '26.3', '26.4']
 # Extra worlds of one version with another world type, for the level.dat generator settings:
 # name -> (version, server.properties). They get no scene, only a joined player.
 VARIANTS = {
@@ -63,6 +64,9 @@ VARIANTS = {
                                  '{"chunk_generator":{"type":"minecraft:surface"},"biome_source":{"type":"minecraft:fixed","options":'
                                  '{"biomes":["minecraft:desert"]}}}'}),
 }
+# A world another one's build makes: name -> that one.
+MADE_WITH = {'1.12.2-flat': '1.12.2'}
+WORLDS = sorted([*VERSIONS, *VARIANTS, *MADE_WITH])
 MANIFEST = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
 LOCK = json.loads((ROOT / 'research-lock.json').read_text())['java_runtimes']
 BOT = 'Upgrader'
@@ -70,7 +74,7 @@ UUID_BASE = 0x6000
 
 
 def version_meta(version):
-    path = SHARED / 'servers' / version / 'version.json'
+    path = LOCAL / 'servers' / version / 'version.json'
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         manifest = json.load(urllib.request.urlopen(MANIFEST))
@@ -84,7 +88,7 @@ def version_meta(version):
 
 def server_jar(version):
     """The server jar, its DataVersion (None before 1.9: no DataVersion) and protocol."""
-    path = SHARED / 'servers' / version / 'server.jar'
+    path = LOCAL / 'servers' / version / 'server.jar'
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         download = version_meta(version)['downloads']['server']
@@ -115,7 +119,7 @@ def platform():
 
 def java(version):
     """The java executable for a server version: Mojang's runtime of the version's
-    component (pinned in research-lock.json), installed beside the shared data."""
+    component (pinned in research-lock.json), installed in the private writable root."""
     meta = version_meta(version)
     component = meta.get('javaVersion', {}).get('component', 'jre-legacy')
     if component in ('java-runtime-delta', 'java-runtime-epsilon'):
@@ -124,7 +128,7 @@ def java(version):
     if component not in runtimes:
         component = 'java-runtime-gamma'
     pin = runtimes[component]
-    home = SHARED / 'java' / f'{component}-{platform()}'
+    home = LOCAL / 'java' / f'{component}-{platform()}'
     stamp = home / '.complete'
     if not stamp.exists() or stamp.read_text() != pin['manifest_sha1']:
         install_runtime(pin, home)
@@ -138,7 +142,7 @@ def install_runtime(pin, home):
     if hashlib.sha1(data).hexdigest() != pin['manifest_sha1']:
         sys.exit(f'{pin["manifest_url"]}: checksum mismatch')
     shutil.rmtree(home, ignore_errors=True)
-    links = []
+    links, files = [], []
     for name, entry in sorted(json.loads(data)['files'].items()):
         target = home / name
         if entry['type'] == 'directory':
@@ -146,14 +150,20 @@ def install_runtime(pin, home):
         elif entry['type'] == 'link':
             links.append((target, entry['target']))
         else:
-            raw = entry['downloads']['raw']
-            body = urllib.request.urlopen(raw['url']).read()
-            if hashlib.sha1(body).hexdigest() != raw['sha1']:
-                sys.exit(f'{name}: checksum mismatch')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(body)
-            if entry.get('executable'):
-                target.chmod(0o755)
+            files.append((name, target, entry))
+
+    def fetch(file):
+        name, target, entry = file
+        raw = entry['downloads']['raw']
+        body = urllib.request.urlopen(raw['url']).read()
+        if hashlib.sha1(body).hexdigest() != raw['sha1']:
+            raise SystemExit(f'{name}: checksum mismatch')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        if entry.get('executable'):
+            target.chmod(0o755)
+    with ThreadPoolExecutor(max_workers=16) as pool:  # hundreds of small files: minutes one after the other
+        list(pool.map(fetch, files))
     for target, to in links:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(to)
@@ -164,9 +174,12 @@ class Server:
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
         (directory / 'eula.txt').write_text('eula=true\n')
-        props = {'server-port': port, 'online-mode': 'false', 'level-name': 'world', 'level-seed': '4242',
+        props = {'server-ip': '127.0.0.1', 'server-port': port, 'online-mode': 'false',
+                 'level-name': 'world', 'level-seed': '4242',
                  'view-distance': '4', 'simulation-distance': '4', 'spawn-protection': '0', 'sync-chunk-writes': 'true',
-                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1'}
+                 'enable-rcon': 'false', 'enable-query': 'false', 'max-tick-time': '-1',
+                 # 26.3 turned the whitelist on by default, which refuses the bot; older servers ignore the key.
+                 'white-list': 'false'}
         if packs:
             props['initial-enabled-packs'] = ','.join(['vanilla', *packs])
         props.update(props_override or {})
@@ -249,18 +262,35 @@ class Bot:
             self.send(0, mcstring(name) + b'\x01' + lab.offline_uuid(name).bytes)
         else:
             self.send(0, mcstring(name) + lab.offline_uuid(name).bytes)
+        self.finish_login()
+        if protocol >= 764:
+            self.configure()
+        threading.Thread(target=self.idle, daemon=True).start()
+
+    def finish_login(self):
+        pending = None
         while True:
             pid, data = self.receive()
             if pid == 3:
-                self.threshold = lab.parse_varint(data, 0)[1]
+                threshold = lab.parse_varint(data, 0)[1]
+                if self.protocol >= 778:
+                    # 26.4 stages the threshold until the server applies the
+                    # compression option. The acknowledgment itself is unframed.
+                    pending = threshold
+                else:
+                    self.threshold = threshold
+            elif pid == 6 and self.protocol >= 778:  # apply options
+                self.send(5)
+                if data[0] & 2 and pending is not None:
+                    self.threshold = pending
             elif pid == 2:
-                break
+                if self.protocol >= 764:
+                    self.send(3)  # login acknowledged -> configuration
+                if self.protocol >= 778 and data[-1] & 2 and pending is not None:
+                    self.threshold = pending
+                return
             elif pid == 0:
                 raise RuntimeError(f'login refused: {data!r}')
-        if protocol >= 764:
-            self.send(3)  # login acknowledged -> configuration
-            self.configure()
-        threading.Thread(target=self.idle, daemon=True).start()
 
     def configure(self):
         old = self.protocol < 766  # 1.20.2 - 1.20.4 packet ids
@@ -287,7 +317,7 @@ class Bot:
                 return False
             pos, n = lab.parse_varint(data, pos)
             return data[pos:pos + n] == b'minecraft'
-        except IndexError:
+        except (IndexError, ValueError):
             return False
 
     def idle(self):
@@ -322,6 +352,8 @@ class Bot:
             shift += 7
             if not b & 0x80:
                 return value
+            if shift >= 35:  # five 7-bit groups: VarInt.read throws on a sixth
+                raise ValueError('VarInt too big')
 
     def send(self, packet_id, payload=b''):
         body = lab.varint(packet_id) + payload

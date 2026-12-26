@@ -35,14 +35,21 @@ pub fn is_zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
 }
-/// `DoorBlock.isWoodenDoor`: a door a hand opens, which is any but iron.
+/// Whether the block at `p` is a `DoorBlock` (`instanceof DoorBlock`).
+fn is_door(w: &MobWorld, p: [i32; 3]) -> bool {
+    w.facts
+        .get(w.world.block(p[0], p[1], p[2]))
+        .has_class("DoorBlock")
+}
+/// `DoorBlock.isWoodenDoor`: a `DoorBlock` a hand opens (excluding iron;
+/// `MobWorld` does not carry `BlockSetType.canOpenByHand` yet).
 pub fn wooden_door(w: &MobWorld, p: [i32; 3]) -> bool {
-    let name = w.block_name(p[0], p[1], p[2]);
-    name.ends_with("_door") && name != "minecraft:iron_door"
+    is_door(w, p) && w.block_name(p[0], p[1], p[2]) != "minecraft:iron_door"
 }
 /// `DoorInteractGoal`'s door: where it is and whether one is there.
 #[derive(Clone, Debug, Default)]
@@ -90,7 +97,7 @@ impl Interact {
             return false;
         }
         let d = self.door;
-        if !w.block_name(d[0], d[1], d[2]).ends_with("_door") {
+        if !is_door(w, d) {
             self.has_door = false;
             return false;
         }
@@ -99,7 +106,7 @@ impl Interact {
     /// `DoorInteractGoal.setOpen`.
     fn set_open(&self, cx: &mut Cx, open: bool) {
         let d = self.door;
-        if self.has_door && cx.w.block_name(d[0], d[1], d[2]).ends_with("_door") {
+        if self.has_door && is_door(cx.w, d) {
             cx.events.push(MobEvent::SetDoorOpen { pos: d, open });
         }
     }
@@ -153,7 +160,11 @@ impl BreakDoor {
     /// `BreakDoorGoal.canUse` after `DoorInteractGoal.canUse`.
     fn can_break(&mut self, m: &Mob, w: &MobWorld) -> bool {
         self.interact.can_use(m, w)
-            && w.mob_griefing
+            // NeoForge: `EventHooks.canEntityGrief` for the zombie, then the
+            // door's `canEntityDestroy`; `LivingDestroyBlockEvent` comes at
+            // the break.
+            && w.can_grief(m.id)
+            && w.can_entity_destroy(m.id, self.interact.door, true)
             && self.valid_difficulty(w)
             && !self.interact.is_open(w)
     }
@@ -203,7 +214,9 @@ impl Goal for BreakDoor {
                 data: 0,
             });
             if !m.ai.swinging {
-                m.swing();
+                // `swingForAttack(getUsedItemHand())`: the off hand while its
+                // flag is set, whether or not a use is still running.
+                m.swing_for_attack(m.extra.using_off_hand);
             }
         }
         self.break_time += 1;
@@ -217,7 +230,10 @@ impl Goal for BreakDoor {
             self.last_break_progress = progress;
         }
         if self.break_time == DOOR_BREAK_TIME && self.valid_difficulty(cx.w) {
-            cx.events.push(MobEvent::BreakDoor { pos: door });
+            cx.events.push(MobEvent::BreakDoor {
+                mob: m.id,
+                pos: door,
+            });
         }
     }
 }
@@ -265,10 +281,10 @@ pub struct InteractWithDoor {
     doors: Vec<[i32; 3]>,
 }
 impl InteractWithDoor {
-    /// A door mobs open (`MOB_INTERACTABLE_DOORS`) at `p`, and whether it is open.
+    /// A door mobs open (`MOB_INTERACTABLE_DOORS` with `DoorBlock` class) at `p`, and whether it is open.
     fn door_open(w: &MobWorld, p: [i32; 3]) -> Option<bool> {
         let name = w.block_name(p[0], p[1], p[2]);
-        (name.ends_with("_door") && w.has_tag("minecraft:mob_interactable_doors", name))
+        (is_door(w, p) && w.has_tag("minecraft:mob_interactable_doors", name))
             .then(|| w.prop(p[0], p[1], p[2], "open") == Some("true"))
     }
     /// `closeDoorsThatIHaveOpenedOrPassedThrough`.
@@ -341,5 +357,133 @@ impl Goal for InteractWithDoor {
             }
         }
         self.close_doors(m, cx, from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::path::{Path, PathNode, PathType};
+    use std::sync::Arc;
+
+    /// A mod's `EntityMobGriefingEvent` answer for every mob.
+    struct Answer(bool);
+    impl crate::mobs::MobHooks for Answer {
+        fn enderman_anger_suppressed(&self, _: u32, _: &crate::mobs::PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, _: u32, _: bool) -> bool {
+            self.0
+        }
+        fn grief_hooked(&self) -> bool {
+            true
+        }
+        fn living_visibility(&self, _: &crate::mobs::PlayerView, _: u32, v: f64) -> f64 {
+            v
+        }
+    }
+
+    /// `BreakDoorGoal.canUse` asks `canEntityGrief` for the zombie: on Hard,
+    /// with the rule on, a zombie walking into a wooden door may break it,
+    /// and a mod that denies it griefing keeps the door.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hard_zombie_breaks_a_wooden_door_unless_a_mod_denies_it() {
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            world
+                .chunks
+                .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+            let door = registry.default_state("minecraft:oak_door").unwrap();
+            world.set(0, 65, 0, door).unwrap();
+        };
+        assert!(crate::mobs::world::with_built_test_world(
+            &[],
+            build,
+            |world, types| {
+                let deny = Answer(false);
+                let mut world = world.clone();
+                world.mob_griefing = true;
+                world.difficulty.hard = true;
+                let mut mob = Mob::new(
+                    1,
+                    Arc::new(types.types.get("minecraft:zombie").unwrap().clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                mob.horizontal_collision = true;
+                let node = |z| PathNode {
+                    x: 0,
+                    y: 64,
+                    z,
+                    kind: PathType::Walkable,
+                };
+                mob.ai.nav.path = Some(Path {
+                    nodes: vec![node(0), node(1)],
+                    next: 0,
+                    target: [0, 64, 1],
+                    dist_to_target: 0.0,
+                    reached: true,
+                });
+                let mut goal = BreakDoor::zombie();
+                assert!(goal.can_break(&mob, &world), "the rule lets it break");
+                world.mob_hooks = Some(&deny);
+                assert!(!goal.can_break(&mob, &world), "the mod keeps the door");
+                // The door's own answer comes after griefing: no keeps it, yes
+                // breaks it, and with griefing off a yes breaks nothing.
+                for (door, breaks) in [
+                    (
+                        &Door {
+                            griefing: true,
+                            may: false,
+                        },
+                        false,
+                    ),
+                    (
+                        &Door {
+                            griefing: true,
+                            may: true,
+                        },
+                        true,
+                    ),
+                    (
+                        &Door {
+                            griefing: false,
+                            may: true,
+                        },
+                        false,
+                    ),
+                ] {
+                    world.mob_hooks = Some(door);
+                    assert_eq!(goal.can_break(&mob, &world), breaks, "{}", door.may);
+                }
+            }
+        ));
+    }
+
+    /// Griefing as `griefing`, and `may` for whether the zombie may destroy
+    /// the door at (0, 65, 0).
+    struct Door {
+        griefing: bool,
+        may: bool,
+    }
+    impl crate::mobs::MobHooks for Door {
+        fn enderman_anger_suppressed(&self, _: u32, _: &crate::mobs::PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, _: u32, _: bool) -> bool {
+            self.griefing
+        }
+        fn grief_hooked(&self) -> bool {
+            true
+        }
+        fn living_visibility(&self, _: &crate::mobs::PlayerView, _: u32, v: f64) -> f64 {
+            v
+        }
+        fn can_entity_destroy(&self, _: u32, pos: [i32; 3], vanilla: bool) -> bool {
+            assert_eq!(pos, [0, 65, 0]);
+            assert!(vanilla);
+            self.may
+        }
     }
 }

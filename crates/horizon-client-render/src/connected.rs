@@ -5,6 +5,7 @@
 //!
 //! The rules and the tile geometry are `horizon_optifine::ctm`'s.
 
+use crate::resource_source::ResourceSource;
 use crate::sprites::Sprites;
 use horizon_optifine::ctm::{
     self, Connect, Method, Orient, Rule, Tile,
@@ -13,7 +14,6 @@ use horizon_optifine::ctm::{
 use horizon_world::block_state_properties::BlockProperties;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use std::collections::HashMap;
-use std::path::Path;
 
 /// A tile as the mesher draws it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,13 +62,17 @@ struct LoadedRule {
     overlay: OverlayJoin,
 }
 
-/// What an overlay rule joins: `connectBlocks` as state ids and `connectTiles` as sprite
-/// layers (sorted), and its tint.
+/// What a rule joins in place of `connect`: an overlay's `connectBlocks` as state ids and
+/// `connectTiles` as sprite layers (sorted), and its tint; or another method's
+/// `horizon.connectBlocks` as state ids.
 #[derive(Default)]
 struct OverlayJoin {
     states: Vec<u32>,
     tiles: Vec<u16>,
     tint: Option<(i32, Option<u32>)>,
+    /// `horizon.connectBlocks` is set: its list replaces `connect` even when none of the
+    /// blocks it names is loaded (then the rule joins nothing).
+    listed: bool,
 }
 
 impl OverlayJoin {
@@ -104,6 +108,9 @@ pub struct ConnectedTextures {
     /// By block state: the sprite of its model's face on each side (`connect=tile`); empty
     /// when no rule connects by tile.
     face_layers: Vec<[u16; 6]>,
+    /// By block state: cached collision shape height (`max(Axis::Y)`, `0.0` for empty, `None` for
+    /// uncached/dynamic states); empty when no rule uses `horizon.connectHeight`.
+    collision_heights: Vec<Option<f32>>,
 }
 
 /// `list` appended to `lists`, as its range there.
@@ -127,6 +134,12 @@ fn sprite_name(resource: &str) -> String {
 }
 
 impl ConnectedTextures {
+    /// Whether a face may read the block two above it (`horizon.connectHeight`'s probe over a
+    /// neighbour diagonally above), so a write reaches further than a face's own neighbours.
+    pub fn reads_two_above(&self) -> bool {
+        !self.collision_heights.is_empty()
+    }
+
     /// The sprites `rules` match by name (`matchTiles`, `connectTiles`), for
     /// [`Sprites::keep_apart`]: before the models insert theirs.
     pub fn matched_sprites(rules: &[Rule]) -> Vec<String> {
@@ -138,13 +151,18 @@ impl ConnectedTextures {
     }
 
     /// Loaded rules with their tiles inserted into `sprites` (before it finishes).
-    /// `face_layer` answers a block state's sprite on a side, for rules that connect by tile.
+    /// `is_pane` answers whether a block state belongs to the bars/pane class (`IronBarsBlock`),
+    /// `face_layer` answers a block state's sprite on a side for rules that connect by tile, and
+    /// `collision_height` answers a block state's cached collision height (`0.0` for empty, `None`
+    /// for uncached/dynamic states) for rules using `horizon.connectHeight`.
     pub fn load(
-        root: &Path,
+        _root: &ResourceSource,
         mut rules: Vec<Rule>,
         registry: &BlockRegistry,
         sprites: &mut Sprites,
+        is_pane: impl Fn(BlockStateId) -> bool,
         mut face_layer: impl FnMut(BlockStateId, Face) -> Option<u32>,
+        collision_height: impl Fn(BlockStateId) -> Option<f32>,
     ) -> Self {
         // Rules with a custom name load no tiles: section meshes see no block entity.
         rules.retain(|r| r.name.is_none());
@@ -153,6 +171,17 @@ impl ConnectedTextures {
         if rules.is_empty() {
             return Self::default();
         }
+        // The tiles decode side by side; the loop below inserts them in rule order, under the
+        // same names.
+        let tiles: Vec<String> = rules
+            .iter()
+            .flat_map(|rule| &rule.tiles)
+            .filter_map(|tile| match tile {
+                Tile::Texture(path) => Some(sprite_name(path)),
+                _ => None,
+            })
+            .collect();
+        sprites.prefetch(tiles.iter().map(String::as_str));
         let loaded = rules
             .into_iter()
             .filter_map(|rule| {
@@ -165,8 +194,8 @@ impl ConnectedTextures {
                         Tile::Texture(path) => {
                             // A tile among the textures is that sprite, under its own name.
                             let layer = match sprite_name(path) {
-                                name if name != *path => sprites.insert(root, &name)?,
-                                _ => sprites.insert_file(root, path)?,
+                                name if name != *path => sprites.insert(&name)?,
+                                _ => sprites.insert_file(path)?,
                             };
                             Ok(TileLayer::Layer {
                                 layer: u16::try_from(layer)?,
@@ -195,7 +224,13 @@ impl ConnectedTextures {
                 .state(BlockStateId(id))
                 .map(|s| (s.name.as_str(), &s.properties))
         });
-        let mut out = Self::build(loaded, states, |name| sprites.layers.get(name).copied());
+        let mut out = Self::build(
+            loaded,
+            states,
+            |name| sprites.layers.get(name).copied(),
+            is_pane,
+            &mut face_layer,
+        );
         if out
             .rules
             .iter()
@@ -208,63 +243,74 @@ impl ConnectedTextures {
                 })
                 .collect();
         }
-        // Panes whose sprites tile rules name (`matchTiles=glass`) are connected too, by a rule
-        // that can draw on them: here, one naming no block (a rule naming the pane is in its
-        // own list already).
-        for id in (0..out.states.len()).filter(|_| !out.by_layer.is_empty()) {
-            let pane = registry
-                .state(BlockStateId(id as u32))
-                .is_some_and(|s| s.name.ends_with("glass_pane"));
-            if pane && !out.states[id].has_rules {
-                out.states[id].has_rules = Face::ALL.into_iter().any(|f| {
-                    face_layer(BlockStateId(id as u32), f).is_some_and(|l| {
-                        out.list(&out.by_layer, l as usize)
-                            .iter()
-                            .any(|&i| out.rules[usize::from(i)].rule.match_blocks.is_empty())
-                    })
-                });
-            }
+        if out.rules.iter().any(|r| r.rule.connect_height.is_some()) {
+            out.collision_heights = (0..registry.len() as u32)
+                .map(|id| collision_height(BlockStateId(id)))
+                .collect();
         }
         out
     }
 
     /// The lookups for `rules` (already ordered) over every block state (`None` for an id the
-    /// registry skips), `layer` answering a sprite name's layer.
+    /// registry skips), `layer` answering a sprite name's layer, `is_pane` answering whether a
+    /// block state belongs to the bars/pane class (`IronBarsBlock`), and `face_layer` answering a
+    /// block state's sprite on a side.
     fn build<'a>(
         rules: Vec<LoadedRule>,
         states: impl Iterator<Item = Option<(&'a str, &'a BlockProperties)>>,
         layer: impl Fn(&str) -> Option<u32>,
+        is_pane: impl Fn(BlockStateId) -> bool,
+        mut face_layer: impl FnMut(BlockStateId, Face) -> Option<u32>,
     ) -> Self {
         let mut out = Self {
             rules,
             ..Self::default()
         };
         let states: Vec<_> = states.collect();
-        // Each block's states, for `connectBlocks` and `tintBlock`.
+        // Each block's states, for `connectBlocks`, `horizon.connectBlocks` and `tintBlock`.
         let mut block_states: HashMap<&str, Vec<u32>> = HashMap::new();
-        if out.rules.iter().any(|r| r.rule.method.is_overlay()) {
+        if out
+            .rules
+            .iter()
+            .any(|r| r.rule.method.is_overlay() || !r.rule.horizon_connect_blocks.is_empty())
+        {
             for (id, state) in states.iter().enumerate() {
                 if let Some((name, _)) = state {
                     block_states.entry(name).or_default().push(id as u32);
                 }
             }
         }
+        // The states `matches` names, sorted.
+        let resolve = |matches: &[horizon_optifine::BlockMatch]| {
+            let mut ids: Vec<u32> = Vec::new();
+            for m in matches {
+                let candidates = block_states
+                    .get(m.id.as_str())
+                    .map_or(&[][..], Vec::as_slice);
+                ids.extend(candidates.iter().filter(|&&id| {
+                    states[id as usize].is_some_and(|(name, props)| {
+                        m.matches(name, |k| props.get(k).map(String::as_str))
+                    })
+                }));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        // Another method joins the blocks `horizon.connectBlocks` lists (parsed for those only).
+        for r in out
+            .rules
+            .iter_mut()
+            .filter(|r| !r.rule.horizon_connect_blocks.is_empty())
+        {
+            r.overlay.states = resolve(&r.rule.horizon_connect_blocks);
+            r.overlay.listed = true;
+        }
         for r in out.rules.iter_mut().filter(|r| r.rule.method.is_overlay()) {
             let rule = &r.rule;
             // `connectBlocks` and `connectTiles` are "only for method overlay".
             if rule.method == Method::Overlay {
-                for m in &rule.connect_blocks {
-                    let candidates = block_states
-                        .get(m.id.as_str())
-                        .map_or(&[][..], Vec::as_slice);
-                    r.overlay.states.extend(candidates.iter().filter(|&&id| {
-                        states[id as usize].is_some_and(|(name, props)| {
-                            m.matches(name, |k| props.get(k).map(String::as_str))
-                        })
-                    }));
-                }
-                r.overlay.states.sort_unstable();
-                r.overlay.states.dedup();
+                r.overlay.states = resolve(&rule.connect_blocks);
                 r.overlay.tiles = rule
                     .connect_tiles
                     .iter()
@@ -343,7 +389,7 @@ impl ConnectedTextures {
             })
             .collect();
         let mut list = Vec::new();
-        for state in states {
+        for (id, state) in states.into_iter().enumerate() {
             let Some((name, props)) = state else {
                 out.by_state.push((0, 0));
                 out.states.push(StateInfo::default());
@@ -377,7 +423,21 @@ impl ConnectedTextures {
                         .filter(|&&i| out.rules[usize::from(i)].rule.matches_block(name, prop)),
                 );
             }
-            out.states.last_mut().expect("pushed above").has_rules = !list.is_empty();
+            let state_id = BlockStateId(id as u32);
+            let mut has_rules = !list.is_empty();
+            // Panes whose sprites tile rules name (`matchTiles=glass`) are connected too, by a
+            // rule that can draw on them: here, one naming no block (a rule naming the pane is
+            // in its own list already).
+            if !has_rules && !out.by_layer.is_empty() && is_pane(state_id) {
+                has_rules = Face::ALL.into_iter().any(|f| {
+                    face_layer(state_id, f).is_some_and(|l| {
+                        out.list(&out.by_layer, l as usize)
+                            .iter()
+                            .any(|&i| out.rules[usize::from(i)].rule.match_blocks.is_empty())
+                    })
+                });
+            }
+            out.states.last_mut().expect("pushed above").has_rules = has_rules;
             let range = push_list(&mut out.lists, &list);
             out.by_state.push(range);
         }
@@ -531,7 +591,6 @@ impl ConnectedTextures {
 
     /// One rule on a face: `None` when it doesn't apply, picks `<skip>` or draws an overlay
     /// (handed to `overlay`: the rules after it still choose the face's own sprite).
-    #[allow(clippy::too_many_arguments)]
     fn apply<'b>(
         &self,
         r: &LoadedRule,
@@ -561,23 +620,40 @@ impl ConnectedTextures {
         let join = &r.overlay;
         let joins = |offset: [i32; 3]| {
             let other = neighbour(offset);
-            if join.any() {
-                // An overlay joins the blocks it is drawn beside.
-                return join.states.binary_search(&other).is_ok()
+            let block_joins = if join.listed || join.any() {
+                // An overlay joins the blocks it is drawn beside; another method the blocks
+                // `horizon.connectBlocks` lists.
+                join.states.binary_search(&other).is_ok()
                     || self
                         .face_layers
                         .get(other as usize)
-                        .is_some_and(|f| join.tiles.binary_search(&f[face as usize]).is_ok());
-            }
-            match rule.connect {
-                Connect::Block => {
-                    self.states.get(other as usize).map(|s| s.block) == Some(info.block)
+                        .is_some_and(|f| join.tiles.binary_search(&f[face as usize]).is_ok())
+            } else {
+                match rule.connect {
+                    Connect::Block => {
+                        self.states.get(other as usize).map(|s| s.block) == Some(info.block)
+                    }
+                    Connect::State => other == state,
+                    Connect::Tile => self
+                        .face_layers
+                        .get(other as usize)
+                        .is_some_and(|f| f[face as usize] == layer),
                 }
-                Connect::State => other == state,
-                Connect::Tile => self
-                    .face_layers
-                    .get(other as usize)
-                    .is_some_and(|f| f[face as usize] == layer),
+            };
+            if !block_joins {
+                return false;
+            }
+            match &rule.connect_height {
+                None => true,
+                Some(height_rule) => {
+                    let height = |s: u32| self.collision_heights.get(s as usize).copied().flatten();
+                    height_rule.matches(
+                        height(state),
+                        height(other),
+                        || height(neighbour([0, 1, 0])),
+                        || height(neighbour([offset[0], offset[1] + 1, offset[2]])),
+                    )
+                }
             }
         };
         let axes = |face| match (rule.orient, info.axis) {
@@ -760,6 +836,8 @@ mod tests {
                 | "assets/minecraft/optifine/ctm/aaa/1.png" => Some(3000),
                 _ => None,
             },
+            |_| false,
+            |_, _| None,
         )
     }
 
@@ -1157,6 +1235,160 @@ mod tests {
     }
 
     #[test]
+    fn horizon_connect_blocks_joins_listed_blocks() {
+        let west = |state| [([-1, 0, 0], state)];
+        // Plain ctm joins glass to glass only: stone to the west leaves tile 0.
+        let plain = world(&[("glass.properties", GLASS)]);
+        assert_eq!(pick_in(&plain, 1, 3, Face::North, &west(2)), tile(1000));
+        // horizon.connectBlocks joins the blocks it lists: glass and stone read as one wall.
+        let wall = world(&[(
+            "glass.properties",
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectBlocks=glass stone",
+        )]);
+        assert_eq!(pick_in(&wall, 1, 3, Face::North, &west(2)), tile(1001));
+        assert_eq!(pick_in(&wall, 1, 3, Face::North, &west(1)), tile(1001));
+        // The list is the whole set: glass not listed doesn't join glass.
+        let only_stone = world(&[(
+            "glass.properties",
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectBlocks=stone",
+        )]);
+        assert_eq!(
+            pick_in(&only_stone, 1, 3, Face::North, &west(1)),
+            tile(1000)
+        );
+        assert_eq!(
+            pick_in(&only_stone, 1, 3, Face::North, &west(2)),
+            tile(1001)
+        );
+        // A list naming only blocks that aren't loaded joins nothing, not `connect=block`.
+        let absent = world(&[(
+            "glass.properties",
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectBlocks=nomod:frame",
+        )]);
+        assert_eq!(pick_in(&absent, 1, 3, Face::North, &west(1)), tile(1000));
+    }
+
+    #[test]
+    fn horizon_connect_height_joins_by_collision_height_and_above_or_side_clauses() {
+        // State 0 air (0.0), 1 glass (0.5, low roof), 2 stone (1.0, full block),
+        // 3 oak_log y (0.5), 4 oak_log x (0.75), 5 door lower (None, uncached), 6 door upper (0.0).
+        let heights = vec![
+            Some(0.0),
+            Some(0.5),
+            Some(1.0),
+            Some(0.5),
+            Some(0.75),
+            None,
+            Some(0.0),
+        ];
+        let with_heights = |rule_text: &str| {
+            let mut ctm = world(&[("roof.properties", rule_text)]);
+            ctm.collision_heights = heights.clone();
+            ctm
+        };
+
+        // Relative height: oak_log y (0.5) joins oak_log y (0.5) but not oak_log x (0.75).
+        let same = with_heights(
+            "matchBlocks=oak_log\nmethod=ctm\ntiles=0-46\nconnect=block\nhorizon.connectHeight=same",
+        );
+        assert_eq!(
+            pick_in(&same, 3, 0, Face::North, &[([-1, 0, 0], 3)]),
+            tile(1001)
+        );
+        assert_eq!(
+            pick_in(&same, 3, 0, Face::North, &[([-1, 0, 0], 4)]),
+            tile(1000)
+        );
+
+        // Exact neighbour height with horizon.connectBlocks: glass (0.5) joins stone (1.0) only.
+        let exact = with_heights(
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectBlocks=glass stone\nhorizon.connectHeight=1.0",
+        );
+        assert_eq!(
+            pick_in(&exact, 1, 3, Face::North, &[([-1, 0, 0], 2)]),
+            tile(1001)
+        );
+        assert_eq!(
+            pick_in(&exact, 1, 3, Face::North, &[([-1, 0, 0], 1)]),
+            tile(1000)
+        );
+
+        // Above-or-side clause: glass (0.5) joins glass (0.5) to the west when either the block
+        // above self or the west neighbour has collision height >= 1.0.
+        let above_or_side = with_heights(
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectHeight=above_or_side:>=1",
+        );
+        assert_eq!(
+            pick_in(
+                &above_or_side,
+                1,
+                3,
+                Face::North,
+                &[([-1, 0, 0], 1), ([0, 1, 0], 2)],
+            ),
+            tile(1001)
+        );
+        assert_eq!(
+            pick_in(
+                &above_or_side,
+                1,
+                3,
+                Face::North,
+                &[([-1, 0, 0], 1), ([0, 1, 0], 0)],
+            ),
+            tile(1000)
+        );
+        // The `side` half of `above_or_side:>=1`: air above, full stone to the west.
+        let above_or_side_wall = with_heights(
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectBlocks=glass stone\nhorizon.connectHeight=above_or_side:>=1",
+        );
+        assert_eq!(
+            pick_in(
+                &above_or_side_wall,
+                1,
+                3,
+                Face::North,
+                &[([-1, 0, 0], 2), ([0, 1, 0], 0)],
+            ),
+            tile(1001)
+        );
+
+        // Side-above clause: joins west glass (0.5) when a solid block sits above the west block.
+        let side_above = with_heights(
+            "matchBlocks=glass\nmethod=ctm\ntiles=0-46\nhorizon.connectHeight=side_above:>0",
+        );
+        assert_eq!(
+            pick_in(
+                &side_above,
+                1,
+                3,
+                Face::North,
+                &[([-1, 0, 0], 1), ([-1, 1, 0], 2)],
+            ),
+            tile(1001)
+        );
+        assert_eq!(
+            pick_in(
+                &side_above,
+                1,
+                3,
+                Face::North,
+                &[([-1, 0, 0], 1), ([-1, 1, 0], 0)],
+            ),
+            tile(1000)
+        );
+
+        // Uncached collision shape (`None`) never falsely matches a height rule.
+        let uncached = with_heights(
+            "matchBlocks=oak_door\nmethod=ctm\ntiles=0-46\nconnect=block\nhorizon.connectHeight=same",
+        );
+        assert_eq!(
+            pick_in(&uncached, 5, 0, Face::North, &[([-1, 0, 0], 5)]),
+            tile(1000)
+        );
+    }
+
+    #[test]
     fn overlay_methods_pick_like_their_own() {
         let ctm = world(&[
             (
@@ -1325,6 +1557,8 @@ mod tests {
             )]),
             states.iter().map(|(n, p)| Some((*n, p))),
             |_| None,
+            |_| true,
+            |_, _| None,
         );
         let (post, north, east) = ([0.5, 0.5], [0.5, 0.2], [0.8, 0.5]);
         assert!(ctm.stacked_pane_hides(0, 1, post));
@@ -1339,6 +1573,34 @@ mod tests {
         // Another block, or a pane without rules, hides nothing.
         assert!(!ctm.stacked_pane_hides(1, 2, post));
         assert!(!ctm.stacked_pane_hides(3, 3, post));
+    }
+
+    #[test]
+    fn tile_rules_recognise_panes_by_class_not_name() {
+        let north: BlockProperties = [("north".into(), "true".into())].into_iter().collect();
+        // 0..=1: mod pane (`IronBarsBlock`), 2..=3: iron bars (`IronBarsBlock`),
+        // 4..=5: `*_glass_pane` name without `IronBarsBlock`.
+        let names = [
+            "mod:crystal_pane",
+            "mod:crystal_pane",
+            "minecraft:iron_bars",
+            "minecraft:iron_bars",
+            "mod:fake_glass_pane",
+            "mod:fake_glass_pane",
+        ];
+        let ctm = ConnectedTextures::build(
+            rules(&[(
+                "tile.properties",
+                "matchTiles=crystal\nmethod=ctm\ntiles=0-46",
+            )]),
+            names.iter().map(|n| Some((*n, &north))),
+            |name| (name == "minecraft:block/crystal").then_some(5),
+            |id| matches!(id.0, 0..=3),
+            |_, _| Some(5),
+        );
+        assert!(ctm.stacked_pane_hides(0, 1, [0.5, 0.5]));
+        assert!(ctm.stacked_pane_hides(2, 3, [0.5, 0.5]));
+        assert!(!ctm.stacked_pane_hides(4, 5, [0.5, 0.5]));
     }
 
     #[test]

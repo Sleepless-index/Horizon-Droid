@@ -8,7 +8,6 @@ import platform
 import subprocess
 import random
 import struct
-import math
 try:
     from . import lab, test_rust_parity as base, test_player_hurt_parity as hurt
 except ImportError:
@@ -37,7 +36,7 @@ def storage_corpus(catalog):
         return f
     for i,f in enumerate(hurt.corpus()):yield extend(f,i%2==0)
     template=extend(next(hurt.corpus()))
-    clean=copy.deepcopy(template['ops'][0]);clean.update(damage=bits(8),blocked=bits(0),ability_invulnerable=False,scales=False,attacker=0,owner=0,can_harm=True,difficulties=[2,2,2],fail=-1,reset_cooldown=True)
+    clean=copy.deepcopy(template['ops'][0]);clean.update(damage=bits(8),blocked=None,ability_invulnerable=False,scales=False,attacker=0,owner=0,can_harm=True,difficulties=[2,2,2],fail=-1,reset_cooldown=True)
     for health in values:
         for absorption in values:
             f=copy.deepcopy(template);f.update(health=bits(health),absorption=bits(absorption),cooldown=0,last_hurt=bits(0));f['ops']=[dict(clean,damage=bits(v),pack=i%2==0) for i,v in enumerate([1,2,4,8,16,32,64])];yield f
@@ -50,6 +49,10 @@ def corpus(catalog):
     rng=random.Random(0x494d4d554e45434f)
     for i,f in enumerate(storage_corpus(catalog)):
         for o in f['ops']:
+            # 26.4: applyItemBlocking returns Optional<Float>; null is "nothing
+            # blocked" (the 26.3 corpus spelled that as a 0.0 amount). Keep
+            # present-0.0 on odd fixtures so both spellings are pinned.
+            if o.get('blocked')=='00000000' and i%2==0:o['blocked']=None
             o.update(removed=False,permanent=o['invulnerable'],temporary=False,creative=False,fire_immune=False,fall_immune=False,fall=False,drowning=False,rule_drowning=True,rule_fall=True,rule_fire=True,rule_freeze=True,changing=False,pearl=False,loaded=True)
             if i%3==0:
                 for k in ['removed','temporary','creative','fire_immune','fall_immune','fall','drowning','changing','pearl']:o[k]=rng.randrange(8)==0
@@ -77,9 +80,9 @@ def main():
         run(['java','-Xmx512M','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.VanillaServerPlayerCombatOracle',mode,path],side+'-'+mode)
     java('server','export',build);states=json.loads((build/'catalog.json').read_text());fixtures=list(corpus(states));inputs=build/'inputs.txt';inputs.write_text(''.join(json.dumps(value,separators=(',',':'))+'\n' for value in fixtures),encoding='utf-8')
     fixture_paths=[inputs,build/'catalog.json',build/'ids.json',build/'slots.json',build/'head.json'];tested_fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+    run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-    binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+    binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary,'server_player_combat_fixture',build],'rust')
     run([binary,'server_player_combat_fixture',build,'--live'],'rust-live')
     base.compare(build/'rust.txt',build/'rust-live.txt');references=[]

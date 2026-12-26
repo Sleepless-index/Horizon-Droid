@@ -7,6 +7,7 @@
 //! `continueDestroyBlock`, `stopDestroyBlock`).
 //!
 //! What those read and do in the world is behind [`HandWorld`].
+pub use mod_api::client::first_person::Hand;
 
 /// The ranged item state read by the first-person hand renderer.
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +16,9 @@ pub enum ItemPose {
     /// A STAB swing (`SwingAnimationType` 2): a spear's jab.
     Stab,
     Using,
+    /// A held-up sword or other `blocks_attacks` item that is no shield
+    /// (`ItemUseAnimation.BLOCK`): turned across the body.
+    Block,
     Eat {
         remaining: f32,
         duration: f32,
@@ -37,7 +41,7 @@ pub enum ItemPose {
     /// A spear being charged (`ItemUseAnimation.SPEAR`): the time held and
     /// the ticks since its last hit's feedback.
     Spear {
-        kinetic: crate::spear::Kinetic,
+        timing: crate::spear::UseTiming,
         time_held: f32,
         ticks_since_hit: f32,
     },
@@ -84,18 +88,26 @@ pub fn item_pose(left: bool, inverse_height: f32, attack: f32, pose: ItemPose) -
     if matches!(pose, ItemPose::Using) {
         return m;
     }
+    if matches!(pose, ItemPose::Block) {
+        // `FirstPersonHandsAndItemsRenderer` case BLOCK, after the arm's place.
+        return m
+            * Mat4::from_translation(Vec3::new(invert * -0.14142136, 0.08, 0.14142136))
+            * Mat4::from_rotation_x((-102.25f32).to_radians())
+            * Mat4::from_rotation_y((invert * 13.365f32).to_radians())
+            * Mat4::from_rotation_z((invert * 78.05f32).to_radians());
+    }
     if let ItemPose::Brush { remaining, partial } = pose {
         return m * brush_transform(left, remaining, partial);
     }
     // The spear's own place in the hand, without the equip height.
     if let ItemPose::Spear {
-        kinetic,
+        timing,
         time_held,
         ticks_since_hit,
     } = pose
     {
         return Mat4::from_translation(Vec3::new(invert * 0.56, -0.52, -0.72))
-            * crate::spear::first_person_use(&kinetic, ticks_since_hit, time_held, !left);
+            * crate::spear::first_person_use(&timing, ticks_since_hit, time_held, !left);
     }
     if matches!(pose, ItemPose::Stab) {
         return m * crate::spear::first_person_attack(attack, !left);
@@ -203,7 +215,9 @@ pub fn legacy_item_pose(
             * Mat4::from_scale(Vec3::splat(0.4))
     };
     let m = match pose {
-        _ if block => {
+        // A sword in use with the BLOCK animation (a server's `blocks_attacks` sword) blocks as
+        // 1.8.9's did too.
+        _ if block || matches!(pose, ItemPose::Block) => {
             // doBlockTransformations.
             first_person(attack)
                 * Mat4::from_translation(Vec3::new(-0.5, 0.2, 0.0))
@@ -461,16 +475,6 @@ pub fn hands_to_render(held: [Option<(&str, bool)>; 2], using: Option<(Hand, &st
     }
 }
 
-/// `InteractionHand`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hand {
-    Main,
-    Off,
-}
-impl Hand {
-    pub const BOTH: [Hand; 2] = [Hand::Main, Hand::Off];
-}
-
 /// `SwingAnimation`: its type (`SwingAnimationType` ordinal) and duration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwingAnimation {
@@ -483,6 +487,11 @@ impl SwingAnimation {
         kind: 1,
         duration: 6,
     };
+}
+impl Default for SwingAnimation {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// `LivingEntity.SwingDescription`.
@@ -577,22 +586,12 @@ pub fn swing_duration(
 }
 
 /// `FirstPersonHandsAndItems`' equip heights.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HandHeights {
     pub main: f32,
     pub old_main: f32,
     pub off: f32,
     pub old_off: f32,
-}
-impl Default for HandHeights {
-    fn default() -> Self {
-        HandHeights {
-            main: 0.0,
-            old_main: 0.0,
-            off: 0.0,
-            old_off: 0.0,
-        }
-    }
 }
 impl HandHeights {
     /// `FirstPersonHandsAndItems.tick`'s heights. `changed` says per hand
@@ -653,6 +652,17 @@ pub fn equip_displacement(height: f32, swap_animation_scale: f32) -> f32 {
     swap_animation_scale * (1.0 - height)
 }
 
+/// `Mth.wrapDegrees`: an angle difference in -180..=180.
+fn wrap_degrees(d: f32) -> f32 {
+    let d = d % 360.0;
+    if d >= 180.0 {
+        d - 360.0
+    } else if d < -180.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
 /// `LocalPlayer.xBob` and `yBob`: the hands lag behind the view when it
 /// turns. `LocalPlayer.applyInput` eases them halfway to the rotation every
 /// tick; `FirstPersonHandsAndItemsRenderer` turns the hands by a tenth of
@@ -663,6 +673,8 @@ pub struct HandSway {
     pub y_bob: f32,
     pub x_bob_o: f32,
     pub y_bob_o: f32,
+    /// The yaw `tick_wrapped` has followed so far, unwrapped like vanilla's.
+    y_rot: f32,
 }
 impl HandSway {
     /// `LocalPlayer.applyInput` with the player's `getXRot` and `getYRot`.
@@ -672,13 +684,24 @@ impl HandSway {
         self.x_bob += (x_rot - self.x_bob) * 0.5;
         self.y_bob += (y_rot - self.y_bob) * 0.5;
     }
+    /// `tick` for a yaw kept in -180..180 (a boat turns its rider through the wrap). Vanilla's
+    /// yaw runs on without wrapping, so `yRot - yBob` is always the short way round; this
+    /// follows the wrapped yaw by its short steps to give `tick` the same unwrapped yaw.
+    pub fn tick_wrapped(&mut self, x_rot: f32, y_rot: f32) {
+        self.y_rot += wrap_degrees(y_rot - self.y_rot);
+        self.tick(x_rot, self.y_rot);
+    }
     /// The degrees the hands turn about X, then Y, before either is drawn:
     /// `(viewXRot - xBob) * 0.1` and `(viewYRot - yBob) * 0.1`, the bobs
     /// interpolated as `extractRenderState` does.
+    #[horizon_mod_api_macros::replaceable]
     pub fn rotation(&self, partial: f32, view_x_rot: f32, view_y_rot: f32) -> [f32; 2] {
         let x_bob = crate::camera::lerp(partial, self.x_bob_o, self.x_bob);
         let y_bob = crate::camera::lerp(partial, self.y_bob_o, self.y_bob);
-        [(view_x_rot - x_bob) * 0.1, (view_y_rot - y_bob) * 0.1]
+        [
+            (view_x_rot - x_bob) * 0.1,
+            wrap_degrees(view_y_rot - y_bob) * 0.1,
+        ]
     }
     /// The hands' view space to camera-relative world space, turned by the
     /// sway. The hand pass draws with the camera's view, whose rotation a
@@ -718,8 +741,12 @@ impl UseResult {
     }
 }
 pub use horizon_items::use_animation::consumable_animation;
+
 /// What the click handling reads and does in the world.
 pub trait HandWorld {
+    /// What a break keeps of the main-hand stack it began with
+    /// (`destroyingItem`): the stack itself in the game.
+    type Held: Clone + Default + PartialEq;
     fn hit(&mut self) -> Hit;
     fn is_air(&mut self, pos: [i32; 3]) -> bool;
     /// `MultiPlayerGameMode.localPlayerMode`.
@@ -756,13 +783,13 @@ pub trait HandWorld {
     fn destroy_progress(&mut self, pos: [i32; 3]) -> f32;
     /// `MultiPlayerGameMode.destroyBlock`.
     fn destroy_block(&mut self, pos: [i32; 3]) -> bool;
-    /// A key for the main-hand stack, kept as `destroyingItem`.
-    fn main_hand_key(&mut self) -> String;
+    /// The main-hand stack, kept as `destroyingItem`.
+    fn main_hand_key(&mut self) -> Self::Held;
     /// `ItemStack.isSameItemSameComponents(selected, destroyingItem)` for
-    /// the stack `main_hand_key` gave when the break started. Vanilla keeps
-    /// a reference to that stack, so it compares what it holds now.
-    fn same_destroying_item(&mut self, key: &str) -> bool {
-        self.main_hand_key() == key
+    /// what `main_hand_key` gave when the break started. Vanilla keeps a
+    /// reference to that stack, so it compares what it holds now.
+    fn same_destroying_item(&mut self, began: &Self::Held) -> bool {
+        self.main_hand_key() == *began
     }
     /// Breaking progress shown (`destroyBlockProgress`), or cleared with `None`.
     fn destroy_stage(&mut self, pos: [i32; 3], stage: Option<i32>);
@@ -784,33 +811,32 @@ pub trait HandWorld {
     fn release_using(&mut self);
 }
 
-/// `MultiPlayerGameMode`'s block breaking.
+/// `MultiPlayerGameMode`'s block breaking; `H` is the `HandWorld`'s `Held`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Destroying {
+pub struct Destroying<H = String> {
     pub delay: i32,
     pub active: bool,
     pub pos: [i32; 3],
     pub face: u8,
-    pub item: String,
+    pub item: H,
     pub progress: f32,
     pub ticks: f32,
 }
-impl Default for Destroying {
-    /// `destroyBlockPos` starts at (-1, -1, -1) and `destroyingItem` empty
-    /// (an empty key).
+impl<H: Default> Default for Destroying<H> {
+    /// `destroyBlockPos` starts at (-1, -1, -1) and `destroyingItem` empty.
     fn default() -> Self {
         Destroying {
             delay: 0,
             active: false,
             pos: [-1; 3],
             face: 0,
-            item: String::new(),
+            item: H::default(),
             progress: 0.0,
             ticks: 0.0,
         }
     }
 }
-impl Destroying {
+impl<H> Destroying<H> {
     /// `getDestroyStage`.
     pub fn stage(&self) -> i32 {
         if self.progress > 0.0 {
@@ -819,11 +845,11 @@ impl Destroying {
             -1
         }
     }
-    fn same_target(&self, w: &mut impl HandWorld, pos: [i32; 3]) -> bool {
+    fn same_target(&self, w: &mut impl HandWorld<Held = H>, pos: [i32; 3]) -> bool {
         pos == self.pos && w.same_destroying_item(&self.item)
     }
     /// `startDestroyBlock`.
-    pub fn start(&mut self, w: &mut impl HandWorld, pos: [i32; 3], face: u8) -> bool {
+    pub fn start(&mut self, w: &mut impl HandWorld<Held = H>, pos: [i32; 3], face: u8) -> bool {
         if w.block_action_restricted(pos) || !w.within_border(pos) {
             return false;
         }
@@ -850,7 +876,7 @@ impl Destroying {
         true
     }
     /// `stopDestroyBlock`.
-    pub fn stop(&mut self, w: &mut impl HandWorld) {
+    pub fn stop(&mut self, w: &mut impl HandWorld<Held = H>) {
         if self.active {
             self.active = false;
             self.progress = 0.0;
@@ -859,7 +885,12 @@ impl Destroying {
         }
     }
     /// `continueDestroyBlock`: true while the hand keeps swinging.
-    pub fn continue_destroy(&mut self, w: &mut impl HandWorld, pos: [i32; 3], face: u8) -> bool {
+    pub fn continue_destroy(
+        &mut self,
+        w: &mut impl HandWorld<Held = H>,
+        pos: [i32; 3],
+        face: u8,
+    ) -> bool {
         if self.delay > 0 {
             self.delay -= 1;
             return true;
@@ -894,15 +925,15 @@ impl Destroying {
 
 /// `Minecraft`'s attack and use handling.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Clicks {
+pub struct Clicks<H = String> {
     pub miss_time: i32,
     pub right_click_delay: i32,
-    pub destroying: Destroying,
+    pub destroying: Destroying<H>,
 }
-impl Clicks {
+impl<H> Clicks<H> {
     /// `Minecraft.startAttack`: whether the click ended the attack (broke
     /// the block outright).
-    pub fn start_attack(&mut self, w: &mut impl HandWorld) -> bool {
+    pub fn start_attack(&mut self, w: &mut impl HandWorld<Held = H>) -> bool {
         if self.miss_time > 0 || w.hands_busy() {
             return false;
         }
@@ -945,7 +976,7 @@ impl Clicks {
         end
     }
     /// `Minecraft.continueAttack`.
-    pub fn continue_attack(&mut self, w: &mut impl HandWorld, down: bool) {
+    pub fn continue_attack(&mut self, w: &mut impl HandWorld<Held = H>, down: bool) {
         if !down {
             self.miss_time = 0;
         }
@@ -963,7 +994,7 @@ impl Clicks {
         }
     }
     /// `Minecraft.startUseItem`.
-    pub fn start_use_item(&mut self, w: &mut impl HandWorld) {
+    pub fn start_use_item(&mut self, w: &mut impl HandWorld<Held = H>) {
         if self.destroying.active {
             return;
         }
@@ -1025,7 +1056,7 @@ impl Clicks {
     /// the mouse grabbed.
     pub fn tick(
         &mut self,
-        w: &mut impl HandWorld,
+        w: &mut impl HandWorld<Held = H>,
         attack_clicks: u32,
         use_clicks: u32,
         attack_down: bool,
@@ -1058,221 +1089,11 @@ impl Clicks {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn equip_displacement_uses_the_visible_items_scale() {
-        use horizon_assets::item_model::{ClientItem, ItemModels, StackView};
-        use serde_json::json;
-
-        let mut models = ItemModels::default();
-        for (item, scale) in [("minecraft:spear", 1.95), ("minecraft:sword", 1.0)] {
-            models.definitions.insert(
-                item.into(),
-                ClientItem::decode(&json!({
-                    "model": { "type": "minecraft:empty" },
-                    "swap_animation_scale": scale,
-                }))
-                .unwrap(),
-            );
-            models.prototypes.insert(
-                item.into(),
-                [("minecraft:item_model".into(), json!(item))].into(),
-            );
-        }
-        let spear = StackView::new("minecraft:spear", 1);
-        let sword = StackView::new("minecraft:sword", 1);
-        let height = 0.5;
-        // The model of the visible stack determines each hand's displacement.
-        assert_eq!(
-            equip_displacement(height, models.swap_animation_scale(&spear)),
-            0.975
-        );
-        assert_eq!(
-            equip_displacement(height, models.swap_animation_scale(&sword)),
-            0.5
-        );
-        assert_eq!(
-            equip_displacement(1.0, models.swap_animation_scale(&spear)),
-            0.0
-        );
-
-        // A component override (such as a resource-pack model) takes precedence.
-        let mut overridden = spear;
-        overridden.patch.insert(
-            "minecraft:item_model".into(),
-            Some(json!("minecraft:sword")),
-        );
-        assert_eq!(
-            equip_displacement(height, models.swap_animation_scale(&overridden)),
-            0.5
-        );
-    }
-
-    /// #4583: while a boat turns the player steadily, the hands keep their
-    /// place on screen through every frame of a tick.
-    #[test]
-    fn the_hands_hold_still_on_screen_while_a_boat_turns() {
-        const TURN: f32 = 10.0;
-        let mut sway = HandSway::default();
-        let mut yaw = 0.0;
-        for _ in 0..30 {
-            sway.tick(0.0, yaw);
-            yaw += TURN;
-        }
-        let on_screen = |partial: f32| {
-            let camera = crate::camera::Camera {
-                y_rot: yaw - TURN * (1.0 - partial),
-                ..Default::default()
-            };
-            crate::camera::view_matrix(camera.y_rot, 0.0) * sway.to_world(partial, &camera)
-        };
-        let first = on_screen(0.0);
-        for partial in [0.25, 0.5, 0.75, 0.99] {
-            let frame = on_screen(partial);
-            assert!(frame.abs_diff_eq(first, 1.0e-3), "{partial}: {frame:?}");
-        }
-    }
-    #[test]
-    fn drawing_a_bow_or_holding_a_charged_crossbow_hides_a_hand() {
-        let (bow, apple) = (
-            Some(("minecraft:bow", false)),
-            Some(("minecraft:apple", false)),
-        );
-        let charged = Some(("minecraft:crossbow", true));
-        assert_eq!(hands_to_render([apple, apple], None), [true, true]);
-        assert_eq!(hands_to_render([bow, apple], None), [true, true]);
-        assert_eq!(hands_to_render([charged, apple], None), [true, false]);
-        assert_eq!(hands_to_render([apple, charged], None), [true, true]);
-        let drawing = |hand| Some((hand, "minecraft:bow"));
-        assert_eq!(
-            hands_to_render([bow, apple], drawing(Hand::Main)),
-            [true, false]
-        );
-        assert_eq!(
-            hands_to_render([apple, bow], drawing(Hand::Off)),
-            [false, true]
-        );
-        let eating = |hand| Some((hand, "minecraft:apple"));
-        assert_eq!(
-            hands_to_render([apple, charged], eating(Hand::Main)),
-            [true, false]
-        );
-        assert_eq!(
-            hands_to_render([charged, apple], eating(Hand::Off)),
-            [true, true]
-        );
-    }
-    #[test]
-    fn a_swing_lasts_its_duration_and_restarts_after_half() {
-        let mut s = SwingState::default();
-        assert!(s.start_if_able(Hand::Main, SwingAnimation::DEFAULT, 6));
-        let mut seen = Vec::new();
-        for _ in 0..9 {
-            s.tick();
-            seen.push(s.animation);
-        }
-        assert_eq!(
-            seen,
-            [
-                0.0,
-                1.0 / 6.0,
-                2.0 / 6.0,
-                0.5,
-                4.0 / 6.0,
-                5.0 / 6.0,
-                1.0,
-                0.0,
-                0.0
-            ]
-        );
-        assert!(!s.swinging());
-        s.start_if_able(Hand::Main, SwingAnimation::DEFAULT, 6);
-        s.tick();
-        s.tick();
-        assert!(!s.start_if_able(Hand::Main, SwingAnimation::DEFAULT, 6));
-        s.tick();
-        s.tick();
-        assert!(s.start_if_able(Hand::Main, SwingAnimation::DEFAULT, 6));
-        s.tick();
-        // Restarting the same swing wraps forward rather than snapping back.
-        assert_eq!(
-            s.animation(0.5),
-            (s.old_animation + s.animation + 1.0) / 2.0
-        );
-    }
-    #[test]
-    fn haste_shortens_and_fatigue_lengthens_swings() {
-        let d = SwingAnimation::DEFAULT;
-        assert_eq!(swing_duration(d, None, None), 6);
-        assert_eq!(swing_duration(d, Some(1), Some(0)), 4);
-        assert_eq!(swing_duration(d, None, Some(2)), 12);
-    }
-
-    #[test]
-    fn legacy_hand_puts_a_flat_item_where_1_8_9_drew_it() {
-        use glam::{Mat4, Vec3};
-        // At rest, the item's centre (model (0.5, 0.5, 0.5)) ends where 1.8.9's chain puts it:
-        // translate(0.56, -0.52, -0.72) . rotY(45) . scale(0.4) . translate((0, 4, 2) / 16)
-        // . ... . scale(0.5) . translate(-0.5): the centre is (0, 0.25, 0.125) scaled by 0.4,
-        // turned 45 degrees about Y.
-        let pose = legacy_item_pose(false, 0.0, 0.0, ItemPose::Swing, false).unwrap();
-        let layer = modern_flat_display(false) * Mat4::from_translation(Vec3::splat(-0.5));
-        let centre = (pose * layer).transform_point3(Vec3::splat(0.5));
-        let c45 = std::f32::consts::FRAC_1_SQRT_2;
-        let expected = Vec3::new(0.56 + 0.05 * c45, -0.52 + 0.1, -0.72 + 0.05 * c45);
-        assert!(centre.abs_diff_eq(expected, 1e-4), "{centre} vs {expected}");
-        // The left arm mirrors it.
-        let left = legacy_item_pose(true, 0.0, 0.0, ItemPose::Swing, false).unwrap();
-        let left_layer = modern_flat_display(true) * Mat4::from_translation(Vec3::splat(-0.5));
-        let l = (left * left_layer).transform_point3(Vec3::splat(0.5));
-        assert!(l.abs_diff_eq(Vec3::new(-expected.x, expected.y, expected.z), 1e-4));
-        // Lowered by the equip height: 0.6 of it, straight down.
-        let low = legacy_item_pose(false, 0.5, 0.0, ItemPose::Swing, false).unwrap();
-        let c = (low * layer).transform_point3(Vec3::splat(0.5));
-        assert!(c.abs_diff_eq(expected - Vec3::new(0.0, 0.3, 0.0), 1e-4));
-        // A blocking sword sits elsewhere, and poses 1.8.9 lacked stay modern.
-        let block = legacy_item_pose(false, 0.0, 0.0, ItemPose::Using, true).unwrap();
-        assert!(
-            !(block * layer)
-                .transform_point3(Vec3::splat(0.5))
-                .abs_diff_eq(expected, 0.01)
-        );
-        let trident = ItemPose::Trident { ticks_used: 3.0 };
-        assert!(legacy_item_pose(false, 0.0, 0.0, trident, false).is_none());
-    }
-
-    #[test]
-    fn legacy_hand_does_not_dip_after_a_hit() {
-        // Just after a hit the attack strength is 0: 26.3 lowers the main hand to 0,
-        // 1.8.9 keeps it up (it only lowers on an item change).
-        let mut modern = HandHeights {
-            main: 1.0,
-            old_main: 1.0,
-            off: 1.0,
-            old_off: 1.0,
-        };
-        let mut legacy = modern;
-        modern.tick_with(false, 0.0, [false; 2], false);
-        legacy.tick_with(false, 0.0, [false; 2], true);
-        assert!((modern.main - 0.6).abs() < 1e-6, "falls 0.4 a tick");
-        assert_eq!(legacy.main, 1.0);
-        // An item change still lowers it.
-        legacy.tick_with(false, 1.0, [true, false], true);
-        assert!((legacy.main - 0.6).abs() < 1e-6);
-    }
-
-    #[test]
-    fn the_flat_display_check_knows_vanillas_matrix() {
-        let m = modern_flat_display(false) * glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
-        assert!(is_modern_flat_display(&m, false));
-        assert!(!is_modern_flat_display(&m, true));
-        assert!(!is_modern_flat_display(&glam::Mat4::IDENTITY, false));
-    }
-}
+mod tests;
 
 #[cfg(test)]
+// Expected matrices are float32 replays printed at full precision.
+#[allow(clippy::excessive_precision)]
 mod item_pose_tests {
     use super::*;
     #[test]
@@ -1286,6 +1107,8 @@ mod item_pose_tests {
     fn one_handed_maps_follow_render_one_handed_map() {
         // PoseStack.last().pose() from vanilla's renderOneHandedMap
         // transforms (column-major), for (left, inverse height, attack).
+        // The non-trivial cases use 26.4's `Mth` (nearest-entry table)
+        // values, taken from the 26.4 client jar.
         let cases: [(bool, f32, f32, [f32; 16]); 3] = [
             (
                 false,
@@ -1301,21 +1124,21 @@ mod item_pose_tests {
                 0.25,
                 0.3,
                 [
-                    0.86894435,
-                    -0.34686038,
-                    -0.35302067,
+                    0.868948102,
+                    -0.346851796,
+                    -0.353019923,
                     0.0,
                     0.0,
-                    0.713303,
-                    -0.70085573,
+                    0.713310957,
+                    -0.700847685,
                     0.0,
-                    0.4949098,
-                    0.6090046,
-                    0.61982065,
+                    0.494903266,
+                    0.609000266,
+                    0.619830191,
                     0.0,
-                    -0.1406033,
-                    -0.9197687,
-                    -0.9926984,
+                    -0.140610456,
+                    -0.919800997,
+                    -0.992698312,
                     1.0,
                 ],
             ),
@@ -1324,21 +1147,21 @@ mod item_pose_tests {
                 0.6,
                 0.85,
                 [
-                    0.9919303,
-                    0.024030307,
-                    0.12448644,
+                    0.991936445,
+                    0.0240120664,
+                    0.124440774,
                     0.0,
                     0.0,
-                    0.9818737,
-                    -0.18953651,
+                    0.981887519,
+                    -0.189464808,
                     0.0,
-                    -0.12678458,
-                    0.18800701,
-                    0.97395027,
+                    -0.126736283,
+                    0.187937051,
+                    0.973969996,
                     0.0,
-                    0.5136029,
-                    -1.1862278,
-                    -0.88621765,
+                    0.513649404,
+                    -1.1861999,
+                    -0.886192024,
                     1.0,
                 ],
             ),
@@ -1374,16 +1197,16 @@ mod item_pose_tests {
                 0.65913033, -1.1543381, -0.73980355, 1.0,
             ]),
             (true, 0.25, 0.3, [
-                -0.4967606, 0.84289914, -0.20676011, 0.0,
-                0.7202682, 0.2674863, -0.6400506, 0.0,
-                -0.4841926, -0.46687466, -0.7399901, 0.0,
-                -0.59715486, -1.4160433, -0.7328731, 1.0,
+                -0.496764183, 0.842899859, -0.206748933, 0.0,
+                0.720257163, 0.267488271, -0.640062213, 0.0,
+                -0.484205425, -0.466872513, -0.73998332, 0.0,
+                -0.597159564, -1.41607976, -0.732875586, 1.0,
             ]),
             (false, 0.6, 0.85, [
-                -0.47358897, -0.8403256, -0.2637542, 0.0,
-                0.081554025, 0.25634, -0.96313995, 0.0,
-                0.87696207, -0.47764266, -0.052867785, 0.0,
-                0.61887383, -1.6482887, -0.7229744, 1.0,
+                -0.47355181, -0.840320408, -0.263837963, 0.0,
+                0.0816560537, 0.256377965, -0.963121355, 0.0,
+                0.876972735, -0.477631807, -0.0527910516, 0.0,
+                0.618886769, -1.64829361, -0.722987831, 1.0,
             ]),
         ];
         for (left, inverse_height, attack, want) in one {
@@ -1522,60 +1345,7 @@ mod item_pose_tests {
 }
 
 #[cfg(test)]
-mod continuous_use_tests {
-    use super::*;
-    #[test]
-    fn eating_and_throwing_have_use_poses_not_attack_poses() {
-        let swing = item_pose(false, 0.0, 0.3, ItemPose::Swing);
-        assert_ne!(
-            swing,
-            item_pose(
-                false,
-                0.0,
-                0.3,
-                ItemPose::Eat {
-                    remaining: 10.0,
-                    duration: 32.0,
-                    partial: 0.5
-                }
-            )
-        );
-        assert_ne!(
-            swing,
-            item_pose(false, 0.0, 0.3, ItemPose::Trident { ticks_used: 5.0 })
-        );
-        assert_ne!(swing, item_pose(false, 0.0, 0.3, ItemPose::Using));
-    }
-}
+mod continuous_use_tests;
 
 #[cfg(test)]
-mod action_result_tests {
-    use super::*;
-    #[test]
-    fn only_successful_actions_swing_once() {
-        assert!(UseResult::Success { swing: true }.should_swing(2, 2));
-        for result in [
-            UseResult::Fail,
-            UseResult::Pass,
-            UseResult::Success { swing: false },
-        ] {
-            assert!(!result.should_swing(2, 2));
-        }
-        assert!(!UseResult::Success { swing: true }.should_swing(2, 3));
-    }
-    #[test]
-    fn consumption_pose_requires_eat_or_drink_animation() {
-        use horizon_world::consumable::UseAnimation::*;
-        assert_eq!(consumable_animation(&serde_json::json!({})), Eat);
-        assert_eq!(
-            consumable_animation(&serde_json::json!({"animation":"drink"})),
-            Drink
-        );
-        for animation in ["none", "block", "bow", "brush"] {
-            assert_eq!(
-                consumable_animation(&serde_json::json!({"animation":animation})),
-                None
-            );
-        }
-    }
-}
+mod action_result_tests;

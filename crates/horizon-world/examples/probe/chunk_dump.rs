@@ -4,6 +4,8 @@
 //! With HORIZON_SCAN set, one rectangle lists the structure starts in it.
 //! HORIZON_DATAPACKS names a world's datapacks folder of folder packs, each
 //! enabled after vanilla in name order (tools/test_datapack_worldgen_parity.py).
+//! HORIZON_PRESET selects a world preset for noise generation (default
+//! minecraft:normal); HORIZON_FLAT still takes precedence.
 //! HORIZON_SAVED_STARTS names a JSON file of saved starts (`[{"id", "chunk":
 //! [x, z], "pieces": [...]}]`, jigsaw pieces as a save lists them) that take
 //! the place of the starts generation builds in their chunks.
@@ -13,24 +15,32 @@
 //! order HORIZON_ORDER lists), each with its eight neighbours so feature spill
 //! persists, exactly as the oracle does.
 //! For every target chunk this prints `chunk X Z`, one `q QY NAME...` line per
-//! quart layer (16 columns, z-major), one `y Y ID...` line per block row and
+//! quart layer of the stored, upscaled biomes (16 columns, z-major), one `y Y ID...` line per block row and
 //! one `be X Y Z CANONICAL_NBT` line per block entity and one `t block|fluid
 //! NAME X Y Z PRIORITY` line per scheduled tick.
 use crate::support::common::tag;
-use horizon_core::position::ChunkPos;
-use horizon_world::{
-    DATA_VERSION,
-    nbt::Tag,
-    registry::BlockRegistry,
-    worldgen::{
-        biome::BiomeId,
-        blending::{BlendingData, Direction8, OldChunk, OldWorld, Sides},
-        generator::{GeneratorData, OverworldGenerator, ProtoChunk},
-        overrides::{PackFile, WorldgenOverrides},
-    },
+use horizon_core::{
+    biome::obfuscate_seed,
+    position::{BlockPos, ChunkPos},
 };
+#[path = "../datapacks/reader.rs"]
+mod pack_reader;
 use serde_json::Value;
 use std::{collections::HashMap, fmt::Write as _, fs, io::Write as _, path::Path, sync::Arc};
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        DATA_VERSION,
+        registry::BlockRegistry,
+        worldgen::{
+            biome::BiomeId,
+            biome_chunk::BiomeRegion,
+            blending::{BlendingData, Direction8, OldChunk, OldWorld, Sides},
+            generator::{FlatSettings, GeneratorData, OverworldGenerator, ProtoChunk},
+            overrides::WorldgenOverrides,
+        },
+    },
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -46,6 +56,43 @@ fn registry(resources: &Path) -> Result<&'static BlockRegistry, Error> {
         ("defaults", tag(&facts["defaults"])),
     ]))?;
     Ok(Box::leak(Box::new(registry)))
+}
+
+/// A `flat_level_generator_preset`'s settings, from the client resources' data.
+fn flat_preset(resources: &Path, id: &str) -> Result<FlatSettings, Error> {
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let file = resources.join(format!(
+        "data/{namespace}/worldgen/flat_level_generator_preset/{path}.json"
+    ));
+    let json: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+    let s = &json["settings"];
+    let layers = s["layers"]
+        .as_array()
+        .ok_or("preset layers")?
+        .iter()
+        .map(|l| {
+            let block = l["block"].as_str().ok_or("layer block")?.to_owned();
+            Ok((block, l["height"].as_i64().ok_or("layer height")? as i32))
+        })
+        .collect::<Result<_, Error>>()?;
+    let structure_overrides = match &s["structure_overrides"] {
+        Value::Array(sets) => Some(
+            sets.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        Value::String(set) => Some(vec![set.clone()]),
+        _ => None,
+    };
+    Ok(FlatSettings {
+        structure_candidates: None,
+        layers,
+        biome: s["biome"].as_str().unwrap_or("minecraft:plains").to_owned(),
+        structure_overrides,
+        features: s["features"].as_bool().unwrap_or(false),
+        lakes: s["lakes"].as_bool().unwrap_or(false),
+    })
 }
 
 /// Type-prefixed scalars with sorted compound keys, as the oracle prints them.
@@ -108,46 +155,24 @@ fn canonical(tag: &Tag, out: &mut String) {
 
 /// HORIZON_DATAPACKS: a world's datapacks folder of folder packs, each enabled
 /// after vanilla in name order, as the oracle selects them.
-fn datapacks(dir: &Path) -> Result<WorldgenOverrides, Error> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
+fn datapacks(
+    dir: &Path,
+    preset: Option<&str>,
+) -> Result<(WorldgenOverrides, Option<String>), Error> {
     let mut packs: Vec<_> = fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.join("pack.mcmeta").exists())
         .collect();
     packs.sort();
-    let mut overrides = WorldgenOverrides::default();
-    for pack in packs {
-        let id = format!(
-            "file/{}",
-            pack.file_name().unwrap_or_default().to_string_lossy()
-        );
-        let mut files = Vec::new();
-        walk(&pack, &pack.join("data"), &mut files);
-        for file in files {
-            let read = || fs::read_to_string(pack.join(&file)).ok();
-            if let PackFile::Unreadable = overrides.add_file(&id, &file, read) {
-                return Err(format!("{id}: {file}: unreadable").into());
-            }
-        }
-    }
-    for warning in overrides.finish(|_| true) {
-        eprintln!("data pack worldgen: {warning}");
-    }
-    Ok(overrides)
+    let preset_file = preset.map(|id| {
+        let (namespace, name) = id.split_once(':').unwrap_or(("minecraft", id));
+        format!("data/{namespace}/worldgen/world_preset/{name}.json")
+    });
+    pack_reader::overrides(
+        &packs.iter().map(|p| p.as_path()).collect::<Vec<_>>(),
+        preset_file.as_deref(),
+    )
 }
 
 /// HORIZON_OLD_CHUNKS=SEED:x0,z0,x1,z1: chunks another seed generated that
@@ -237,7 +262,12 @@ pub fn main() -> Result<(), Error> {
     let mut args = crate::args().skip(1);
     let resources = std::path::PathBuf::from(args.next().ok_or("client resource directory")?);
     let seed: i64 = args.next().ok_or("seed")?.parse()?;
-    let dimension = format!("minecraft:{}", args.next().ok_or("dimension")?);
+    let dimension = args.next().ok_or("dimension")?;
+    let dimension = if dimension.contains(':') {
+        dimension
+    } else {
+        format!("minecraft:{dimension}")
+    };
     let rects = args
         .map(|rect| {
             let v: Vec<i32> = rect.split(',').map(str::parse).collect::<Result<_, _>>()?;
@@ -260,16 +290,52 @@ pub fn main() -> Result<(), Error> {
         }
         return Ok(());
     }
-    let overrides = match std::env::var_os("HORIZON_DATAPACKS") {
-        Some(dir) => datapacks(Path::new(&dir))?,
-        None => WorldgenOverrides::default(),
+    let flat = std::env::var("HORIZON_FLAT");
+    let preset = std::env::var("HORIZON_PRESET").unwrap_or_else(|_| "minecraft:normal".into());
+    let preset = if preset.contains(':') {
+        preset
+    } else {
+        format!("minecraft:{preset}")
+    };
+    let preset = preset.as_str();
+    let (overrides, preset_text) = match std::env::var_os("HORIZON_DATAPACKS") {
+        Some(dir) => datapacks(Path::new(&dir), flat.is_err().then_some(preset))?,
+        None => (WorldgenOverrides::default(), None),
     };
     let data = GeneratorData::load_with(&resources.join("worldgen"), blocks, &overrides)?;
     for warning in data.warnings() {
         eprintln!("data pack worldgen: {warning}");
     }
-    let generator =
-        OverworldGenerator::for_dimension(data.clone(), seed, "minecraft:normal", &dimension)?;
+    // HORIZON_FLAT: a flat_level_generator_preset id; the overworld is that superflat world.
+    let generator = match flat {
+        Ok(preset) => {
+            let flat = flat_preset(&resources, &preset)?;
+            let level_type = "minecraft:overworld".into();
+            OverworldGenerator::flat(data.clone(), seed, &flat, true, &level_type)?
+        }
+        Err(_) => {
+            let stem = preset_text
+                .map(|text| -> Result<Value, Error> {
+                    let mut world_preset: Value = serde_json::from_str(&text)?;
+                    let Some(stem) = world_preset["dimensions"].get_mut(&dimension) else {
+                        return Err(
+                            format!("world preset {preset} has no {dimension} dimension").into(),
+                        );
+                    };
+                    Ok(stem.take())
+                })
+                .transpose()?;
+            OverworldGenerator::for_world_with_settings(
+                data.clone(),
+                seed,
+                preset,
+                &dimension,
+                std::env::var_os("HORIZON_NO_STRUCTURES").is_none(),
+                stem.as_ref(),
+                None,
+            )?
+        }
+    };
     let mut worker = generator.worker();
     let old_spec = std::env::var("HORIZON_OLD_CHUNKS").ok();
     let old_rect = match &old_spec {
@@ -428,12 +494,24 @@ pub fn main() -> Result<(), Error> {
                 let chunk = &chunks[&(x, z)];
                 writeln!(w, "chunk {x} {z}")?;
                 let (min, height) = (chunk.terrain.min_y(), chunk.terrain.height());
+                // 26.4 stores the eight-corner biome zoom, not the raw noise
+                // biome. `CachedChunkBiomeResolver` is this same lookup over
+                // the chunk's one-quart margin of `NoiseBiomeChunk` values.
+                let neighborhood = (z - 1..=z + 1)
+                    .flat_map(|cz| (x - 1..=x + 1).map(move |cx| (cx, cz)))
+                    .map(|(cx, cz)| chunks[&(cx, cz)].biomes().clone())
+                    .collect();
+                let biome_region = BiomeRegion::new(neighborhood, obfuscate_seed(seed))?;
                 for qy in min >> 2..=(min + height - 1) >> 2 {
                     let mut line = format!("q {qy}");
                     for qz in 0..4 {
                         for qx in 0..4 {
+                            let block = BlockPos::new(x * 16 + qx * 4, qy * 4, z * 16 + qz * 4);
+                            let biome = biome_region
+                                .biome(block)
+                                .expect("biome neighborhood covers the target chunk");
                             line.push(' ');
-                            line.push_str(chunk.biome_at(x * 16 + qx * 4, qy * 4, z * 16 + qz * 4));
+                            line.push_str(chunk.data().biome_name(*biome));
                         }
                     }
                     writeln!(w, "{line}")?;

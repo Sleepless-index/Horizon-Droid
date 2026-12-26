@@ -2,13 +2,13 @@
 use crate::{
     Error, Result,
     buf::{
-        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        VarVec3i, Vec3d, Writer,
+        Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, ListN, Long, LpVec3,
+        Nbt, Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid,
+        VarInt, VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
-    item::{Component, DelimitedSlot, Hashed, HashedSlot, Slot, Stack},
+    item::{DelimitedSlot, Hashed, HashedSlot, Slot, Stack},
     packet, packet_enum,
     packets::{
         Empty,
@@ -17,10 +17,35 @@ use crate::{
             Disconnect, KeepAlive, Ping, ResourcePackPop, ResourcePackPush, ResourcePackResponse,
             ServerLinks, StoreCookie, Transfer, UpdateTags,
         },
-        login::Property,
     },
 };
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
+
+mod advancements;
+mod commands;
+mod debug;
+mod hud;
+mod maps;
+mod merchant;
+mod player_info;
+mod waypoints;
+pub use advancements::{Advancement, AdvancementDisplay, SeenAdvancements, UpdateAdvancements};
+pub use commands::{
+    ARGUMENT_TYPES, ArgumentProperties, CommandNode, Commands, MAX_COMMAND_NODES, NodeSuggestions,
+    SUGGESTION_TYPES,
+};
+pub use debug::{
+    DebugBlockValue, DebugChunkValue, DebugEntityValue, DebugEvent, DebugEventPacket, DebugSample,
+    DebugSubscriptionRequest, DebugUpdate, debug_subscription, remote_debug_sample_type,
+};
+pub use hud::{
+    BossAction, BossEvent, NumberFormat, ResetScore, SetDisplayObjective, SetObjective,
+    SetPlayerTeam, SetScore, TeamParameters,
+};
+pub use maps::{MapDecoration, MapItemData, MapPatch, MapPatchOpt};
+pub use merchant::{MerchantOffers, NetCost, NetOffer, Offers};
+pub use player_info::{PlayerInfo, PlayerInfoRemove, PlayerInfoUpdate};
+pub use waypoints::{TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation};
 
 // ---- shared structures -------------------------------------------------
 
@@ -29,14 +54,13 @@ packet!(
     GlobalPos { dimension: String => Ident, pos: [i32; 3] => Pos }
 );
 packet!(
-    /// CommonPlayerSpawnInfo.
+    /// CommonPlayerSpawnInfo. 26.4 dropped the hashed biome seed (biomes come zoomed in the chunks) and
+    /// `isDebug`; the adapters keep both for older servers and clients.
     SpawnInfo {
         dimension_type: i32 => VarInt,
         dimension: String => Ident,
-        seed: i64 => Long,
         game_type: i32 => VarInt,
         previous_game_type: Option<i32> => OptVarInt,
-        debug: bool => Bool,
         flat: bool => Bool,
         last_death: Option<GlobalPos> => Opt<GlobalPos>,
         portal_cooldown: i32 => VarInt,
@@ -70,10 +94,20 @@ packet!(AddEntity {
     head_yaw: i8 => Byte,
     data: i32 => VarInt,
 });
+packet!(
+    /// ClientboundAddEntityMotionPacket: an impulse applied to an entity that already exists.
+    AddEntityMotion { id: i32 => VarInt, impulse: [f64; 3] => LpVec3 }
+);
 packet!(Animate { id: i32 => VarInt, action: u8 => UByte });
 packet!(BlockChangedAck { sequence: i32 => VarInt });
+packet!(
+    /// ClientboundSelectAdvancementsTabPacket: the advancement tab the server keeps for the
+    /// player, or none. `ClientPacketListener.handleSelectAdvancementsTab` opens the screen on
+    /// that tab, and closes it for none.
+    SelectAdvancementsTab { tab: Option<String> => Opt<Ident> }
+);
 packet!(BlockDestruction { id: i32 => VarInt, pos: [i32; 3] => Pos, progress: u8 => UByte });
-packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => Nbt });
+packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => TrustedNbt });
 packet!(BlockUpdate { pos: [i32; 3] => Pos, state: i32 => VarInt });
 // ClientboundAddTransientBlockPacket: a block the client shows for a moment
 // while its section mesh catches up (a falling block that landed).
@@ -90,126 +124,6 @@ packet!(ContainerSetContent {
     items: Vec<Option<Stack>> => List<Slot>,
     carried: Option<Stack> => Slot,
 });
-/// ItemCost.STREAM_CODEC: item, count, then the exact component predicate
-/// (a list of typed component values, with no patch removal count).
-#[derive(Clone, Debug, PartialEq)]
-pub struct NetCost {
-    pub item: i32,
-    pub count: i32,
-    pub components: Vec<(i32, Component)>,
-}
-impl From<Stack> for NetCost {
-    fn from(stack: Stack) -> Self {
-        Self {
-            item: stack.item,
-            count: stack.count,
-            components: stack.added,
-        }
-    }
-}
-impl From<NetCost> for Stack {
-    fn from(cost: NetCost) -> Self {
-        Self {
-            item: cost.item,
-            count: cost.count,
-            added: cost.components,
-            removed: Vec::new(),
-            wire: Default::default(),
-        }
-    }
-}
-/// MerchantOffer.STREAM_CODEC.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NetOffer {
-    pub cost_a: NetCost,
-    pub result: Stack,
-    pub cost_b: Option<NetCost>,
-    pub out_of_stock: bool,
-    pub uses: i32,
-    pub max_uses: i32,
-    pub xp: i32,
-    pub special_price: i32,
-    pub price_multiplier: f32,
-    pub demand: i32,
-}
-pub struct Offers;
-impl Codec<Vec<NetOffer>> for Offers {
-    fn read(r: &mut Reader) -> Result<Vec<NetOffer>> {
-        fn cost(r: &mut Reader) -> Result<NetCost> {
-            let item = r.varint()?;
-            let count = r.varint()?;
-            let n = r.count(r.remaining())?;
-            let mut components = Vec::with_capacity(n.min(64));
-            for _ in 0..n {
-                let kind = r.varint()?;
-                components.push((kind, Component::read(kind, r)?));
-            }
-            Ok(NetCost {
-                item,
-                count,
-                components,
-            })
-        }
-        let n = r.count(r.remaining())?;
-        let mut out = Vec::with_capacity(n.min(64));
-        for _ in 0..n {
-            let cost_a = cost(r)?;
-            let result = Slot::read(r)?.ok_or_else(|| Error::new("empty merchant result"))?;
-            let cost_b = if r.bool()? { Some(cost(r)?) } else { None };
-            out.push(NetOffer {
-                cost_a,
-                result,
-                cost_b,
-                out_of_stock: r.bool()?,
-                uses: r.i32()?,
-                max_uses: r.i32()?,
-                xp: r.i32()?,
-                special_price: r.i32()?,
-                price_multiplier: r.f32()?,
-                demand: r.i32()?,
-            });
-        }
-        Ok(out)
-    }
-    fn write(v: &Vec<NetOffer>, w: &mut Writer) {
-        fn cost(c: &NetCost, w: &mut Writer) {
-            w.varint(c.item);
-            w.varint(c.count);
-            w.varint(c.components.len() as i32);
-            for (kind, value) in &c.components {
-                w.varint(*kind);
-                value.write(*kind, w);
-            }
-        }
-        w.varint(v.len() as i32);
-        for o in v {
-            cost(&o.cost_a, w);
-            Slot::write(&Some(o.result.clone()), w);
-            w.bool(o.cost_b.is_some());
-            if let Some(b) = &o.cost_b {
-                cost(b, w);
-            }
-            w.bool(o.out_of_stock);
-            w.i32(o.uses);
-            w.i32(o.max_uses);
-            w.i32(o.xp);
-            w.i32(o.special_price);
-            w.f32(o.price_multiplier);
-            w.i32(o.demand);
-        }
-    }
-}
-packet!(
-    /// ClientboundMerchantOffersPacket.
-    MerchantOffers {
-        container: i32 => VarInt,
-        offers: Vec<NetOffer> => Offers,
-        level: i32 => VarInt,
-        xp: i32 => VarInt,
-        show_progress: bool => Bool,
-        can_restock: bool => Bool,
-    }
-);
 packet!(ContainerSetData { container: i32 => VarInt, id: i16 => Short, value: i16 => Short });
 // ClientboundCooldownPacket: the cooldown group (an identifier) and the ticks
 // its entry lasts (0 ends it).
@@ -233,7 +147,7 @@ impl Codec<i32> for HolderId {
     fn read(r: &mut Reader) -> Result<i32> {
         match r.varint()? {
             0 => Err(Error::new("inline registry values are not supported")),
-            id => Ok(id - 1),
+            id => Ok(id.wrapping_sub(1)),
         }
     }
     fn write(v: &i32, w: &mut Writer) {
@@ -251,8 +165,8 @@ pub enum DialogHolder {
 impl Codec<DialogHolder> for DialogHolder {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            0 => Self::Direct(r.nbt()?),
-            id => Self::Registry(id - 1),
+            0 => Self::Direct(r.nbt_trusted()?),
+            id => Self::Registry(id.wrapping_sub(1)),
         })
     }
     fn write(v: &Self, w: &mut Writer) {
@@ -269,37 +183,147 @@ packet!(
     /// ClientboundShowDialogPacket.
     ShowDialog { dialog: DialogHolder => DialogHolder }
 );
+/// `ChatTypeDecoration` (`translation_key`, `parameters`, `style`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatTypeDecoration {
+    pub translation_key: String,
+    pub parameters: Vec<i32>,
+    pub style: Tag,
+}
+impl Codec<ChatTypeDecoration> for ChatTypeDecoration {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            translation_key: Str::read(r)?,
+            parameters: List::<VarInt>::read(r)?,
+            style: r.nbt_trusted()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        Str::write(&v.translation_key, w);
+        List::<VarInt>::write(&v.parameters, w);
+        Nbt::write(&v.style, w);
+    }
+}
+impl ChatTypeDecoration {
+    fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        let params: Vec<Tag> = self
+            .parameters
+            .iter()
+            .filter_map(|p| match p {
+                0 => Some(Tag::String(JavaString::from("sender"))),
+                1 => Some(Tag::String(JavaString::from("target"))),
+                2 => Some(Tag::String(JavaString::from("content"))),
+                _ => None,
+            })
+            .collect();
+        Tag::Compound(
+            [
+                (
+                    JavaString::from("translation_key"),
+                    Tag::String(JavaString::from(self.translation_key.as_str())),
+                ),
+                (JavaString::from("parameters"), Tag::List(params)),
+                (JavaString::from("style"), self.style.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// Inline `ChatType` (`chat` and `narration` decorations).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineChatType {
+    pub chat: ChatTypeDecoration,
+    pub narration: ChatTypeDecoration,
+}
+impl Codec<InlineChatType> for InlineChatType {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            chat: ChatTypeDecoration::read(r)?,
+            narration: ChatTypeDecoration::read(r)?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        ChatTypeDecoration::write(&v.chat, w);
+        ChatTypeDecoration::write(&v.narration, w);
+    }
+}
+impl InlineChatType {
+    pub fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        Tag::Compound(
+            [
+                (JavaString::from("chat"), self.chat.to_tag()),
+                (JavaString::from("narration"), self.narration.to_tag()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// `Holder<ChatType>` as `ChatType.STREAM_CODEC` sends it: a `minecraft:chat_type`
+/// registry entry, or an inline `ChatType` (`0` followed by `chat` and `narration`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatTypeHolder {
+    Registry(i32),
+    Direct(InlineChatType),
+}
+impl ChatTypeHolder {
+    pub fn registry_id(&self) -> i32 {
+        match self {
+            Self::Registry(id) => *id,
+            Self::Direct(_) => 0,
+        }
+    }
+}
+impl Codec<ChatTypeHolder> for ChatTypeHolder {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(match r.varint()? {
+            0 => Self::Direct(InlineChatType::read(r)?),
+            id => Self::Registry(id.wrapping_sub(1)),
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        match v {
+            Self::Registry(id) => w.varint(id + 1),
+            Self::Direct(inline) => {
+                w.varint(0);
+                InlineChatType::write(inline, w);
+            }
+        }
+    }
+}
+
 packet!(
     /// ChatType.Bound.
-    ChatTypeBound { chat_type: i32 => HolderId, name: Tag => Nbt, target: Option<Tag> => Opt<Nbt> }
+    ChatTypeBound { chat_type: ChatTypeHolder => ChatTypeHolder, name: Tag => TrustedNbt, target: Option<Tag> => Opt<TrustedNbt> }
 );
-packet!(DisguisedChat { message: Tag => Nbt, chat_type: ChatTypeBound => ChatTypeBound });
+packet!(DisguisedChat { message: Tag => TrustedNbt, chat_type: ChatTypeBound => ChatTypeBound });
 packet!(EntityEvent { id: i32 => Int, event: i8 => Byte });
 /// PositionPath: Linear(end position) or Stepped(list of (position, tick offset)).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PositionPath {
     Linear([f64; 3]),
-    Stepped(Vec<([f64; 3], i32)>),
+    Stepped(Vec<([f64; 3], i32)>, bool),
 }
 impl PositionPath {
     pub fn end(&self) -> [f64; 3] {
         match self {
             Self::Linear(p) => *p,
-            Self::Stepped(steps) => steps.last().map_or([0.0; 3], |s| s.0),
+            Self::Stepped(steps, _) => steps.last().map_or([0.0; 3], |s| s.0),
         }
     }
 }
 impl Codec<PositionPath> for PositionPath {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            1 => {
-                let n = r.count(r.remaining() / 25)?;
-                Self::Stepped(
-                    (0..n)
-                        .map(|_| Ok((Vec3d::read(r)?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
+            1 => Self::Stepped(
+                r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+                r.bool()?,
+            ),
             _ => Self::Linear(Vec3d::read(r)?),
         })
     }
@@ -309,18 +333,19 @@ impl Codec<PositionPath> for PositionPath {
                 w.varint(0);
                 Vec3d::write(p, w);
             }
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
                 w.varint(1);
                 w.varint(steps.len() as i32);
                 for (p, t) in steps {
                     Vec3d::write(p, w);
                     w.varint(*t);
                 }
+                w.bool(*start_immediately);
             }
         }
     }
 }
-packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, on_ground: bool => Bool });
+packet!(EntityPositionSync { id: i32 => VarInt, path: PositionPath => PositionPath, yaw: f32 => Float, pitch: f32 => Float, head_yaw: f32 => Float, on_ground: bool => Bool });
 packet!(ForgetLevelChunk { pos: [i32; 2] => ChunkPos });
 packet!(
     /// ClientboundChunksBiomesPacket.ChunkBiomeData: a column and its
@@ -329,13 +354,27 @@ packet!(
 );
 impl ChunkBiomeData {
     /// `LevelChunk.replaceBiomes`' read: `count` sections' biome
-    /// containers, one after another.
+    /// containers, one after another, a biome per block.
     pub fn biomes(&self, count: usize, biome_bits: u8) -> Result<Vec<crate::chunk::Paletted>> {
+        self.biomes_with(count, crate::chunk::Strategy::BlockBiomes, biome_bits)
+    }
+    /// The same from a server through 26.3, a biome per quart cell.
+    pub fn noise_biomes(
+        &self,
+        count: usize,
+        biome_bits: u8,
+    ) -> Result<Vec<crate::chunk::Paletted>> {
+        self.biomes_with(count, crate::chunk::Strategy::Biomes, biome_bits)
+    }
+    fn biomes_with(
+        &self,
+        count: usize,
+        strategy: crate::chunk::Strategy,
+        biome_bits: u8,
+    ) -> Result<Vec<crate::chunk::Paletted>> {
         let mut r = Reader::new(&self.buffer);
         (0..count)
-            .map(|_| {
-                crate::chunk::Paletted::read(&mut r, crate::chunk::Strategy::Biomes, biome_bits)
-            })
+            .map(|_| crate::chunk::Paletted::read(&mut r, strategy, biome_bits))
             .collect()
     }
     /// `extractChunkData`: the sections' biome containers, in order.
@@ -386,73 +425,11 @@ packet!(Login {
     online_mode: bool => Bool,
     enforces_secure_chat: bool => Bool,
 });
-packet!(
-/// MapDecoration: a registry holder, its map position and rotation, and an
-/// optional name.
-MapDecoration {
-    kind: i32 => VarInt,
-    x: i8 => Byte,
-    y: i8 => Byte,
-    rot: i8 => Byte,
-    name: Option<Tag> => Opt<Nbt>,
-}
-);
-
-/// MapItemSavedData.MapPatch: an empty patch is a zero width.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MapPatch {
-    pub start_x: i32,
-    pub start_y: i32,
-    pub width: i32,
-    pub height: i32,
-    pub colors: Vec<u8>,
-}
-pub struct MapPatchOpt;
-impl Codec<Option<MapPatch>> for MapPatchOpt {
-    fn read(r: &mut Reader) -> Result<Option<MapPatch>> {
-        let width = i32::from(r.u8()?);
-        if width == 0 {
-            return Ok(None);
-        }
-        let height = i32::from(r.u8()?);
-        let start_x = i32::from(r.u8()?);
-        let start_y = i32::from(r.u8()?);
-        let n = r.count(r.remaining())?;
-        let colors = r.bytes(n)?.to_vec();
-        Ok(Some(MapPatch {
-            start_x,
-            start_y,
-            width,
-            height,
-            colors,
-        }))
-    }
-    fn write(patch: &Option<MapPatch>, w: &mut Writer) {
-        let Some(patch) = patch else {
-            w.u8(0);
-            return;
-        };
-        w.u8(patch.width as u8);
-        w.u8(patch.height as u8);
-        w.u8(patch.start_x as u8);
-        w.u8(patch.start_y as u8);
-        w.varint(patch.colors.len() as i32);
-        w.bytes(&patch.colors);
-    }
-}
-
-packet!(MapItemData {
-    map_id: i32 => VarInt,
-    scale: i8 => Byte,
-    locked: bool => Bool,
-    decorations: Option<Vec<MapDecoration>> => Opt<List<MapDecoration>>,
-    patch: Option<MapPatch> => MapPatchOpt,
-});
 /// VecDelta: per-axis deltas in 1/4096 blocks, linear or in timed steps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VecDelta {
     Linear([i16; 3]),
-    Stepped(Vec<([i16; 3], i32)>),
+    Stepped(Vec<([i16; 3], i32)>, bool),
 }
 impl VecDelta {
     /// VecDeltaCodec.decode against a base position: zero deltas keep the
@@ -461,7 +438,9 @@ impl VecDelta {
         let mut out = base;
         for i in 0..3 {
             if delta[i] != 0 {
-                out[i] = ((base[i] * 4096.0).round() as i64 + i64::from(delta[i])) as f64 / 4096.0;
+                out[i] = (horizon_core::jmath::round(base[i] * 4096.0) + i64::from(delta[i]))
+                    as f64
+                    / 4096.0;
             }
         }
         out
@@ -470,13 +449,14 @@ impl VecDelta {
     pub fn end(&self, base: [f64; 3]) -> [f64; 3] {
         match self {
             Self::Linear(d) => Self::apply(base, *d),
-            Self::Stepped(steps) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
+            Self::Stepped(steps, _) => steps.iter().fold(base, |p, (d, _)| Self::apply(p, *d)),
         }
     }
     fn read(r: &mut Reader, steps: usize) -> Result<Self> {
         if steps == 0 {
             return Ok(Self::Linear([r.i16()?, r.i16()?, r.i16()?]));
         }
+        let start_immediately = r.bool()?;
         if steps > r.remaining() / 7 {
             return Err(Error::new("VecDelta with too many steps"));
         }
@@ -487,18 +467,20 @@ impl VecDelta {
                     Ok(([r.i16()?, r.i16()?, r.i16()?], ticks))
                 })
                 .collect::<Result<_>>()?,
+            start_immediately,
         ))
     }
     fn steps(&self) -> usize {
         match self {
             Self::Linear(_) => 0,
-            Self::Stepped(s) => s.len(),
+            Self::Stepped(s, _) => s.len(),
         }
     }
     fn write(&self, w: &mut Writer) {
         match self {
             Self::Linear(d) => d.iter().for_each(|v| w.i16(*v)),
-            Self::Stepped(steps) => {
+            Self::Stepped(steps, start_immediately) => {
+                w.bool(*start_immediately);
                 for (d, ticks) in steps {
                     w.varint(*ticks);
                     d.iter().for_each(|v| w.i16(*v));
@@ -519,6 +501,11 @@ macro_rules! move_entity {
     ($name:ident, pos: $pos:expr, rot: $rot:expr) => {
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub MoveEntity);
+        impl crate::retained::OwnedHeap for $name {
+            fn owned_heap_bytes(&self) -> usize {
+                crate::retained::OwnedHeap::owned_heap_bytes(&self.0)
+            }
+        }
         impl Codec<$name> for $name {
             fn read(r: &mut Reader) -> Result<$name> {
                 Self::read_inner(r).map($name)
@@ -570,7 +557,7 @@ macro_rules! move_entity {
 move_entity!(MoveEntityPos, pos: true, rot: false);
 move_entity!(MoveEntityPosRot, pos: true, rot: true);
 move_entity!(MoveEntityRot, pos: false, rot: true);
-packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => Nbt });
+packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => TrustedNbt });
 // ClientboundMountScreenOpenPacket: a horse's or llama's inventory, with its
 // chest's columns (`getInventoryColumns`).
 packet!(MountScreenOpen { container: i32 => VarInt, columns: i32 => VarInt, entity: i32 => Int });
@@ -588,17 +575,32 @@ packet!(PlayerAbilities { flags: i8 => Byte, flying_speed: f32 => Float, walking
 pub struct PackedSignature;
 impl Codec<(i32, Option<Vec<u8>>)> for PackedSignature {
     fn read(r: &mut Reader) -> Result<(i32, Option<Vec<u8>>)> {
-        let id = r.varint()? - 1;
-        Ok(if id == -1 {
-            (-1, Some(r.bytes(256)?.to_vec()))
-        } else {
-            (id, None)
-        })
+        // MessageSignature.Packed.read: 0 means a full signature follows, anything else is an index
+        // (one less than what is written). A negative index is one vanilla never sends, and taking
+        // it as it came would make the writer's `index + 1` overflow.
+        match r.varint()? {
+            0 => Ok((-1, Some(r.bytes(256)?.to_vec()))),
+            id if id > 0 => Ok((id - 1, None)),
+            id => Err(Error::new(format!("message signature index {id}"))),
+        }
     }
     fn write(v: &(i32, Option<Vec<u8>>), w: &mut Writer) {
         w.varint(v.0 + 1);
         if let Some(sig) = &v.1 {
             w.bytes(sig);
+        }
+    }
+    fn validate(v: &(i32, Option<Vec<u8>>)) -> Result<()> {
+        // The marker and the signature go together: an index carries no bytes, and a full signature
+        // carries exactly 256 of them, which is what the reader expects after a 0.
+        if v.0 < -1 || v.0 == i32::MAX {
+            return Err(Error::new(format!("message signature index {}", v.0)));
+        }
+        match (&v.1, v.0) {
+            (Some(sig), -1) if sig.len() == 256 => Ok(()),
+            (None, -1) => Err(Error::new("a full signature carries its bytes")),
+            (Some(_), _) => Err(Error::new("an index carries no signature bytes")),
+            (None, _) => Ok(()),
         }
     }
 }
@@ -642,7 +644,7 @@ packet!(PlayerChat {
     timestamp: i64 => Long,
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
-    unsigned_content: Option<Tag> => Opt<Nbt>,
+    unsigned_content: Option<Tag> => Opt<TrustedNbt>,
     filter: (i32, Vec<i64>) => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
@@ -651,118 +653,12 @@ packet!(
     /// named by its packed signature.
     DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
 );
-packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
-packet!(PlayerInfoRemove { uuids: Vec<u128> => List<Uuid> });
-/// One ClientboundPlayerInfoUpdatePacket entry; fields are set for the
-/// actions in the packet.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlayerInfo {
-    pub uuid: u128,
-    pub name: Option<String>,
-    pub properties: Vec<Property>,
-    /// RemoteChatSession.Data: session id, key expiry, key, key signature.
-    pub chat_session: Option<(u128, i64, Vec<u8>, Vec<u8>)>,
-    pub game_mode: Option<i32>,
-    pub listed: Option<bool>,
-    pub latency: Option<i32>,
-    pub display_name: Option<Option<Tag>>,
-    pub list_order: Option<i32>,
-    pub show_hat: Option<bool>,
-}
-/// Actions bits: ADD_PLAYER, INITIALIZE_CHAT, UPDATE_GAME_MODE, UPDATE_LISTED,
-/// UPDATE_LATENCY, UPDATE_DISPLAY_NAME, UPDATE_LIST_ORDER, UPDATE_HAT.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayerInfoUpdate {
-    pub actions: u8,
-    pub entries: Vec<PlayerInfo>,
-}
-impl Codec<PlayerInfoUpdate> for PlayerInfoUpdate {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let actions = r.u8()?;
-        let n = r.count(r.remaining())?;
-        let mut entries = Vec::with_capacity(n.min(256));
-        for _ in 0..n {
-            let mut e = PlayerInfo {
-                uuid: r.uuid()?,
-                ..PlayerInfo::default()
-            };
-            if actions & 1 != 0 {
-                e.name = Some(r.string(16)?);
-                let count = r.count(16)?;
-                e.properties = (0..count)
-                    .map(|_| Property::read(r))
-                    .collect::<Result<_>>()?;
-            }
-            if actions & 2 != 0 && r.bool()? {
-                e.chat_session =
-                    Some((r.uuid()?, r.i64()?, r.byte_array(512)?, r.byte_array(4096)?));
-            }
-            if actions & 4 != 0 {
-                e.game_mode = Some(r.varint()?);
-            }
-            if actions & 8 != 0 {
-                e.listed = Some(r.bool()?);
-            }
-            if actions & 16 != 0 {
-                e.latency = Some(r.varint()?);
-            }
-            if actions & 32 != 0 {
-                e.display_name = Some(if r.bool()? { Some(r.nbt()?) } else { None });
-            }
-            if actions & 64 != 0 {
-                e.list_order = Some(r.varint()?);
-            }
-            if actions & 128 != 0 {
-                e.show_hat = Some(r.bool()?);
-            }
-            entries.push(e);
-        }
-        Ok(Self { actions, entries })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        w.u8(v.actions);
-        w.varint(v.entries.len() as i32);
-        for e in &v.entries {
-            w.uuid(e.uuid);
-            if v.actions & 1 != 0 {
-                w.string(e.name.as_deref().unwrap_or(""));
-                w.varint(e.properties.len() as i32);
-                e.properties.iter().for_each(|p| Property::write(p, w));
-            }
-            if v.actions & 2 != 0 {
-                w.bool(e.chat_session.is_some());
-                if let Some((id, expires, key, sig)) = &e.chat_session {
-                    w.uuid(*id);
-                    w.i64(*expires);
-                    w.byte_array(key);
-                    w.byte_array(sig);
-                }
-            }
-            if v.actions & 4 != 0 {
-                w.varint(e.game_mode.unwrap_or(0));
-            }
-            if v.actions & 8 != 0 {
-                w.bool(e.listed.unwrap_or(false));
-            }
-            if v.actions & 16 != 0 {
-                w.varint(e.latency.unwrap_or(0));
-            }
-            if v.actions & 32 != 0 {
-                let name = e.display_name.clone().flatten();
-                w.bool(name.is_some());
-                if let Some(t) = &name {
-                    w.nbt(t);
-                }
-            }
-            if v.actions & 64 != 0 {
-                w.varint(e.list_order.unwrap_or(0));
-            }
-            if v.actions & 128 != 0 {
-                w.bool(e.show_hat.unwrap_or(false));
-            }
-        }
-    }
-}
+packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => TrustedNbt });
+packet!(
+    /// ClientboundPlayerCombatEndPacket: how long the fight it ends lasted,
+    /// in ticks (`CombatTracker.getCombatDuration`), one VarInt.
+    PlayerCombatEnd { duration: i32 => VarInt }
+);
 packet!(PlayerPosition {
     teleport: i32 => VarInt,
     position: [f64; 3] => Vec3d,
@@ -802,7 +698,7 @@ packet!(
     /// Each change is `state << 12 | x << 8 | z << 4 | y` within the section.
     SectionBlocksUpdate { section: [i32; 3] => SectionPos, changes: Vec<i64> => List<VarLong> }
 );
-packet!(Text { text: Tag => Nbt });
+packet!(Text { text: Tag => TrustedNbt });
 packet!(SetChunkCacheCenter { x: i32 => VarInt, z: i32 => VarInt });
 packet!(
     /// ClientboundTickingStatePacket: the tick rate and whether the level is frozen.
@@ -881,6 +777,12 @@ packet!(
 packet!(SetPlayerInventory { slot: i32 => VarInt, item: Option<Stack> => Slot });
 packet!(
     /// ClockNetworkState for one world clock (registry id).
+    ///
+    /// `ClientboundSetTimePacket` keys its map by `Holder<WorldClock>`, but
+    /// `WorldClock.STREAM_CODEC` is `ByteBufCodecs.holderRegistry`, not
+    /// `holder`: the key is the plain registry id, with no inline form and no
+    /// off-by-one. The test below is a join packet captured from a vanilla
+    /// 26.3 server.
     ClockState { clock: i32 => VarInt, total_ticks: i64 => VarLong, partial_tick: f32 => Float, rate: f32 => Float }
 );
 packet!(SetTime { game_time: i64 => Long, clocks: Vec<ClockState> => List<ClockState> });
@@ -891,7 +793,7 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
     fn read(r: &mut Reader) -> Result<(i32, Option<(String, Option<f32>)>)> {
         let id = r.varint()?;
         if id != 0 {
-            return Ok((id - 1, None));
+            return Ok((crate::adapter::ids::sound_event(id.wrapping_sub(1)), None));
         }
         let location = r.string(32767)?;
         let range = if r.bool()? { Some(r.f32()?) } else { None };
@@ -899,7 +801,14 @@ impl Codec<(i32, Option<(String, Option<f32>)>)> for SoundHolder {
     }
     fn write(v: &(i32, Option<(String, Option<f32>)>), w: &mut Writer) {
         match &v.1 {
-            None => w.varint(v.0 + 1),
+            None if v.0 >= 0 => w.varint(v.0 + 1),
+            // A sound the other side's registry lacks (26.4 dropped `intentionally_empty`): the
+            // silent location inline, not a bare 0 with no location after it.
+            None => {
+                w.varint(0);
+                w.string("minecraft:intentionally_empty");
+                w.bool(false);
+            }
             Some((location, range)) => {
                 w.varint(0);
                 w.string(location);
@@ -918,7 +827,7 @@ packet!(Sound {
     pitch: f32 => Float,
     seed: i64 => Long,
 });
-packet!(SystemChat { content: Tag => Nbt, overlay: bool => Bool });
+packet!(SystemChat { content: Tag => TrustedNbt, overlay: bool => Bool });
 packet!(
     /// ClientboundTagQueryPacket: the answer to a debug NBT query (F3+I), with
     /// the transaction it answers; `Tag::End` when there was no block entity.
@@ -949,7 +858,7 @@ packet!(
         warning_time: i32 => VarInt,
     }
 );
-packet!(TabList { header: Tag => Nbt, footer: Tag => Nbt });
+packet!(TabList { header: Tag => TrustedNbt, footer: Tag => TrustedNbt });
 packet!(
     /// ClientboundSetBorderCenterPacket.
     SetBorderCenter { x: f64 => Double, z: f64 => Double }
@@ -970,98 +879,12 @@ packet!(
     /// ClientboundSetBorderWarningDistancePacket.
     SetBorderWarningDistance { blocks: i32 => VarInt }
 );
-packet!(
-    /// ClientboundSetDisplayObjectivePacket: `DisplaySlot` id (0 list,
-    /// 1 sidebar, 2 below name, 3.. team sidebars) and the objective ("" clears).
-    SetDisplayObjective { slot: i32 => VarInt, objective: String => Str }
-);
-packet!(
-    /// ClientboundResetScorePacket: one objective, or all of them when absent.
-    ResetScore { owner: String => Str, objective: Option<String> => Opt<Str> }
-);
-/// `NumberFormatTypes.STREAM_CODEC`, by `number_format_type` registry id.
-#[derive(Clone, Debug, PartialEq)]
-pub enum NumberFormat {
-    /// 0: `minecraft:blank`.
-    Blank,
-    /// 1: `minecraft:styled`, a style compound.
-    Styled(Tag),
-    /// 2: `minecraft:fixed`, a component.
-    Fixed(Tag),
-}
-impl Codec<NumberFormat> for NumberFormat {
-    fn read(r: &mut Reader) -> Result<Self> {
-        Ok(match r.varint()? {
-            0 => NumberFormat::Blank,
-            1 => NumberFormat::Styled(r.nbt()?),
-            2 => NumberFormat::Fixed(r.nbt()?),
-            other => return Err(crate::Error::new(format!("unknown number format {other}"))),
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        match v {
-            NumberFormat::Blank => w.varint(0),
-            NumberFormat::Styled(t) => {
-                w.varint(1);
-                w.nbt(t);
-            }
-            NumberFormat::Fixed(t) => {
-                w.varint(2);
-                w.nbt(t);
-            }
-        }
-    }
-}
-packet!(
-    /// ClientboundSetScorePacket.
-    SetScore {
-        owner: String => Str,
-        objective: String => Str,
-        score: i32 => VarInt,
-        display: Option<Tag> => Opt<Nbt>,
-        number_format: Option<NumberFormat> => Opt<NumberFormat>,
-    }
-);
-/// ClientboundSetObjectivePacket: method 0 adds, 1 removes, 2 changes;
-/// adds and changes carry the display name, render type (0 integer,
-/// 1 hearts) and number format.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SetObjective {
-    pub name: String,
-    pub method: i8,
-    pub display: Option<(Tag, i32, Option<NumberFormat>)>,
-}
-impl Codec<SetObjective> for SetObjective {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let name = r.string(32767)?;
-        let method = r.i8()?;
-        let display = if method == 0 || method == 2 {
-            Some((r.nbt()?, r.varint()?, <Opt<NumberFormat>>::read(r)?))
-        } else {
-            None
-        };
-        Ok(Self {
-            name,
-            method,
-            display,
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        w.string(&v.name);
-        w.i8(v.method);
-        if v.method == 0 || v.method == 2 {
-            let (name, render, format) = v.display.clone().unwrap_or((Tag::End, 0, None));
-            w.nbt(&name);
-            w.varint(render);
-            <Opt<NumberFormat>>::write(&format, w);
-        }
-    }
-}
 /// ClientboundLevelParticlesPacket: a particle, whether it ignores the
 /// client's particle setting (`overrideLimiter`) and its distance limit
 /// (`alwaysShow`), where, the spread and the speed on each axis, how many
 /// (0: one, moving by speed times spread) and the randomization type
-/// (0 default: gaussian spread and speed).
+/// (0 default: gaussian spread and speed; 1 ALTERNATIVE: nextDouble times
+/// spread, the packet's max speed as velocity).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelParticles {
     pub particle: Particle,
@@ -1107,28 +930,31 @@ pub struct ExplosionParticle {
     pub speed: f32,
     pub weight: i32,
 }
-/// ClientboundExplodePacket: the centre, radius and blocks destroyed, the
-/// push the receiving player takes, the particle at the centre, the sound,
-/// the particles the blast scatters, and whether the sound plays.
+/// ClientboundExplodePacket (26.4): the centre, radius and blocks destroyed,
+/// the particle at the centre and the sound (each absent when the blast has
+/// none: a silent source's sound is empty), and the particles the blast
+/// scatters. The push a player takes is no longer carried here: 26.4 sends
+/// it as a ClientboundAddEntityMotionPacket (`ServerExplosion.hurtEntities`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Explode {
     pub center: [f64; 3],
     pub radius: f32,
     pub block_count: i32,
-    pub knockback: Option<[f64; 3]>,
-    pub particle: Particle,
-    pub sound: (i32, Option<(String, Option<f32>)>),
+    pub particle: Option<Particle>,
+    pub sound: Option<(i32, Option<(String, Option<f32>)>)>,
     pub block_particles: Vec<ExplosionParticle>,
-    pub play_sound: bool,
 }
 impl Codec<Explode> for Explode {
     fn read(r: &mut Reader) -> Result<Self> {
         let center = Vec3d::read(r)?;
         let radius = r.f32()?;
         let block_count = r.i32()?;
-        let knockback = <Opt<Vec3d>>::read(r)?;
-        let particle = Particle::read(r)?;
-        let sound = SoundHolder::read(r)?;
+        let particle = if r.bool()? {
+            Some(Particle::read(r)?)
+        } else {
+            None
+        };
+        let sound = <Opt<SoundHolder>>::read(r)?;
         let n = r.varint()?;
         let mut block_particles = Vec::new();
         for _ in 0..n {
@@ -1143,20 +969,20 @@ impl Codec<Explode> for Explode {
             center,
             radius,
             block_count,
-            knockback,
             particle,
             sound,
             block_particles,
-            play_sound: r.bool()?,
         })
     }
     fn write(v: &Self, w: &mut Writer) {
         Vec3d::write(&v.center, w);
         w.f32(v.radius);
         w.i32(v.block_count);
-        <Opt<Vec3d>>::write(&v.knockback, w);
-        v.particle.write(w);
-        SoundHolder::write(&v.sound, w);
+        w.bool(v.particle.is_some());
+        if let Some(particle) = &v.particle {
+            particle.write(w);
+        }
+        <Opt<SoundHolder>>::write(&v.sound, w);
         w.varint(v.block_particles.len() as i32);
         for b in &v.block_particles {
             b.particle.write(w);
@@ -1164,89 +990,9 @@ impl Codec<Explode> for Explode {
             w.f32(b.speed);
             w.varint(b.weight);
         }
-        w.bool(v.play_sound);
     }
 }
-/// `ClientboundSetPlayerTeamPacket.Parameters`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TeamParameters {
-    pub display_name: Tag,
-    pub prefix: Tag,
-    pub suffix: Tag,
-    /// `Team.Visibility` id.
-    pub name_tag_visibility: i32,
-    /// `Team.CollisionRule` id.
-    pub collision_rule: i32,
-    /// `TeamColor` id (0 black .. 15 white), absent for no colour.
-    pub color: Option<i32>,
-    /// 1: friendly fire, 2: see friendly invisibles.
-    pub options: i8,
-}
-/// ClientboundSetPlayerTeamPacket: method 0 adds (parameters and players),
-/// 1 removes, 2 changes (parameters), 3 joins and 4 leaves (players).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SetPlayerTeam {
-    pub name: String,
-    pub method: i8,
-    pub parameters: Option<TeamParameters>,
-    pub players: Vec<String>,
-}
-impl Codec<SetPlayerTeam> for SetPlayerTeam {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let name = r.string(32767)?;
-        let method = r.i8()?;
-        let parameters = if method == 0 || method == 2 {
-            Some(TeamParameters {
-                display_name: r.nbt()?,
-                prefix: r.nbt()?,
-                suffix: r.nbt()?,
-                name_tag_visibility: r.varint()?,
-                collision_rule: r.varint()?,
-                color: <Opt<VarInt>>::read(r)?,
-                options: r.i8()?,
-            })
-        } else {
-            None
-        };
-        let players = if matches!(method, 0 | 3 | 4) {
-            <List<Str>>::read(r)?
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            name,
-            method,
-            parameters,
-            players,
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        w.string(&v.name);
-        w.i8(v.method);
-        if v.method == 0 || v.method == 2 {
-            let p = v.parameters.clone().unwrap_or(TeamParameters {
-                display_name: Tag::End,
-                prefix: Tag::End,
-                suffix: Tag::End,
-                name_tag_visibility: 0,
-                collision_rule: 0,
-                color: None,
-                options: 0,
-            });
-            w.nbt(&p.display_name);
-            w.nbt(&p.prefix);
-            w.nbt(&p.suffix);
-            w.varint(p.name_tag_visibility);
-            w.varint(p.collision_rule);
-            <Opt<VarInt>>::write(&p.color, w);
-            w.i8(p.options);
-        }
-        if matches!(v.method, 0 | 3 | 4) {
-            <List<Str>>::write(&v.players, w);
-        }
-    }
-}
-packet!(ServerData { motd: Tag => Nbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
+packet!(ServerData { motd: Tag => TrustedNbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
 packet!(
     /// ClientboundUpdateMobEffectPacket; flags: 1 ambient, 2 visible, 4 icon, 8 blend.
     UpdateMobEffect { id: i32 => VarInt, effect: i32 => VarInt, amplifier: i32 => VarInt, duration: i32 => VarInt, flags: i8 => Byte }
@@ -1319,445 +1065,6 @@ impl Codec<StopSound> for StopSound {
         }
     }
 }
-/// One entry of ClientboundCommandsPacket: a literal or an argument node.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CommandNode {
-    /// 0 root, 1 literal, 2 argument.
-    pub kind: u8,
-    pub executable: bool,
-    pub restricted: bool,
-    pub children: Vec<i32>,
-    pub redirect: Option<i32>,
-    pub name: String,
-    /// Argument parser registry id and its raw property bytes.
-    pub parser: Option<(i32, Vec<u8>)>,
-    /// Custom suggestion provider (`minecraft:ask_server`).
-    pub suggestions: Option<String>,
-}
-/// The `minecraft:command_argument_type` registry of 26.3 in id order
-/// (ArgumentTypeInfos.bootstrap).
-pub const ARGUMENT_TYPES: &[&str] = &[
-    "brigadier:bool",
-    "brigadier:float",
-    "brigadier:double",
-    "brigadier:integer",
-    "brigadier:long",
-    "brigadier:string",
-    "minecraft:entity",
-    "minecraft:game_profile",
-    "minecraft:block_pos",
-    "minecraft:column_pos",
-    "minecraft:vec3",
-    "minecraft:vec2",
-    "minecraft:block_state",
-    "minecraft:block_predicate",
-    "minecraft:item_stack",
-    "minecraft:item_predicate",
-    "minecraft:team_color",
-    "minecraft:hex_color",
-    "minecraft:component",
-    "minecraft:style",
-    "minecraft:message",
-    "minecraft:nbt_compound_tag",
-    "minecraft:nbt_tag",
-    "minecraft:nbt_path",
-    "minecraft:objective",
-    "minecraft:objective_criteria",
-    "minecraft:operation",
-    "minecraft:particle",
-    "minecraft:angle",
-    "minecraft:rotation",
-    "minecraft:scoreboard_slot",
-    "minecraft:score_holder",
-    "minecraft:swizzle",
-    "minecraft:team",
-    "minecraft:item_slot",
-    "minecraft:item_slots",
-    "minecraft:resource_location",
-    "minecraft:function",
-    "minecraft:entity_anchor",
-    "minecraft:int_range",
-    "minecraft:float_range",
-    "minecraft:dimension",
-    "minecraft:gamemode",
-    "minecraft:time",
-    "minecraft:resource_or_tag",
-    "minecraft:resource_or_tag_key",
-    "minecraft:resource",
-    "minecraft:resource_key",
-    "minecraft:resource_selector",
-    "minecraft:template_mirror",
-    "minecraft:template_rotation",
-    "minecraft:heightmap",
-    "minecraft:loot_table",
-    "minecraft:loot_predicate",
-    "minecraft:loot_modifier",
-    "minecraft:context_float_provider",
-    "minecraft:context_int_provider",
-    "minecraft:slot_source",
-    "minecraft:dialog",
-    "minecraft:feature",
-    "minecraft:swing_animation",
-    "minecraft:uuid",
-];
-
-/// The properties of an argument parser (`ArgumentTypeInfo.Template`) as
-/// one of the 26.3 parsers decoded from the network.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ArgumentProperties {
-    None,
-    Integer {
-        min: Option<i32>,
-        max: Option<i32>,
-    },
-    Long {
-        min: Option<i64>,
-        max: Option<i64>,
-    },
-    Float {
-        min: Option<f32>,
-        max: Option<f32>,
-    },
-    Double {
-        min: Option<f64>,
-        max: Option<f64>,
-    },
-    /// StringArgumentType.StringType: 0 word, 1 phrase, 2 greedy.
-    String(i32),
-    Entity {
-        single: bool,
-        players_only: bool,
-    },
-    ScoreHolder {
-        multiple: bool,
-    },
-    Time {
-        min: i32,
-    },
-    /// The resource arguments' registry.
-    Registry(String),
-}
-
-impl ArgumentProperties {
-    /// ArgumentTypeInfo.deserializeFromNetwork for parser `id`.
-    pub fn read(r: &mut Reader, id: i32) -> Result<Self> {
-        let name = usize::try_from(id)
-            .ok()
-            .and_then(|i| ARGUMENT_TYPES.get(i))
-            .ok_or_else(|| crate::Error::new(format!("unknown argument type {id}")))?;
-        let flagged = |r: &mut Reader| -> Result<(bool, bool)> {
-            let f = r.u8()?;
-            Ok((f & 1 != 0, f & 2 != 0))
-        };
-        Ok(match *name {
-            "brigadier:integer" => {
-                let (min, max) = flagged(r)?;
-                let min = if min { Some(r.i32()?) } else { None };
-                let max = if max { Some(r.i32()?) } else { None };
-                Self::Integer { min, max }
-            }
-            "brigadier:long" => {
-                let (min, max) = flagged(r)?;
-                let min = if min { Some(r.i64()?) } else { None };
-                let max = if max { Some(r.i64()?) } else { None };
-                Self::Long { min, max }
-            }
-            "brigadier:float" => {
-                let (min, max) = flagged(r)?;
-                let min = if min { Some(r.f32()?) } else { None };
-                let max = if max { Some(r.f32()?) } else { None };
-                Self::Float { min, max }
-            }
-            "brigadier:double" => {
-                let (min, max) = flagged(r)?;
-                let min = if min { Some(r.f64()?) } else { None };
-                let max = if max { Some(r.f64()?) } else { None };
-                Self::Double { min, max }
-            }
-            "brigadier:string" => Self::String(r.varint()?),
-            "minecraft:entity" => {
-                let f = r.u8()?;
-                Self::Entity {
-                    single: f & 1 != 0,
-                    players_only: f & 2 != 0,
-                }
-            }
-            "minecraft:score_holder" => Self::ScoreHolder {
-                multiple: r.u8()? & 1 != 0,
-            },
-            "minecraft:time" => Self::Time { min: r.i32()? },
-            "minecraft:resource"
-            | "minecraft:resource_key"
-            | "minecraft:resource_or_tag"
-            | "minecraft:resource_or_tag_key"
-            | "minecraft:resource_selector" => Self::Registry(r.string(32767)?),
-            _ => Self::None,
-        })
-    }
-    /// Decodes a node's raw `parser` bytes.
-    pub fn decode(id: i32, bytes: &[u8]) -> Result<Self> {
-        Self::read(&mut Reader::new(bytes), id)
-    }
-}
-
-/// Reads past an argument node's parser properties.
-fn read_argument_properties(r: &mut Reader, id: i32) -> Result<()> {
-    ArgumentProperties::read(r, id).map(|_| ())
-}
-
-/// The command tree: nodes and the index of the root.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Commands {
-    pub nodes: Vec<CommandNode>,
-    pub root: i32,
-}
-impl Codec<Commands> for Commands {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let n = r.count(r.remaining())?;
-        let mut nodes = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            let flags = r.u8()?;
-            let count = r.count(r.remaining())?;
-            let children = (0..count).map(|_| r.varint()).collect::<Result<_>>()?;
-            let redirect = if flags & 8 != 0 {
-                Some(r.varint()?)
-            } else {
-                None
-            };
-            let kind = flags & 3;
-            let (mut name, mut parser, mut suggestions) = (String::new(), None, None);
-            if kind >= 1 {
-                name = r.string(32767)?;
-            }
-            if kind == 2 {
-                let id = r.varint()?;
-                let start = r.position();
-                read_argument_properties(r, id)?;
-                parser = Some((id, r.since(start).to_vec()));
-                if flags & 16 != 0 {
-                    suggestions = Some(r.string(32767)?);
-                }
-            }
-            nodes.push(CommandNode {
-                kind,
-                executable: flags & 4 != 0,
-                restricted: flags & 32 != 0,
-                children,
-                redirect,
-                name,
-                parser,
-                suggestions,
-            });
-        }
-        Ok(Self {
-            nodes,
-            root: r.varint()?,
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        w.varint(v.nodes.len() as i32);
-        for n in &v.nodes {
-            let mut flags = n.kind & 3;
-            if n.executable {
-                flags |= 4;
-            }
-            if n.redirect.is_some() {
-                flags |= 8;
-            }
-            if n.suggestions.is_some() {
-                flags |= 16;
-            }
-            if n.restricted {
-                flags |= 32;
-            }
-            w.u8(flags);
-            w.varint(n.children.len() as i32);
-            n.children.iter().for_each(|c| w.varint(*c));
-            if let Some(r) = n.redirect {
-                w.varint(r);
-            }
-            if n.kind >= 1 {
-                w.string(&n.name);
-            }
-            if n.kind == 2 {
-                let (id, props) = n.parser.clone().unwrap_or((5, Vec::new()));
-                w.varint(id);
-                w.bytes(&props);
-                if let Some(s) = &n.suggestions {
-                    w.string(s);
-                }
-            }
-        }
-        w.varint(v.root);
-    }
-}
-
-/// `DisplayInfo` of an advancement as sent.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AdvancementDisplay {
-    pub title: Tag,
-    pub description: Tag,
-    pub icon: crate::item::Stack,
-    /// `AdvancementType` ordinal: task, challenge, goal.
-    pub frame: i32,
-    pub show_toast: bool,
-    pub hidden: bool,
-    pub background: Option<String>,
-}
-/// `ClientboundUpdateAdvancementsPacket.PositionedAdvancement`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Advancement {
-    pub id: String,
-    pub parent: Option<String>,
-    pub display: Option<AdvancementDisplay>,
-    pub requirements: Vec<Vec<String>>,
-    pub telemetry: bool,
-    pub x: f32,
-    pub y: f32,
-}
-/// `ClientboundUpdateAdvancementsPacket`: whether it replaces what the
-/// client has, the advancements added and removed, the progress of each
-/// changed one (criterion, when obtained in epoch milliseconds), and whether
-/// to show toasts.
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpdateAdvancements {
-    pub reset: bool,
-    pub added: Vec<Advancement>,
-    pub removed: Vec<String>,
-    pub progress: Vec<(String, Vec<(String, Option<i64>)>)>,
-    pub show: bool,
-}
-impl Codec<UpdateAdvancements> for UpdateAdvancements {
-    fn read(r: &mut Reader) -> Result<Self> {
-        let reset = r.bool()?;
-        let n = r.count(r.remaining())?;
-        let mut added = Vec::with_capacity(n.min(1024));
-        for _ in 0..n {
-            let id = r.string(32767)?;
-            let parent = if r.bool()? {
-                Some(r.string(32767)?)
-            } else {
-                None
-            };
-            let display = if r.bool()? {
-                let title = r.nbt()?;
-                let description = r.nbt()?;
-                let icon = crate::item::Template::read(r)?;
-                let frame = r.varint()?;
-                let flags = r.i32()?;
-                let background = if flags & 1 != 0 {
-                    Some(r.string(32767)?)
-                } else {
-                    None
-                };
-                Some(AdvancementDisplay {
-                    title,
-                    description,
-                    icon,
-                    frame,
-                    show_toast: flags & 2 != 0,
-                    hidden: flags & 4 != 0,
-                    background,
-                })
-            } else {
-                None
-            };
-            let groups = r.count(r.remaining())?;
-            let mut requirements = Vec::with_capacity(groups.min(256));
-            for _ in 0..groups {
-                let k = r.count(r.remaining())?;
-                requirements.push((0..k).map(|_| r.string(32767)).collect::<Result<_>>()?);
-            }
-            let telemetry = r.bool()?;
-            let (x, y) = (r.f32()?, r.f32()?);
-            added.push(Advancement {
-                id,
-                parent,
-                display,
-                requirements,
-                telemetry,
-                x,
-                y,
-            });
-        }
-        let n = r.count(r.remaining())?;
-        let removed = (0..n).map(|_| r.string(32767)).collect::<Result<_>>()?;
-        let n = r.count(r.remaining())?;
-        let mut progress = Vec::with_capacity(n.min(1024));
-        for _ in 0..n {
-            let id = r.string(32767)?;
-            let k = r.count(r.remaining())?;
-            let mut criteria = Vec::with_capacity(k.min(256));
-            for _ in 0..k {
-                let name = r.string(32767)?;
-                let at = if r.bool()? { Some(r.i64()?) } else { None };
-                criteria.push((name, at));
-            }
-            progress.push((id, criteria));
-        }
-        let show = r.bool()?;
-        Ok(Self {
-            reset,
-            added,
-            removed,
-            progress,
-            show,
-        })
-    }
-    fn write(v: &Self, w: &mut Writer) {
-        w.bool(v.reset);
-        w.varint(v.added.len() as i32);
-        for a in &v.added {
-            w.string(&a.id);
-            w.bool(a.parent.is_some());
-            if let Some(p) = &a.parent {
-                w.string(p);
-            }
-            w.bool(a.display.is_some());
-            if let Some(d) = &a.display {
-                w.nbt(&d.title);
-                w.nbt(&d.description);
-                crate::item::Template::write(&d.icon, w);
-                w.varint(d.frame);
-                w.i32(
-                    i32::from(d.background.is_some())
-                        | i32::from(d.show_toast) << 1
-                        | i32::from(d.hidden) << 2,
-                );
-                if let Some(b) = &d.background {
-                    w.string(b);
-                }
-            }
-            w.varint(a.requirements.len() as i32);
-            for g in &a.requirements {
-                w.varint(g.len() as i32);
-                for c in g {
-                    w.string(c);
-                }
-            }
-            w.bool(a.telemetry);
-            w.f32(a.x);
-            w.f32(a.y);
-        }
-        w.varint(v.removed.len() as i32);
-        for id in &v.removed {
-            w.string(id);
-        }
-        w.varint(v.progress.len() as i32);
-        for (id, criteria) in &v.progress {
-            w.string(id);
-            w.varint(criteria.len() as i32);
-            for (name, at) in criteria {
-                w.string(name);
-                w.bool(at.is_some());
-                if let Some(at) = at {
-                    w.i64(*at);
-                }
-            }
-        }
-        w.bool(v.show);
-    }
-}
 packet!(
     /// ClientboundAwardStatsPacket: (stat type, value, count) by network id.
     AwardStats { stats: Vec<(i32, i32, i32)> => StatList }
@@ -1766,10 +1073,41 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        let n = r.count(r.remaining())?;
-        (0..n)
-            .map(|_| Ok((r.varint()?, r.varint()?, r.varint()?)))
-            .collect()
+        let raw: Vec<(i32, i32, i32)> = r.collect(r.remaining(), |r| {
+            Ok((r.varint()?, r.varint()?, r.varint()?))
+        })?;
+        // While an older server's packet is decoded, its stat type and
+        // value ids are its own numbering: renumber them to the pinned
+        // version's, as the 26.2 down-conversion in `layout_26_2` does in
+        // the other direction. A stat with no pinned counterpart is
+        // dropped, as there. The value's registry follows the stat type:
+        // mined blocks are blocks, kills are entity types, custom stats
+        // are custom stats, and the rest are items.
+        if !matches!(
+            crate::adapter::ids::active(),
+            Some((_, crate::adapter::ids::Way::Up))
+        ) {
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (kind, value, count) in raw {
+            let kind = crate::adapter::ids::stat_type(kind);
+            if kind < 0 {
+                continue;
+            }
+            let value = match kind {
+                crate::adapter::ids::STAT_MINED => crate::adapter::ids::block(value),
+                crate::adapter::ids::STAT_KILLED | crate::adapter::ids::STAT_KILLED_BY => {
+                    crate::adapter::ids::entity_type(value)
+                }
+                crate::adapter::ids::STAT_CUSTOM => crate::adapter::ids::custom_stat(value),
+                _ => crate::adapter::ids::item(value),
+            };
+            if value >= 0 {
+                out.push((kind, value, count));
+            }
+        }
+        Ok(out)
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1781,128 +1119,10 @@ impl Codec<Vec<(i32, i32, i32)>> for StatList {
     }
 }
 
-/// `ClientboundBossEventPacket` (`boss_event`).
-#[derive(Clone, Debug, PartialEq)]
-pub enum BossAction {
-    Add {
-        name: Tag,
-        progress: f32,
-        /// `BossBarColor` ordinal.
-        color: i32,
-        /// `BossBarOverlay` ordinal.
-        overlay: i32,
-        darken: bool,
-        music: bool,
-        fog: bool,
-    },
-    Remove,
-    UpdateProgress {
-        progress: f32,
-    },
-    UpdateName {
-        name: Tag,
-    },
-    UpdateStyle {
-        color: i32,
-        overlay: i32,
-    },
-    UpdateProperties {
-        darken: bool,
-        music: bool,
-        fog: bool,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BossEvent {
-    pub id: u128,
-    pub action: BossAction,
-}
-fn boss_flags(darken: bool, music: bool, fog: bool) -> u8 {
-    u8::from(darken) | (u8::from(music) << 1) | (u8::from(fog) << 2)
-}
-fn split_flags(flags: u8) -> (bool, bool, bool) {
-    (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0)
-}
-impl Codec<BossEvent> for BossEvent {
-    fn read(r: &mut Reader) -> Result<BossEvent> {
-        let id = r.uuid()?;
-        let action = match r.varint()? {
-            0 => {
-                let name = r.nbt()?;
-                let progress = r.f32()?;
-                let color = r.varint()?;
-                let overlay = r.varint()?;
-                let (darken, music, fog) = split_flags(r.u8()?);
-                BossAction::Add {
-                    name,
-                    progress,
-                    color,
-                    overlay,
-                    darken,
-                    music,
-                    fog,
-                }
-            }
-            1 => BossAction::Remove,
-            2 => BossAction::UpdateProgress { progress: r.f32()? },
-            3 => BossAction::UpdateName { name: r.nbt()? },
-            4 => BossAction::UpdateStyle {
-                color: r.varint()?,
-                overlay: r.varint()?,
-            },
-            5 => {
-                let (darken, music, fog) = split_flags(r.u8()?);
-                BossAction::UpdateProperties { darken, music, fog }
-            }
-            op => return Err(Error::new(format!("unknown boss event operation {op}"))),
-        };
-        Ok(BossEvent { id, action })
-    }
-    fn write(v: &BossEvent, w: &mut Writer) {
-        w.uuid(v.id);
-        match &v.action {
-            BossAction::Add {
-                name,
-                progress,
-                color,
-                overlay,
-                darken,
-                music,
-                fog,
-            } => {
-                w.varint(0);
-                w.nbt(name);
-                w.f32(*progress);
-                w.varint(*color);
-                w.varint(*overlay);
-                w.u8(boss_flags(*darken, *music, *fog));
-            }
-            BossAction::Remove => w.varint(1),
-            BossAction::UpdateProgress { progress } => {
-                w.varint(2);
-                w.f32(*progress);
-            }
-            BossAction::UpdateName { name } => {
-                w.varint(3);
-                w.nbt(name);
-            }
-            BossAction::UpdateStyle { color, overlay } => {
-                w.varint(4);
-                w.varint(*color);
-                w.varint(*overlay);
-            }
-            BossAction::UpdateProperties { darken, music, fog } => {
-                w.varint(5);
-                w.u8(boss_flags(*darken, *music, *fog));
-            }
-        }
-    }
-}
-
 packet_enum!(Clientbound, crate::ids::play::clientbound {
     BundleDelimiter(Empty) = BUNDLE_DELIMITER,
     AddEntity(AddEntity) = ADD_ENTITY,
+    AddEntityMotion(AddEntityMotion) = ADD_ENTITY_MOTION,
     Animate(Animate) = ANIMATE,
     AwardStats(AwardStats) = AWARD_STATS,
     BlockChangedAck(BlockChangedAck) = BLOCK_CHANGED_ACK,
@@ -1917,6 +1137,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     ClearTitles(Bool1) = CLEAR_TITLES,
     LowDiskSpaceWarning(Empty) = LOW_DISK_SPACE_WARNING,
     Commands(Commands) = COMMANDS,
+    UpdateRecipes(super::recipes::UpdateRecipes) = UPDATE_RECIPES,
     RecipeBookAdd(super::recipes::RecipeBookAdd) = RECIPE_BOOK_ADD,
     RecipeBookRemove(super::recipes::RecipeBookRemove) = RECIPE_BOOK_REMOVE,
     RecipeBookSettings(super::recipes::RecipeBookSettings) = RECIPE_BOOK_SETTINGS,
@@ -1928,7 +1149,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     CookieRequest(CookieRequest) = COOKIE_REQUEST,
     Cooldown(Cooldown) = COOLDOWN,
     CustomChatCompletions(CustomChatCompletions) = CUSTOM_CHAT_COMPLETIONS,
-    CustomPayload(CustomPayload) = CUSTOM_PAYLOAD,
+    CustomPayload(CustomPayload) = CUSTOM_PAYLOAD => super::custom_payload::ClientboundPlayPayload,
     Disconnect(Disconnect) = DISCONNECT,
     DeleteChat(DeleteChat) = DELETE_CHAT,
     DisguisedChat(DisguisedChat) = DISGUISED_CHAT,
@@ -1941,6 +1162,11 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     GameRuleValues(GameRuleValues) = GAME_RULE_VALUES,
     HurtAnimation(HurtAnimation) = HURT_ANIMATION,
     DamageEvent(DamageEvent) = DAMAGE_EVENT,
+    DebugBlockValue(DebugBlockValue) = DEBUG_BLOCK_VALUE,
+    DebugChunkValue(DebugChunkValue) = DEBUG_CHUNK_VALUE,
+    DebugEntityValue(DebugEntityValue) = DEBUG_ENTITY_VALUE,
+    DebugEvent(DebugEventPacket) = DEBUG_EVENT,
+    DebugSample(DebugSample) = DEBUG_SAMPLE,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
     InitializeBorder(InitializeBorder) = INITIALIZE_BORDER,
     LevelChunkWithLight(LevelChunkWithLight) = LEVEL_CHUNK_WITH_LIGHT,
@@ -1960,6 +1186,9 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     PongResponse(crate::packets::status::Ping) = PONG_RESPONSE,
     PlayerAbilities(PlayerAbilities) = PLAYER_ABILITIES,
     PlayerChat(PlayerChat) = PLAYER_CHAT,
+    // ClientboundPlayerCombatEnterPacket: a unit codec (`StreamCodec.unit`).
+    PlayerCombatEnter(Empty) = PLAYER_COMBAT_ENTER,
+    PlayerCombatEnd(PlayerCombatEnd) = PLAYER_COMBAT_END,
     PlayerCombatKill(PlayerCombatKill) = PLAYER_COMBAT_KILL,
     PlayerInfoRemove(PlayerInfoRemove) = PLAYER_INFO_REMOVE,
     PlayerInfoUpdate(PlayerInfoUpdate) = PLAYER_INFO_UPDATE,
@@ -2016,6 +1245,7 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     // A common packet: the same `configuration::ServerLinks` the
     // configuration phase sends.
     ServerLinks(ServerLinks) = SERVER_LINKS,
+    SelectAdvancementsTab(SelectAdvancementsTab) = SELECT_ADVANCEMENTS_TAB,
     SwingAnimation(SwingAnimation) = SWING_ANIMATION,
     SystemChat(SystemChat) = SYSTEM_CHAT,
     TabList(TabList) = TAB_LIST,
@@ -2041,119 +1271,6 @@ packet!(
     /// ClientboundClearTitlesPacket: whether to also reset the timings.
     Bool1 { value: bool => Bool }
 );
-
-/// ClientboundTrackedWaypointPacket.Operation, by ordinal.
-pub mod waypoint_operation {
-    pub const TRACK: i32 = 0;
-    pub const UNTRACK: i32 = 1;
-    pub const UPDATE: i32 = 2;
-}
-
-/// TrackedWaypoint's identifier: `Either<UUID, String>`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum WaypointId {
-    Uuid(u128),
-    Name(String),
-}
-
-/// What a TrackedWaypoint points at (its `Type` and contents).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum WaypointTarget {
-    /// `TrackedWaypoint.empty`: an untracked waypoint.
-    Empty,
-    /// A block position (`Vec3iWaypoint`).
-    Block([i32; 3]),
-    /// A chunk (`ChunkWaypoint`).
-    Chunk([i32; 2]),
-    /// An angle in radians (`AzimuthWaypoint`).
-    Azimuth(f32),
-}
-
-/// ClientboundTrackedWaypointPacket: the locator bar's waypoints.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrackedWaypoint {
-    /// `waypoint_operation`.
-    pub operation: i32,
-    pub id: WaypointId,
-    /// Waypoint.Icon: the style (a `waypoint_style_asset` key) and an RGB colour.
-    pub style: String,
-    pub color: Option<i32>,
-    pub target: WaypointTarget,
-}
-
-impl Codec<TrackedWaypoint> for TrackedWaypoint {
-    fn read(r: &mut Reader) -> Result<TrackedWaypoint> {
-        let operation = r.varint()?;
-        if !(0..=2).contains(&operation) {
-            return Err(Error::new(format!("waypoint operation {operation}")));
-        }
-        let id = if r.bool()? {
-            WaypointId::Uuid(r.uuid()?)
-        } else {
-            WaypointId::Name(r.string(32767)?)
-        };
-        let style = Ident::read(r)?;
-        // ByteBufCodecs.RGB_COLOR: three bytes, read back as an opaque ARGB colour.
-        let color = if r.bool()? {
-            let [red, green, blue] = [r.u8()?, r.u8()?, r.u8()?].map(i32::from);
-            Some(-16_777_216 | red << 16 | green << 8 | blue)
-        } else {
-            None
-        };
-        let target = match r.varint()? {
-            0 => WaypointTarget::Empty,
-            1 => WaypointTarget::Block([r.varint()?, r.varint()?, r.varint()?]),
-            2 => WaypointTarget::Chunk([r.varint()?, r.varint()?]),
-            3 => WaypointTarget::Azimuth(r.f32()?),
-            other => return Err(Error::new(format!("waypoint type {other}"))),
-        };
-        Ok(TrackedWaypoint {
-            operation,
-            id,
-            style,
-            color,
-            target,
-        })
-    }
-    fn write(v: &TrackedWaypoint, w: &mut Writer) {
-        w.varint(v.operation);
-        match &v.id {
-            WaypointId::Uuid(uuid) => {
-                w.bool(true);
-                w.uuid(*uuid);
-            }
-            WaypointId::Name(name) => {
-                w.bool(false);
-                w.string(name);
-            }
-        }
-        w.string(&v.style);
-        w.bool(v.color.is_some());
-        if let Some(color) = v.color {
-            for shift in [16, 8, 0] {
-                w.u8((color >> shift) as u8);
-            }
-        }
-        match v.target {
-            WaypointTarget::Empty => w.varint(0),
-            WaypointTarget::Block([x, y, z]) => {
-                w.varint(1);
-                w.varint(x);
-                w.varint(y);
-                w.varint(z);
-            }
-            WaypointTarget::Chunk([x, z]) => {
-                w.varint(2);
-                w.varint(x);
-                w.varint(z);
-            }
-            WaypointTarget::Azimuth(angle) => {
-                w.varint(3);
-                w.f32(angle);
-            }
-        }
-    }
-}
 
 // ---- serverbound -------------------------------------------------------
 
@@ -2194,10 +1311,7 @@ packet!(ChatAck { offset: i32 => VarInt });
 pub struct ArgumentSignatures;
 impl Codec<Vec<(String, Vec<u8>)>> for ArgumentSignatures {
     fn read(r: &mut Reader) -> Result<Vec<(String, Vec<u8>)>> {
-        let n = r.count(8)?;
-        (0..n)
-            .map(|_| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
-            .collect()
+        r.collect(8, |r| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
     }
     fn write(v: &Vec<(String, Vec<u8>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -2228,20 +1342,114 @@ packet!(ChangeDifficultyRequest { difficulty: i32 => VarInt });
 packet!(LockDifficulty { locked: bool => Bool });
 // ServerboundPlayerAbilitiesPacket: only whether the player flies (2).
 packet!(PlayerAbilitiesRequest { flags: i8 => Byte });
-packet!(SetGameRule { entries: Vec<GameRuleEntry> => List<GameRuleEntry> });
+/// Maximum entries in a serverbound `SetGameRule` packet: `ByteBufCodecs.list(256)` in 26.4.1.
+pub const MAX_SET_GAME_RULE_ENTRIES: usize = 256;
+/// The `minecraft:game_rule` registry in id order (registries.json of 26.4.1): 26.4.1's
+/// `ServerboundSetGameRulePacket.Entry` names a rule by `ByteBufCodecs.holderRegistry`, a VarInt id.
+pub const GAME_RULES: [&str; 59] = [
+    "minecraft:advance_time",
+    "minecraft:advance_weather",
+    "minecraft:allow_entering_nether_using_portals",
+    "minecraft:block_drops",
+    "minecraft:block_explosion_drop_decay",
+    "minecraft:command_blocks_work",
+    "minecraft:command_block_output",
+    "minecraft:drowning_damage",
+    "minecraft:elytra_movement_check",
+    "minecraft:ender_pearls_vanish_on_death",
+    "minecraft:entity_drops",
+    "minecraft:fall_damage",
+    "minecraft:fire_damage",
+    "minecraft:fire_spread_radius_around_player",
+    "minecraft:forgive_dead_players",
+    "minecraft:freeze_damage",
+    "minecraft:global_sound_events",
+    "minecraft:immediate_respawn",
+    "minecraft:keep_inventory",
+    "minecraft:lava_source_conversion",
+    "minecraft:limited_crafting",
+    "minecraft:locator_bar",
+    "minecraft:log_admin_commands",
+    "minecraft:max_block_modifications",
+    "minecraft:max_command_forks",
+    "minecraft:max_command_sequence_length",
+    "minecraft:max_entity_cramming",
+    "minecraft:max_minecart_speed",
+    "minecraft:max_snow_accumulation_height",
+    "minecraft:mob_drops",
+    "minecraft:mob_explosion_drop_decay",
+    "minecraft:mob_griefing",
+    "minecraft:natural_health_regeneration",
+    "minecraft:player_movement_check",
+    "minecraft:players_nether_portal_creative_delay",
+    "minecraft:players_nether_portal_default_delay",
+    "minecraft:players_sleeping_percentage",
+    "minecraft:projectiles_can_break_blocks",
+    "minecraft:pvp",
+    "minecraft:raids",
+    "minecraft:random_tick_speed",
+    "minecraft:reduced_debug_info",
+    "minecraft:respawn_radius",
+    "minecraft:send_command_feedback",
+    "minecraft:show_advancement_messages",
+    "minecraft:show_death_messages",
+    "minecraft:spawner_blocks_work",
+    "minecraft:spawn_mobs",
+    "minecraft:spawn_monsters",
+    "minecraft:spawn_patrols",
+    "minecraft:spawn_phantoms",
+    "minecraft:spawn_wandering_traders",
+    "minecraft:spawn_wardens",
+    "minecraft:spectators_generate_chunks",
+    "minecraft:spread_vines",
+    "minecraft:tnt_explodes",
+    "minecraft:tnt_explosion_drop_decay",
+    "minecraft:universal_anger",
+    "minecraft:water_source_conversion",
+];
+/// A game rule by its registry id. `GAME_RULES` must follow the registry: when vanilla adds a rule, the escape id
+/// (`GAME_RULES.len()`) moves up one. A rule outside the vanilla registry (a mod's) goes as the id one past it
+/// followed by its identifier, which a vanilla server refuses like any id it lacks.
+pub struct GameRuleId;
+impl Codec<String> for GameRuleId {
+    fn read(r: &mut Reader) -> Result<String> {
+        let id = r.varint()?;
+        match usize::try_from(id) {
+            Ok(i) if i < GAME_RULES.len() => Ok(GAME_RULES[i].to_owned()),
+            Ok(i) if i == GAME_RULES.len() => Ident::read(r),
+            _ => Err(Error::new(format!("game rule id {id}"))),
+        }
+    }
+    fn write(v: &String, w: &mut Writer) {
+        let name = if v.contains(':') {
+            v.clone()
+        } else {
+            format!("minecraft:{v}")
+        };
+        match GAME_RULES.iter().position(|&n| n == name) {
+            Some(i) => w.varint(i as i32),
+            None => {
+                w.varint(GAME_RULES.len() as i32);
+                Ident::write(&name, w);
+            }
+        }
+    }
+}
+// ServerboundSetGameRulePacket.Entry: the rule's registry id, then its value (at most 64 characters).
+packet!(SetGameRuleEntry { name: String => GameRuleId, value: String => StrN<64> });
+packet!(SetGameRule { entries: Vec<SetGameRuleEntry> => ListN<SetGameRuleEntry, MAX_SET_GAME_RULE_ENTRIES> });
 packet!(ChunkBatchReceived { chunks_per_tick: f32 => Float });
 packet!(
     /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
     ClientCommand { action: i32 => VarInt }
 );
+/// The most changed slots a container click may carry, as vanilla decodes it.
+pub const MAX_CHANGED_SLOTS: usize = 128;
 /// Changed slots: (slot, hashed stack) pairs.
 pub struct ChangedSlots;
 impl Codec<Vec<(i16, Option<Hashed>)>> for ChangedSlots {
     fn read(r: &mut Reader) -> Result<Vec<(i16, Option<Hashed>)>> {
-        let n = r.count(128)?;
-        (0..n)
-            .map(|_| Ok((r.i16()?, HashedSlot::read(r)?)))
-            .collect()
+        r.collect(MAX_CHANGED_SLOTS, |r| Ok((r.i16()?, HashedSlot::read(r)?)))
     }
     fn write(v: &Vec<(i16, Option<Hashed>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -2381,8 +1589,12 @@ impl SetStructureBlock {
     const FLAG_STRICT: i8 = 8;
 }
 impl Codec<SetStructureBlock> for SetStructureBlock {
-    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets,
-    /// sizes and integrity are clamped as they are read.
+    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets are
+    /// read raw and only the sizes are clamped from below (negative sizes are
+    /// nonsense and the vanilla `Mth.clamp(size, 0, 48)` lower bound), so the
+    /// upper bound is left for the `structure_block_size_limit` hook to enforce
+    /// — Horizon intentionally reads sizes beyond 48 to let that hook widen the
+    /// vanilla limit. `integrity` is clamped as it is read.
     fn read(r: &mut Reader) -> Result<Self> {
         let pos = Pos::read(r)?;
         let update_type = r.varint()?;
@@ -2390,11 +1602,11 @@ impl Codec<SetStructureBlock> for SetStructureBlock {
         let name = r.string(32767)?;
         let mut offset = [0; 3];
         for v in &mut offset {
-            *v = i32::from(r.i8()?).clamp(-48, 48);
+            *v = i32::from(r.i8()?);
         }
         let mut size = [0; 3];
         for v in &mut size {
-            *v = i32::from(r.i8()?).clamp(0, 48);
+            *v = i32::from(r.i8()?).max(0);
         }
         let mirror = r.varint()?;
         let rotation = r.varint()?;
@@ -2530,7 +1742,7 @@ packet!(PickItemFromEntity { id: i32 => VarInt, include_data: bool => Bool });
 packet!(
     /// ServerboundPlayerActionPacket.Action: 0 start destroy, 1 change destroy
     /// direction, 2 abort, 3 stop destroy, 4 drop all, 5 drop item, 6 release
-    /// use item, 7 swap offhand, 8 stab. Direction is the 3D data value.
+    /// use item, 7 cancel use item, 8 swap offhand, 9 stab. Direction is the 3D data value.
     PlayerAction { action: i32 => VarInt, pos: [i32; 3] => Pos, direction: u8 => UByte, sequence: i32 => VarInt }
 );
 packet!(
@@ -2588,6 +1800,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     ChatSessionUpdate(ChatSessionUpdate) = CHAT_SESSION_UPDATE,
     PlaceRecipe(super::recipes::PlaceRecipe) = PLACE_RECIPE,
     RecipeBookChangeSettings(super::recipes::RecipeBookChangeSettings) = RECIPE_BOOK_CHANGE_SETTINGS,
+    RecipeBookSeenRecipe(super::recipes::RecipeBookSeenRecipe) = RECIPE_BOOK_SEEN_RECIPE,
     ChunkBatchReceived(ChunkBatchReceived) = CHUNK_BATCH_RECEIVED,
     ClientCommand(ClientCommand) = CLIENT_COMMAND,
     ClientInformation(ClientInformation) = CLIENT_INFORMATION,
@@ -2597,8 +1810,9 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     ContainerClick(ContainerClick) = CONTAINER_CLICK,
     ContainerClose(ContainerClose) = CONTAINER_CLOSE,
     CookieResponse(CookieResponse) = COOKIE_RESPONSE,
-    CustomPayload(CustomPayload) = CUSTOM_PAYLOAD,
+    CustomPayload(CustomPayload) = CUSTOM_PAYLOAD => super::custom_payload::ServerboundPlayPayload,
     CustomClickAction(CustomClickAction) = CUSTOM_CLICK_ACTION,
+    DebugSubscriptionRequest(DebugSubscriptionRequest) = DEBUG_SUBSCRIPTION_REQUEST,
     EditBook(EditBook) = EDIT_BOOK,
     Interact(Interact) = INTERACT,
     KeepAlive(KeepAlive) = KEEP_ALIVE,
@@ -2618,6 +1832,7 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     PlayerLoaded(Empty) = PLAYER_LOADED,
     Pong(Ping) = PONG,
     RenameItem(RenameItem) = RENAME_ITEM,
+    SeenAdvancements(SeenAdvancements) = SEEN_ADVANCEMENTS,
     ContainerSlotStateChanged(ContainerSlotStateChanged) = CONTAINER_SLOT_STATE_CHANGED,
     Punch(Empty) = PUNCH,
     JigsawGenerate(JigsawGenerate) = JIGSAW_GENERATE,
@@ -2638,1284 +1853,286 @@ packet_enum!(Serverbound, crate::ids::play::serverbound {
     UseItemOn(UseItemOn) = USE_ITEM_ON,
 });
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{chunk::BlockEntityInfo, packets::round_trip, text::literal};
-
-    #[test]
-    fn merchant_cost_predicate_is_a_typed_list_without_patch_counts() {
-        // ItemCost.STREAM_CODEC: item=7, count=1, one typed component,
-        // potion_contents=53, potion present (water=0), no color/effects/name.
-        // Result: count=1, item=8, empty component patch. Secondary cost:
-        // item=9, count=2, empty predicate, followed by the offer fields.
-        let mut bytes = vec![1, 7, 1, 1, 53, 1, 0, 0, 0, 0, 1, 8, 0, 0, 1, 9, 2, 0, 0];
-        bytes.extend_from_slice(&[0; 4]); // uses
-        bytes.extend_from_slice(&2i32.to_be_bytes()); // max uses
-        bytes.extend_from_slice(&[0; 16]); // xp, special price, multiplier, demand
-        let mut r = Reader::new(&bytes);
-        let offers = Offers::read(&mut r).unwrap();
-        assert_eq!(r.remaining(), 0);
-        assert_eq!(
-            offers[0].cost_a.components,
-            vec![(
-                53,
-                Component::Potion {
-                    potion: Some(0),
-                    color: None,
-                    rest: Vec::new()
-                }
-            )]
-        );
-        assert!(offers[0].cost_b.as_ref().unwrap().components.is_empty());
-        let mut w = Writer::new();
-        Offers::write(&offers, &mut w);
-        assert_eq!(w.data, bytes);
-        for len in 0..bytes.len() {
-            assert!(Offers::read(&mut Reader::new(&bytes[..len])).is_err());
-        }
-    }
-
-    #[test]
-    fn custom_chat_completions_are_an_action_and_a_string_list() {
-        // ClientboundCustomChatCompletionsPacket.STREAM_CODEC: Action.STREAM_CODEC
-        // (ByteBufCodecs.idMapper, a VarInt), then STRING_UTF8 in a list.
-        let payload = b"Steve#tag";
-        let packet = Clientbound::CustomChatCompletions(CustomChatCompletions {
-            action: custom_chat_action::SET,
-            entries: vec!["Steve".into(), "#tag".into()],
-        });
-        assert_eq!(
-            Clientbound::decode(
-                crate::ids::play::clientbound::CUSTOM_CHAT_COMPLETIONS,
-                payload
-            )
-            .unwrap(),
-            packet
-        );
-        assert_eq!(&packet.encode()[1..], payload);
-        round_trip(packet, Clientbound::encode, Clientbound::decode);
-        assert!(
-            Clientbound::decode(
-                crate::ids::play::clientbound::CUSTOM_CHAT_COMPLETIONS,
-                &payload[..payload.len() - 1]
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn serverbound_abilities_carry_only_flying() {
-        // ServerboundPlayerAbilitiesPacket.write: one byte, 2 when flying.
-        let flying = Serverbound::PlayerAbilities(PlayerAbilitiesRequest { flags: 2 });
-        assert_eq!(
-            flying.encode(),
-            [crate::ids::play::serverbound::PLAYER_ABILITIES as u8, 2]
-        );
-        round_trip(flying, Serverbound::encode, Serverbound::decode);
-    }
-
-    #[test]
-    fn world_options_packets_match_vanilla_stream_codecs() {
-        // mcsrc.dev 26.3: difficulty is a VarInt, locking is a Boolean,
-        // rule entries are ResourceKey identifiers followed by UTF-8 values.
-        let difficulty = Serverbound::ChangeDifficulty(ChangeDifficultyRequest { difficulty: 3 });
-        assert_eq!(&difficulty.encode()[1..], &[3]);
-        round_trip(difficulty, Serverbound::encode, Serverbound::decode);
-        let lock = Serverbound::LockDifficulty(LockDifficulty { locked: true });
-        assert_eq!(&lock.encode()[1..], &[1]);
-        round_trip(lock, Serverbound::encode, Serverbound::decode);
-        let payload = b"\x01\x18minecraft:keep_inventory\x04true";
-        let entry = GameRuleEntry {
-            name: "minecraft:keep_inventory".into(),
-            value: "true".into(),
-        };
-        let set = Serverbound::SetGameRule(SetGameRule {
-            entries: vec![entry.clone()],
-        });
-        assert_eq!(&set.encode()[1..], payload);
-        assert_eq!(
-            Serverbound::decode(crate::ids::play::serverbound::SET_GAME_RULE, payload).unwrap(),
-            set
-        );
-        let values = Clientbound::GameRuleValues(GameRuleValues {
-            entries: vec![entry],
-        });
-        assert_eq!(&values.encode()[1..], payload);
-        assert_eq!(
-            Clientbound::decode(crate::ids::play::clientbound::GAME_RULE_VALUES, payload).unwrap(),
-            values
-        );
-        assert!(
-            Serverbound::decode(
-                crate::ids::play::serverbound::SET_GAME_RULE,
-                &payload[..payload.len() - 1]
-            )
-            .is_err()
-        );
-    }
-
-    fn spawn() -> SpawnInfo {
-        SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            seed: -123,
-            game_type: 0,
-            previous_game_type: None,
-            debug: false,
-            flat: false,
-            last_death: Some(GlobalPos {
-                dimension: "minecraft:the_nether".into(),
-                pos: [1, 2, 3],
-            }),
-            portal_cooldown: 0,
-            sea_level: 63,
-        }
-    }
-
-    #[test]
-    fn tracked_waypoint_bytes() {
-        // TRACK, a UUID, the default style, red (#FF5555), a block position.
-        let track = Clientbound::TrackedWaypoint(TrackedWaypoint {
-            operation: waypoint_operation::TRACK,
-            id: WaypointId::Uuid(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10),
-            style: "minecraft:default".into(),
-            color: Some(0xFFFF_5555_u32 as i32),
-            target: WaypointTarget::Block([1, -2, 300]),
-        });
-        let mut expected = vec![141, 1, 0, 1];
-        expected.extend(1..=16u8);
-        expected.push(17);
-        expected.extend(b"minecraft:default");
-        expected.extend([
-            1, 0xFF, 0x55, 0x55, 1, 1, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 0xAC, 0x02,
-        ]);
-        assert_eq!(track.encode(), expected);
-        assert_eq!(Clientbound::decode(141, &expected[2..]).unwrap(), track);
-        for target in [
-            WaypointTarget::Empty,
-            WaypointTarget::Chunk([-3, 4]),
-            WaypointTarget::Azimuth(-1.25),
-        ] {
-            let packet = Clientbound::TrackedWaypoint(TrackedWaypoint {
-                operation: waypoint_operation::UPDATE,
-                id: WaypointId::Name("spawn".into()),
-                style: "minecraft:bowtie".into(),
-                color: None,
-                target,
-            });
-            let bytes = packet.encode();
-            assert_eq!(Clientbound::decode(141, &bytes[2..]).unwrap(), packet);
-        }
-    }
-
-    #[test]
-    fn clientbound_round_trips() {
-        let packets = vec![
-            Clientbound::BundleDelimiter(Empty),
-            Clientbound::LowDiskSpaceWarning(Empty),
-            Clientbound::PongResponse(crate::packets::status::Ping { time: 1_234_567 }),
-            Clientbound::SetBorderCenter(SetBorderCenter { x: 1.5, z: -2.0 }),
-            Clientbound::SetBorderLerpSize(SetBorderLerpSize {
-                old_size: 10.0,
-                new_size: 200.0,
-                lerp_time: 1200,
-            }),
-            Clientbound::SetBorderSize(SetBorderSize { size: 30.0 }),
-            Clientbound::SetBorderWarningDelay(SetBorderWarningDelay { delay: 300 }),
-            Clientbound::SetBorderWarningDistance(SetBorderWarningDistance { blocks: 5 }),
-            Clientbound::SetDisplayObjective(SetDisplayObjective {
-                slot: 0,
-                objective: "kills".into(),
-            }),
-            Clientbound::ResetScore(ResetScore {
-                owner: "Steve".into(),
-                objective: Some("kills".into()),
-            }),
-            Clientbound::SetScore(SetScore {
-                owner: "Steve".into(),
-                objective: "kills".into(),
-                score: -3,
-                display: Some(Tag::String("S".into())),
-                number_format: Some(NumberFormat::Styled(Tag::compound([(
-                    "color",
-                    Tag::String("red".into()),
-                )]))),
-            }),
-            Clientbound::SetObjective(SetObjective {
-                name: "kills".into(),
-                method: 0,
-                display: Some((Tag::String("Kills".into()), 1, Some(NumberFormat::Blank))),
-            }),
-            Clientbound::SetObjective(SetObjective {
-                name: "kills".into(),
-                method: 1,
-                display: None,
-            }),
-            Clientbound::SetPlayerTeam(SetPlayerTeam {
-                name: "red".into(),
-                method: 0,
-                parameters: Some(TeamParameters {
-                    display_name: Tag::String("Red".into()),
-                    prefix: Tag::String("[R] ".into()),
-                    suffix: Tag::String("".into()),
-                    name_tag_visibility: 0,
-                    collision_rule: 0,
-                    color: Some(12),
-                    options: 3,
-                }),
-                players: vec!["Steve".into(), "Alex".into()],
-            }),
-            Clientbound::SetPlayerTeam(SetPlayerTeam {
-                name: "red".into(),
-                method: 4,
-                parameters: None,
-                players: vec!["Alex".into()],
-            }),
-            Clientbound::AddEntity(AddEntity {
-                id: 5,
-                uuid: 9,
-                kind: 100,
-                position: [1.5, 64.0, -3.25],
-                velocity: [0.0; 3],
-                pitch: 0,
-                yaw: 64,
-                head_yaw: 64,
-                data: 0,
-            }),
-            Clientbound::BlockUpdate(BlockUpdate {
-                pos: [-5, -60, 7],
-                state: 1,
-            }),
-            Clientbound::AddTransientBlock(AddTransientBlock {
-                pos: [-5, -60, 7],
-                state: 1,
-            }),
-            Clientbound::ContainerSetContent(ContainerSetContent {
-                container: 0,
-                state: 3,
-                items: vec![None, Some(Stack::new(1, 64))],
-                carried: None,
-            }),
-            Clientbound::ContainerSetSlot(ContainerSetSlot {
-                container: 0,
-                state: 4,
-                slot: 36,
-                item: Some(Stack::new(2, 1)),
-            }),
-            Clientbound::Disconnect(Disconnect {
-                reason: literal("kicked"),
-            }),
-            Clientbound::EntityPositionSync(EntityPositionSync {
-                id: 1,
-                path: PositionPath::Stepped(vec![([1.0, 2.0, 3.0], 0), ([1.5, 2.0, 3.0], 2)]),
-                yaw: 1.0,
-                pitch: 2.0,
-                on_ground: true,
-            }),
-            Clientbound::ChunksBiomes(ChunksBiomes {
-                chunks: vec![
-                    ChunkBiomeData {
-                        pos: [-3, 7],
-                        buffer: vec![0, 4, 1, 2],
-                    },
-                    ChunkBiomeData {
-                        pos: [i32::MAX, i32::MIN],
-                        buffer: Vec::new(),
-                    },
-                ],
-            }),
-            Clientbound::ForgetLevelChunk(ForgetLevelChunk { pos: [-1, 2] }),
-            Clientbound::GameEvent(GameEvent {
-                event: 13,
-                param: 0.0,
-            }),
-            Clientbound::LevelChunkWithLight(LevelChunkWithLight {
-                x: 3,
-                z: -4,
-                chunk: ChunkData {
-                    heightmaps: vec![(4, vec![0; 37])],
-                    buffer: vec![0, 0, 0, 0, 0, 0, 0, 0],
-                    block_entities: vec![BlockEntityInfo {
-                        packed_xz: 1,
-                        y: 70,
-                        kind: 3,
-                        tag: Tag::End,
-                    }],
-                },
-                light: LightData {
-                    sky_mask: vec![1],
-                    block_mask: vec![],
-                    empty_sky_mask: vec![],
-                    empty_block_mask: vec![2],
-                    sky: vec![vec![0xFF; 2048]],
-                    block: vec![],
-                },
-            }),
-            Clientbound::Login(Login {
-                player_id: 42,
-                hardcore: false,
-                levels: vec!["minecraft:overworld".into(), "minecraft:the_nether".into()],
-                max_players: 20,
-                chunk_radius: 10,
-                simulation_distance: 10,
-                reduced_debug_info: false,
-                show_death_screen: true,
-                limited_crafting: false,
-                spawn: spawn(),
-                online_mode: false,
-                enforces_secure_chat: false,
-            }),
-            Clientbound::MoveEntityPos(MoveEntityPos(MoveEntity {
-                id: 3,
-                delta: Some(VecDelta::Linear([4096, 0, -4096])),
-                rotation: None,
-                on_ground: true,
-            })),
-            Clientbound::MoveEntityPosRot(MoveEntityPosRot(MoveEntity {
-                id: 3,
-                delta: Some(VecDelta::Stepped(vec![([1, 2, 3], 1), ([0, 0, 1], 2)])),
-                rotation: Some((10, -10)),
-                on_ground: false,
-            })),
-            Clientbound::MoveEntityRot(MoveEntityRot(MoveEntity {
-                id: 3,
-                delta: None,
-                rotation: Some((1, 2)),
-                on_ground: true,
-            })),
-            Clientbound::OpenScreen(OpenScreen {
-                container: 1,
-                menu: 2,
-                title: literal("Chest"),
-            }),
-            Clientbound::MountScreenOpen(MountScreenOpen {
-                container: 4,
-                columns: 5,
-                entity: 300,
-            }),
-            Clientbound::MerchantOffers(MerchantOffers {
-                container: 3,
-                offers: vec![NetOffer {
-                    cost_a: Stack::new(5, 24).into(),
-                    result: Stack::new(7, 1),
-                    cost_b: Some(Stack::new(9, 1).into()),
-                    out_of_stock: false,
-                    uses: 2,
-                    max_uses: 16,
-                    xp: 2,
-                    special_price: -3,
-                    price_multiplier: 0.05,
-                    demand: 4,
-                }],
-                level: 2,
-                xp: 12,
-                show_progress: true,
-                can_restock: true,
-            }),
-            Clientbound::DeleteChat(DeleteChat {
-                signature: (4, None),
-            }),
-            Clientbound::DeleteChat(DeleteChat {
-                signature: (-1, Some(vec![9; 256])),
-            }),
-            Clientbound::PlayerChat(PlayerChat {
-                global_index: 0,
-                sender: 5,
-                index: 0,
-                signature: None,
-                content: "hello".into(),
-                timestamp: 1,
-                salt: 2,
-                last_seen: vec![(3, None), (-1, Some(vec![7; 256]))],
-                unsigned_content: None,
-                filter: (0, vec![]),
-                chat_type: ChatTypeBound {
-                    chat_type: 0,
-                    name: literal("Steve"),
-                    target: None,
-                },
-            }),
-            Clientbound::PlayerInfoUpdate(PlayerInfoUpdate {
-                actions: 0b0001_1101,
-                entries: vec![PlayerInfo {
-                    uuid: 1,
-                    name: Some("Steve".into()),
-                    game_mode: Some(1),
-                    listed: Some(true),
-                    latency: Some(12),
-                    ..PlayerInfo::default()
-                }],
-            }),
-            Clientbound::PlayerPosition(PlayerPosition {
-                teleport: 1,
-                position: [0.5, 70.0, 0.5],
-                delta: [0.0; 3],
-                yaw: 90.0,
-                pitch: 0.0,
-                relatives: relative::DELTA_X,
-            }),
-            Clientbound::Respawn(Respawn {
-                spawn: spawn(),
-                keep: 3,
-            }),
-            Clientbound::SectionBlocksUpdate(SectionBlocksUpdate {
-                section: [1, -4, 2],
-                changes: vec![(9 << 12) | 0x123],
-            }),
-            Clientbound::SetEntityData(SetEntityData {
-                id: 2,
-                values: vec![(8, 7, Value::Item(Some(Stack::new(5, 3))))],
-            }),
-            Clientbound::SetEntityMotion(SetEntityMotion {
-                id: 2,
-                velocity: [0.0; 3],
-            }),
-            Clientbound::SetPassengers(SetPassengers {
-                vehicle: 2,
-                passengers: vec![3, 300],
-            }),
-            Clientbound::SetEntityLink(SetEntityLink { source: 2, dest: 0 }),
-            Clientbound::LevelParticles(LevelParticles {
-                particle: Particle {
-                    id: 21,
-                    data: Some(crate::entity_data::ParticleData::ColorScale(0xFF0000, 1.5)),
-                },
-                override_limiter: true,
-                always_show: false,
-                pos: [0.5, 101.0, 3.0],
-                dist: [0.2, 0.0, 0.2],
-                max_speed: [0.0; 3],
-                count: 60,
-                randomization: 0,
-            }),
-            Clientbound::Explode(Explode {
-                center: [1.0, 2.0, 3.0],
-                radius: 4.0,
-                block_count: 12,
-                knockback: Some([0.5, 0.1, 0.0]),
-                particle: Particle { id: 29, data: None },
-                sound: (-1, Some(("minecraft:entity.generic.explode".into(), None))),
-                block_particles: vec![ExplosionParticle {
-                    particle: Particle { id: 69, data: None },
-                    scaling: 0.5,
-                    speed: 1.0,
-                    weight: 1,
-                }],
-                play_sound: true,
-            }),
-            Clientbound::ProjectilePower(ProjectilePower { id: 4, power: 0.1 }),
-            Clientbound::SetEquipment(SetEquipment {
-                id: 2,
-                slots: vec![(0, None), (5, Some(Stack::new(1, 1)))],
-            }),
-            Clientbound::UpdateAttributes(UpdateAttributes {
-                id: 2,
-                values: vec![AttributeSnapshot {
-                    attribute: 26,
-                    base: 0.23,
-                    modifiers: vec![AttributeModifier {
-                        id: "minecraft:baby".into(),
-                        amount: 0.5,
-                        operation: 1,
-                    }],
-                }],
-            }),
-            Clientbound::DamageEvent(DamageEvent {
-                id: 7,
-                source_type: 31,
-                cause: Some(0),
-                direct: None,
-                position: Some([1.5, -2.0, 3.25]),
-            }),
-            Clientbound::SetHealth(SetHealth {
-                health: 17.5,
-                food: 18,
-                saturation: 3.0,
-            }),
-            Clientbound::SetTime(SetTime {
-                game_time: 100,
-                clocks: vec![ClockState {
-                    clock: 0,
-                    total_ticks: 6000,
-                    partial_tick: 0.0,
-                    rate: 1.0,
-                }],
-            }),
-            Clientbound::Sound(Sound {
-                sound: (12, None),
-                source: 4,
-                x: 8,
-                y: 9,
-                z: 10,
-                volume: 1.0,
-                pitch: 1.0,
-                seed: 3,
-            }),
-            Clientbound::Sound(Sound {
-                sound: (-1, Some(("minecraft:x".into(), Some(16.0)))),
-                source: 0,
-                x: 0,
-                y: 0,
-                z: 0,
-                volume: 1.0,
-                pitch: 1.0,
-                seed: 0,
-            }),
-            Clientbound::SystemChat(SystemChat {
-                content: literal("hi"),
-                overlay: false,
-            }),
-            Clientbound::TeleportEntity(TeleportEntity {
-                id: 1,
-                position: [1.0; 3],
-                delta: [0.0; 3],
-                yaw: 0.0,
-                pitch: 0.0,
-                relatives: 0,
-                on_ground: true,
-            }),
-            Clientbound::TickingState(TickingState {
-                rate: 40.0,
-                frozen: true,
-            }),
-            Clientbound::TickingStep(TickingStep { steps: 7 }),
-            Clientbound::AwardStats(AwardStats {
-                stats: vec![(8, 3, 120), (0, 1, 2)],
-            }),
-            Clientbound::UpdateAdvancements(UpdateAdvancements {
-                reset: true,
-                added: vec![Advancement {
-                    id: "minecraft:story/root".into(),
-                    parent: None,
-                    display: Some(AdvancementDisplay {
-                        title: literal("Minecraft"),
-                        description: literal("The heart and story of the game"),
-                        icon: crate::item::Stack::new(42, 1),
-                        frame: 0,
-                        show_toast: false,
-                        hidden: false,
-                        background: Some("minecraft:block/stone".into()),
-                    }),
-                    requirements: vec![vec!["crafting_table".into()]],
-                    telemetry: false,
-                    x: 0.0,
-                    y: 1.5,
-                }],
-                removed: vec!["minecraft:story/gone".into()],
-                progress: vec![(
-                    "minecraft:story/root".into(),
-                    vec![("crafting_table".into(), Some(1_792_216_800_000))],
-                )],
-                show: true,
-            }),
-        ];
-        for p in packets {
-            round_trip(p, Clientbound::encode, Clientbound::decode);
-        }
-    }
-
-    #[test]
-    fn delete_chat_decodes_a_packed_signature() {
-        use crate::ids::play::clientbound::DELETE_CHAT;
-        // MessageSignature.Packed: id + 1, so 5 names cache slot 4...
-        assert_eq!(
-            Clientbound::decode(DELETE_CHAT, &[5]).unwrap(),
-            Clientbound::DeleteChat(DeleteChat {
-                signature: (4, None)
-            })
-        );
-        // ...and 0 carries the full 256-byte signature.
-        let mut full = vec![0];
-        full.extend([3; 256]);
-        assert_eq!(
-            Clientbound::decode(DELETE_CHAT, &full).unwrap(),
-            Clientbound::DeleteChat(DeleteChat {
-                signature: (-1, Some(vec![3; 256]))
-            })
-        );
-    }
-
-    #[test]
-    fn serverbound_round_trips() {
-        let packets = vec![
-            Serverbound::PingRequest(crate::packets::status::Ping { time: -7 }),
-            Serverbound::AcceptTeleportation(AcceptTeleportation {
-                id: 1,
-                x: 0.5,
-                y: 64.0,
-                z: 0.5,
-                yaw: 0.0,
-                pitch: 0.0,
-            }),
-            Serverbound::Chat(Chat {
-                message: "hello".into(),
-                timestamp: 1,
-                salt: 0,
-                signature: None,
-                last_seen: LastSeenUpdate {
-                    offset: 0,
-                    acknowledged: [0; 3],
-                    checksum: 0,
-                },
-            }),
-            Serverbound::ChatCommand(ChatCommand {
-                command: "time set day".into(),
-            }),
-            Serverbound::ChatAck(ChatAck { offset: 3 }),
-            Serverbound::ChatCommandSigned(ChatCommandSigned {
-                command: "say hi".into(),
-                timestamp: 1_700_000_000_000,
-                salt: -5,
-                arguments: vec![("message".into(), vec![9; 256])],
-                last_seen: LastSeenUpdate {
-                    offset: 1,
-                    acknowledged: [1, 0, 8],
-                    checksum: -3,
-                },
-            }),
-            Serverbound::ChatSessionUpdate(ChatSessionUpdate {
-                session: 0x1234,
-                expires_at: 1_800_000_000_000,
-                key: vec![0x30; 294],
-                key_signature: vec![7; 512],
-            }),
-            Serverbound::ChunkBatchReceived(ChunkBatchReceived {
-                chunks_per_tick: 9.5,
-            }),
-            Serverbound::ClientCommand(ClientCommand { action: 0 }),
-            Serverbound::ClientTickEnd(Empty),
-            Serverbound::ContainerClick(ContainerClick {
-                container: 0,
-                state: 5,
-                slot: 36,
-                button: 0,
-                input: 0,
-                changed: vec![(36, None)],
-                carried: Some(Hashed::of(&Stack::new(1, 64))),
-            }),
-            Serverbound::MovePlayerPosRot(MovePlayerPosRot {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-                yaw: 4.0,
-                pitch: 5.0,
-                flags: 1,
-            }),
-            Serverbound::MovePlayerStatus(MovePlayerStatus { flags: 3 }),
-            Serverbound::PlayerAction(PlayerAction {
-                action: 0,
-                pos: [1, 2, 3],
-                direction: 1,
-                sequence: 7,
-            }),
-            Serverbound::PlayerInput(PlayerInput { flags: 0b0101_0001 }),
-            Serverbound::PlayerLoaded(Empty),
-            Serverbound::Punch(Empty),
-            Serverbound::SetCarriedItem(SetCarriedItem { slot: 4 }),
-            Serverbound::UseItemOn(UseItemOn {
-                hand: 0,
-                pos: [1, 64, 1],
-                face: 1,
-                cursor: [0.5, 1.0, 0.5],
-                inside: false,
-                world_border: false,
-                sequence: 8,
-            }),
-            Serverbound::Interact(Interact {
-                id: 9,
-                hand: 0,
-                location: [0.25, 1.0, 0.0],
-                secondary: false,
-            }),
-        ];
-        for p in packets {
-            if let Serverbound::Interact(_) = &p {
-                // LpVec3 is lossy; check bytes instead.
-                let body = p.encode();
-                let mut r = Reader::new(&body);
-                let id = r.varint().unwrap();
-                assert!(matches!(
-                    Serverbound::decode(id, r.rest()).unwrap(),
-                    Serverbound::Interact(Interact { id: 9, .. })
-                ));
-                continue;
-            }
-            round_trip(p, Serverbound::encode, Serverbound::decode);
-        }
-        round_trip(
-            Serverbound::SelectTrade(SelectTrade { item: 3 }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-        // CONTAINER_ID and the button, both VarInts.
-        let button = Serverbound::ContainerButtonClick(ContainerButtonClick {
-            container: 3,
-            button: 200,
-        });
-        assert_eq!(&button.encode()[1..], &[3, 0xC8, 1]);
-        round_trip(button, Serverbound::encode, Serverbound::decode);
-        // The name, a UTF-8 string with its VarInt length.
-        let rename = Serverbound::RenameItem(RenameItem {
-            name: "Blade".into(),
-        });
-        assert_eq!(&rename.encode()[1..], &[5, b'B', b'l', b'a', b'd', b'e']);
-        round_trip(rename, Serverbound::encode, Serverbound::decode);
-        // The slot, the container id (VarInts), then the new state.
-        let toggle = Serverbound::ContainerSlotStateChanged(ContainerSlotStateChanged {
-            slot: 4,
-            container: 2,
-            enabled: false,
-        });
-        assert_eq!(&toggle.encode()[1..], &[4, 2, 0]);
-        round_trip(toggle, Serverbound::encode, Serverbound::decode);
-        // Two optional mob effect ids: a presence byte, then the VarInt.
-        let beacon = Serverbound::SetBeacon(SetBeacon {
-            primary: Some(2),
-            secondary: None,
-        });
-        assert_eq!(&beacon.encode()[1..], &[1, 2, 0]);
-        round_trip(beacon, Serverbound::encode, Serverbound::decode);
-    }
-
-    #[test]
-    fn a_cooldown_packet_carries_its_group_and_ticks() {
-        let packet = Clientbound::Cooldown(Cooldown {
-            group: "minecraft:ender_pearl".into(),
-            duration: 20,
-        });
-        round_trip(packet, Clientbound::encode, Clientbound::decode);
-        // The group is an identifier, the ticks a VarInt; a duration of 0
-        // removes the entry.
-        let body = Clientbound::encode(&Clientbound::Cooldown(Cooldown {
-            group: "minecraft:ender_pearl".into(),
-            duration: 0,
-        }));
-        assert_eq!(body[0], crate::ids::play::clientbound::COOLDOWN as u8);
-        assert_eq!(&body[1..3], [21, b'm']);
-        assert_eq!(body[body.len() - 1], 0);
-    }
-
-    #[test]
-    fn debug_tag_queries_decode_as_their_packets() {
-        use crate::ids::play::{clientbound, serverbound};
-        // ServerboundBlockEntityTagQueryPacket: VarInt transaction, BlockPos.
-        let pos = [3, 64, -2];
-        let mut body = vec![7];
-        body.extend_from_slice(&crate::buf::pack_block_pos(pos).to_be_bytes());
-        let packet = Serverbound::decode(serverbound::BLOCK_ENTITY_TAG_QUERY, &body).unwrap();
-        assert_eq!(
-            packet,
-            Serverbound::BlockEntityTagQuery(BlockEntityTagQuery {
-                transaction: 7,
-                pos
-            })
-        );
-        round_trip(packet, Serverbound::encode, Serverbound::decode);
-        // ServerboundEntityTagQueryPacket: VarInt transaction, VarInt entity id.
-        let packet = Serverbound::decode(serverbound::ENTITY_TAG_QUERY, &[0, 42]).unwrap();
-        assert_eq!(
-            packet,
-            Serverbound::EntityTagQuery(EntityTagQuery {
-                transaction: 0,
-                entity: 42
-            })
-        );
-        round_trip(packet, Serverbound::encode, Serverbound::decode);
-        // ClientboundTagQueryPacket: VarInt transaction, then the nullable
-        // compound of FriendlyByteBuf.writeNbt (a bare End tag for null).
-        let packet = Clientbound::decode(clientbound::TAG_QUERY, &[1, 0]).unwrap();
-        assert_eq!(
-            packet,
-            Clientbound::TagQuery(TagQuery {
-                transaction: 1,
-                tag: Tag::End
-            })
-        );
-        let mut items = horizon_world::nbt::Compound::new();
-        items.insert("Lock".into(), Tag::String("key".into()));
-        round_trip(
-            Clientbound::TagQuery(TagQuery {
-                transaction: 2,
-                tag: Tag::Compound(items),
-            }),
-            Clientbound::encode,
-            Clientbound::decode,
-        );
-    }
-
-    #[test]
-    fn change_game_mode_uses_the_game_type_varint() {
-        for mode in 0..=3 {
-            let packet = Serverbound::ChangeGameMode(ChangeGameMode { mode });
-            assert_eq!(packet.encode(), vec![5, mode as u8]);
-            round_trip(packet, Serverbound::encode, Serverbound::decode);
-        }
-    }
-
-    #[test]
-    fn move_entity_deltas_decode_like_vec_delta_codec() {
-        let base = [10.0, 64.0, -3.5];
-        assert_eq!(
-            VecDelta::Linear([4096, 0, -2048]).end(base),
-            [11.0, 64.0, -4.0]
-        );
-        // Zero deltas keep unquantized base coordinates exactly.
-        assert_eq!(
-            VecDelta::Linear([0, 0, 0]).end([0.123_456_789, 1.0, 2.0]),
-            [0.123_456_789, 1.0, 2.0]
-        );
-        assert_eq!(
-            VecDelta::Stepped(vec![([4096, 0, 0], 1), ([4096, 0, 0], 2)]).end(base),
-            [12.0, 64.0, -3.5]
-        );
-    }
-
-    #[test]
-    fn player_look_at_round_trips() {
-        let at_point = PlayerLookAt {
-            from: 1,
-            target: [1.5, 64.0, -2.25],
-            entity: None,
-        };
-        let at_entity = PlayerLookAt {
-            from: 0,
-            target: [0.0, 70.0, 0.0],
-            entity: Some(LookAtEntity { id: 42, anchor: 1 }),
-        };
-        for p in [at_point, at_entity] {
-            let bytes = Clientbound::PlayerLookAt(p.clone()).encode();
-            // 1 id byte, 1 anchor, 3 doubles, the flag; the entity adds 2 VarInts.
-            let len = 1 + 1 + 24 + 1 + if p.entity.is_some() { 2 } else { 0 };
-            assert_eq!(bytes.len(), len);
-            assert_eq!(
-                Clientbound::decode(crate::ids::play::clientbound::PLAYER_LOOK_AT, &bytes[1..])
-                    .unwrap(),
-                Clientbound::PlayerLookAt(p)
-            );
-        }
-    }
-
-    #[test]
-    fn post_effects_round_trips() {
-        let p = PostEffects {
-            effects: vec!["minecraft:invert".into(), "pack:glow".into()],
-        };
-        let bytes = Clientbound::PostEffects(p.clone()).encode();
-        assert_eq!(
-            Clientbound::decode(crate::ids::play::clientbound::POST_EFFECTS, &bytes[1..]).unwrap(),
-            Clientbound::PostEffects(p)
-        );
-        // The empty list the server sends on join.
-        assert_eq!(
-            Clientbound::decode(crate::ids::play::clientbound::POST_EFFECTS, &[0]).unwrap(),
-            Clientbound::PostEffects(PostEffects {
-                effects: Vec::new()
-            })
-        );
-    }
-
-    /// ClientboundChunksBiomesPacket is read, not passed through as an
-    /// unknown packet: one column (1, -2) with two bytes of biomes.
-    #[test]
-    fn chunks_biomes_is_a_known_packet() {
-        let id = crate::ids::play::clientbound::CHUNKS_BIOMES;
-        let payload = [1, 0xFF, 0xFF, 0xFF, 0xFE, 0, 0, 0, 1, 2, 5, 6];
-        let p = Clientbound::decode(id, &payload).unwrap();
-        assert!(!matches!(p, Clientbound::Unknown(..)), "{p:?}");
-        assert_eq!(p.encode()[1..], payload);
-        // Cut short, it is an error rather than a packet.
-        assert!(Clientbound::decode(id, &payload[..10]).is_err());
-    }
-
-    /// ClientboundChunksBiomesPacket.STREAM_CODEC: a list of (ChunkPos as
-    /// one long, x low and z high; `byteArray(2097152)`), the bytes being
-    /// each section's biome container (`ChunkBiomeData.extractChunkData`).
-    #[test]
-    fn chunks_biomes_wire_and_biomes() {
-        let p = Clientbound::ChunksBiomes(ChunksBiomes {
-            chunks: vec![ChunkBiomeData {
-                pos: [1, -2],
-                buffer: vec![5, 6],
-            }],
-        });
-        let bytes = p.encode();
-        assert_eq!(
-            bytes,
-            [
-                crate::ids::play::clientbound::CHUNKS_BIOMES as u8,
-                1,
-                0xFF,
-                0xFF,
-                0xFF,
-                0xFE,
-                0,
-                0,
-                0,
-                1,
-                2,
-                5,
-                6
-            ]
-        );
-        assert_eq!(
-            Clientbound::decode(bytes[0].into(), &bytes[1..]).unwrap(),
-            p
-        );
-        use crate::chunk::{Paletted, Strategy};
-        let sections = [
-            Paletted::from_values(&[3; 64], Strategy::Biomes, 6),
-            Paletted::from_values(
-                &(0..64).map(|i| i % 5).collect::<Vec<_>>(),
-                Strategy::Biomes,
-                6,
-            ),
-        ];
-        let data = ChunkBiomeData::from_biomes([4, 4], &sections);
-        assert_eq!(data.biomes(2, 6).unwrap(), sections);
-    }
-
-    /// ClientboundSetCameraPacket: one VarInt, the camera entity's id.
-    #[test]
-    fn set_camera_is_the_camera_entity_id() {
-        // 300 as a VarInt: 0xAC 0x02.
-        let p =
-            Clientbound::decode(crate::ids::play::clientbound::SET_CAMERA, &[0xAC, 0x02]).unwrap();
-        assert!(!matches!(p, Clientbound::Unknown(..)), "{p:?}");
-        assert!(format!("{p:?}").contains("camera_id: 300"), "{p:?}");
-        assert_eq!(p.encode()[1..], [0xAC, 0x02]);
-    }
-
-    /// ServerboundSpectatorActionPacket: `OPTIONAL_VAR_INT`, the clicked
-    /// entity's id plus one, or 0 for a click on nothing.
-    #[test]
-    fn spectator_action_is_an_optional_entity_id() {
-        let id = crate::ids::play::serverbound::SPECTATOR_ACTION;
-        for (bytes, shown) in [([8u8], "Some(7)"), ([0u8], "None")] {
-            let p = Serverbound::decode(id, &bytes).unwrap();
-            assert!(!matches!(p, Serverbound::Unknown(..)), "{p:?}");
-            assert!(format!("{p:?}").contains(shown), "{p:?}");
-            assert_eq!(p.encode()[1..], bytes);
-        }
-    }
-
-    #[test]
-    fn unknown_packets_keep_their_payload() {
-        let p =
-            Clientbound::decode(crate::ids::play::clientbound::DEBUG_SAMPLE, &[1, 2, 3]).unwrap();
-        assert_eq!(
-            p,
-            Clientbound::Unknown(crate::ids::play::clientbound::DEBUG_SAMPLE, vec![1, 2, 3])
-        );
-        assert_eq!(p.encode()[1..], [1, 2, 3]);
-    }
-
-    #[test]
-    fn update_attributes_encode_like_vanilla() {
-        let p = Clientbound::UpdateAttributes(UpdateAttributes {
-            id: 5,
-            values: vec![AttributeSnapshot {
-                attribute: 1,
-                base: 0.0,
-                modifiers: vec![AttributeModifier {
-                    id: "minecraft:armor.helmet".into(),
-                    amount: 3.0,
-                    operation: 0,
-                }],
-            }],
-        });
-        let body = p.encode();
-        // The packet id (134) is a two-byte VarInt.
-        let mut expected = vec![134, 1, 5, 1, 1];
-        expected.extend(0.0f64.to_be_bytes());
-        expected.extend([1, 22]);
-        expected.extend(b"minecraft:armor.helmet");
-        expected.extend(3.0f64.to_be_bytes());
-        expected.push(0);
-        assert_eq!(body, expected);
-        assert_eq!(crate::ids::play::clientbound::UPDATE_ATTRIBUTES, 134);
-        assert_eq!(Clientbound::decode(134, &body[2..]).unwrap(), p);
-    }
-
-    #[test]
-    fn map_item_data_carries_a_server_patch() {
-        let patch = MapPatch {
-            start_x: 3,
-            start_y: 4,
-            width: 2,
-            height: 1,
-            colors: vec![1, 2],
-        };
-        let mut w = Writer::new();
-        MapPatchOpt::write(&Some(patch.clone()), &mut w);
-        assert_eq!(w.data, [2, 1, 3, 4, 2, 1, 2]);
-        let p = Clientbound::MapItemData(MapItemData {
-            map_id: 2146483647,
-            scale: 1,
-            locked: true,
-            decorations: None,
-            patch: Some(patch),
-        });
-        round_trip(p, Clientbound::encode, Clientbound::decode);
-    }
-
-    #[test]
-    fn sign_packets_match_vanilla_stream_codecs() {
-        // ClientboundOpenSignEditorPacket: BlockPos, then SignTextSlot as a VarInt (FRONT is 1).
-        let open = Clientbound::OpenSignEditor(OpenSignEditor {
-            pos: [1, 2, 3],
-            front: true,
-        });
-        let body = open.encode();
-        assert_eq!(
-            body[1..9],
-            crate::buf::pack_block_pos([1, 2, 3]).to_be_bytes()
-        );
-        assert_eq!(body[9..], [1]);
-        round_trip(open, Clientbound::encode, Clientbound::decode);
-        // ServerboundSignUpdatePacket: BlockPos, four strings with no count, then the slot.
-        let update = Serverbound::SignUpdate(SignUpdate {
-            pos: [-4, 70, 9],
-            lines: ["Hi".into(), String::new(), "x".into(), String::new()],
-            front: false,
-        });
-        let body = update.encode();
-        assert_eq!(body[9..], [2, b'H', b'i', 0, 1, b'x', 0, 0]);
-        round_trip(update, Serverbound::encode, Serverbound::decode);
-    }
-
-    #[test]
-    fn book_packets_match_vanilla_stream_codecs() {
-        // ClientboundOpenBookPacket: InteractionHand as a VarInt.
-        let open = Clientbound::OpenBook(OpenBook { hand: 1 });
-        assert_eq!(open.encode()[1..], [1]);
-        round_trip(open, Clientbound::encode, Clientbound::decode);
-        // ServerboundEditBookPacket: the slot, the pages (a counted list), then an optional title.
-        let sign = Serverbound::EditBook(EditBook {
-            slot: 40,
-            pages: vec!["a".into(), String::new()],
-            title: Some("T".into()),
-        });
-        assert_eq!(sign.encode()[1..], [40, 2, 1, b'a', 0, 1, 1, b'T']);
-        round_trip(sign, Serverbound::encode, Serverbound::decode);
-        let mut w = Writer::new();
-        w.varint(101);
-        assert!(BookPages::read(&mut Reader::new(&w.data)).is_err());
-    }
-
-    #[test]
-    fn boss_event_round_trips() {
-        let add = Clientbound::BossEvent(BossEvent {
-            id: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
-            action: BossAction::Add {
-                name: Tag::String("Wither".into()),
-                progress: 0.5,
-                color: 5,
-                overlay: 0,
-                darken: true,
-                music: false,
-                fog: true,
-            },
-        });
-        let body = add.encode();
-        // Packet id 9, then the uuid, operation 0, and the property byte
-        // (darken 1, fog 4).
-        assert_eq!(body[0], 9);
-        assert_eq!(*body.last().unwrap(), 5);
-        round_trip(add, Clientbound::encode, Clientbound::decode);
-        round_trip(
-            Clientbound::BossEvent(BossEvent {
-                id: 7,
-                action: BossAction::UpdateProgress { progress: 0.25 },
-            }),
-            Clientbound::encode,
-            Clientbound::decode,
-        );
-        round_trip(
-            Clientbound::BossEvent(BossEvent {
-                id: 7,
-                action: BossAction::Remove,
-            }),
-            Clientbound::encode,
-            Clientbound::decode,
-        );
-    }
-
-    /// A registry entry is its id + 1, the dialog itself a 0 then its NBT.
-    #[test]
-    fn dialogs_round_trip() {
-        let notice = Tag::compound([("type", Tag::String("minecraft:notice".into()))]);
-        for dialog in [DialogHolder::Registry(3), DialogHolder::Direct(notice)] {
-            crate::packets::round_trip(
-                Clientbound::ShowDialog(ShowDialog { dialog }),
-                Clientbound::encode,
-                Clientbound::decode,
-            );
-        }
-        let mut w = Writer::new();
-        DialogHolder::write(&DialogHolder::Registry(3), &mut w);
-        assert_eq!(w.data, [4]);
-        crate::packets::round_trip(
-            Serverbound::CustomClickAction(CustomClickAction {
-                id: "minecraft:custom".into(),
-                payload: None,
-            }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-    }
-
-    #[test]
-    fn set_command_minecart_writes_entity_command_then_track_output() {
-        let packet = SetCommandMinecart {
-            entity: 300,
-            command: "say hi".into(),
-            track_output: true,
-        };
-        round_trip(
-            Serverbound::SetCommandMinecart(packet.clone()),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-        // ServerboundSetCommandMinecartPacket.write: VarInt, UTF, boolean.
-        let mut w = Writer::new();
-        SetCommandMinecart::write(&packet, &mut w);
-        assert_eq!(
-            w.data,
-            [0xAC, 0x02, 6, b's', b'a', b'y', b' ', b'h', b'i', 1]
-        );
-    }
-
-    #[test]
-    fn set_structure_block_round_trips_and_clamps_like_vanilla() {
-        let packet = SetStructureBlock {
-            pos: [-3, 70, 12],
-            update_type: 1,
-            mode: 0,
-            name: "minecraft:house".into(),
-            offset: [-48, 1, 48],
-            size: [0, 48, 5],
-            mirror: 2,
-            rotation: 3,
-            data: "meta".into(),
-            ignore_entities: true,
-            strict: false,
-            show_air: true,
-            show_bounding_box: true,
-            integrity: 0.5,
-            seed: -7,
-        };
-        round_trip(
-            Serverbound::SetStructureBlock(packet.clone()),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-        // The flag byte: ignoreEntities 1, showAir 2, showBoundingBox 4, strict 8.
-        let mut w = Writer::new();
-        SetStructureBlock::write(&packet, &mut w);
-        assert_eq!(*w.data.last().unwrap(), 1 | 2 | 4);
-        // Offsets clamp to +-48, sizes to 0..=48 and the integrity to 0..=1.
-        let wild = SetStructureBlock {
-            offset: [-100, 100, 0],
-            size: [-5, 100, 7],
-            integrity: 4.0,
-            ..packet
-        };
-        let mut w = Writer::new();
-        SetStructureBlock::write(&wild, &mut w);
-        let read = SetStructureBlock::read(&mut Reader::new(&w.data)).unwrap();
-        assert_eq!(read.offset, [-48, 48, 0]);
-        assert_eq!(read.size, [0, 48, 7]);
-        assert_eq!(read.integrity, 1.0);
-    }
-
-    #[test]
-    fn test_instance_packets_round_trip() {
-        let data = TestInstanceData {
-            test: Some("minecraft:always_pass".into()),
-            size: [3, 4, 5],
-            rotation: 2,
-            ignore_entities: true,
-            status: 1,
-            error_message: Some(Tag::String("bad".into())),
-        };
-        round_trip(
-            Serverbound::TestInstanceBlockAction(TestInstanceBlockAction {
-                pos: [1, 2, 3],
-                action: 6,
-                data: data.clone(),
-            }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-        let empty = TestInstanceData {
-            test: None,
-            error_message: None,
-            ..data
-        };
-        let mut w = Writer::new();
-        TestInstanceData::write(&empty, &mut w);
-        // Absent test, three sizes, rotation, flag, status, absent error.
-        assert_eq!(w.data, [0, 3, 4, 5, 2, 1, 1, 0]);
-        round_trip(
-            Clientbound::TestInstanceBlockStatus(TestInstanceBlockStatus {
-                status: Tag::String("ok".into()),
-                size: Some([1, 2, 3]),
-            }),
-            Clientbound::encode,
-            Clientbound::decode,
-        );
-    }
-
-    #[test]
-    fn game_test_highlight_pos_round_trips() {
-        round_trip(
-            Clientbound::GameTestHighlightPos(GameTestHighlightPos {
-                absolute: [10, -64, 30],
-                relative: [1, 2, 3],
-            }),
-            Clientbound::encode,
-            Clientbound::decode,
-        );
-    }
-
-    #[test]
-    fn set_test_block_round_trips() {
-        round_trip(
-            Serverbound::SetTestBlock(SetTestBlock {
-                pos: [1, 2, 3],
-                mode: 3,
-                message: "passed".into(),
-            }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-    }
-
-    #[test]
-    fn jigsaw_packets_round_trip() {
-        round_trip(
-            Serverbound::SetJigsawBlock(SetJigsawBlock {
-                pos: [4, -60, 9],
-                name: "minecraft:bottom".into(),
-                target: "minecraft:top".into(),
-                pool: "minecraft:village/plains/houses".into(),
-                final_state: "minecraft:oak_planks".into(),
-                joint: "aligned".into(),
-                selection_priority: 3,
-                placement_priority: -2,
-            }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
-        round_trip(
-            Serverbound::JigsawGenerate(JigsawGenerate {
-                pos: [0, 64, 0],
-                levels: 20,
-                keep_jigsaws: true,
-            }),
-            Serverbound::encode,
-            Serverbound::decode,
-        );
+// Generated retained-allocation traversals; regenerate with protocol-retained-gen.
+impl crate::retained::OwnedHeap for HolderId {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
     }
 }
+impl crate::retained::OwnedHeap for DialogHolder {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Registry(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Direct(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for ChatTypeDecoration {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.translation_key,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.parameters,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.style))
+    }
+}
+impl crate::retained::OwnedHeap for InlineChatType {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.chat))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.narration,
+            ))
+    }
+}
+impl crate::retained::OwnedHeap for ChatTypeHolder {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Registry(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Direct(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for PositionPath {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Linear(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Stepped(field_0, _) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for VecDelta {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Linear(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Stepped(field_0, _) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for MoveEntity {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            id,
+            delta,
+            rotation,
+            on_ground,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(delta))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rotation))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(on_ground))
+    }
+}
+impl crate::retained::OwnedHeap for PackedSignature {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Signature {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for FilterMask {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Equipment {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for SoundHolder {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for LevelParticles {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            particle,
+            override_limiter,
+            always_show,
+            pos,
+            dist,
+            max_speed,
+            count,
+            randomization,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                override_limiter,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(always_show))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(dist))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(max_speed))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(randomization))
+    }
+}
+impl crate::retained::OwnedHeap for ExplosionParticle {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            particle,
+            scaling,
+            speed,
+            weight,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(scaling))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(speed))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(weight))
+    }
+}
+impl crate::retained::OwnedHeap for Explode {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            center,
+            radius,
+            block_count,
+            particle,
+            sound,
+            block_particles,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(center))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(radius))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(block_count))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(particle))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sound))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                block_particles,
+            ))
+    }
+}
+impl crate::retained::OwnedHeap for StopSound {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self { source, sound } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(source))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(sound))
+    }
+}
+impl crate::retained::OwnedHeap for StatList {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Fixed3 {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for ArgumentSignatures {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for ChangedSlots {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for SetStructureBlock {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            pos,
+            update_type,
+            mode,
+            name,
+            offset,
+            size,
+            mirror,
+            rotation,
+            data,
+            ignore_entities,
+            strict,
+            show_air,
+            show_bounding_box,
+            integrity,
+            seed,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pos))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(update_type))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(mode))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(offset))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(size))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(mirror))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rotation))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                ignore_entities,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(strict))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(show_air))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                show_bounding_box,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(integrity))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(seed))
+    }
+}
+impl crate::retained::OwnedHeap for BookPages {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for SignSide {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for SignLines {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Cursor {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+// End generated retained traversals.
+
+#[cfg(test)]
+mod tests;

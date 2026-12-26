@@ -12,6 +12,7 @@
 
 use crate::{backend, mojang, sources};
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -139,7 +140,7 @@ pub fn runtimes_dir() -> PathBuf {
 
 /// The runtimes in a Mojang `runtime` folder.
 pub fn mojang_runtimes(dir: &Path) -> Vec<Runtime> {
-    horizon_prepare::java::minecraft_runtimes(dir)
+    horizon_platform::prepare::java::minecraft_runtimes(dir)
         .into_iter()
         .filter_map(|home| runtime(home, Source::Mojang))
         .collect()
@@ -151,23 +152,9 @@ pub fn installed() -> Vec<Runtime> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let mut homes: Vec<PathBuf> = var("JAVA_HOME").map(PathBuf::from).into_iter().collect();
     if let Some(path) = var("PATH") {
-        homes.extend(
-            std::env::split_paths(&path)
-                .filter(|dir| dir.file_name().is_some_and(|n| n == "bin"))
-                .filter_map(|dir| fs::canonicalize(dir.join("java")).ok())
-                .filter_map(|java| Some(java.parent()?.parent()?.to_path_buf())),
-        );
+        homes.extend(homes_from_path(&path));
     }
-    for parent in parents() {
-        for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
-            let bundle = entry.path().join("Contents/Home");
-            homes.push(if bundle.is_dir() {
-                bundle
-            } else {
-                entry.path()
-            });
-        }
-    }
+    homes.extend(parent_homes(&parents()));
     let mut found: Vec<Runtime> = Vec::new();
     for home in homes {
         let home = fs::canonicalize(&home).unwrap_or(home);
@@ -176,6 +163,50 @@ pub fn installed() -> Vec<Runtime> {
         }
     }
     found
+}
+
+/// The Java homes a `PATH` names: each entry that is a `bin` folder holding the `java` program,
+/// taken as the home above it. Windows spells that program `java.exe`, so a plain `java` finds
+/// nothing there and the runtime would be missed.
+/// The homes one level below the installer `parents` (a macOS bundle's home
+/// is its `Contents/Home`), newest name first and deduped — like
+/// `horizon-prepare`'s discovery, so same-major patch releases resolve to
+/// the newest folder instead of whichever `read_dir` yields first.
+fn parent_homes(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = parents
+        .iter()
+        .filter_map(|parent| fs::read_dir(parent).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let bundle = entry.path().join("Contents/Home");
+            if bundle.is_dir() {
+                bundle
+            } else {
+                entry.path()
+            }
+        })
+        .collect();
+    homes.sort_by(|a, b| b.cmp(a));
+    homes.dedup();
+    homes
+}
+
+fn homes_from_path(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "bin"))
+        .filter_map(|dir| fs::canonicalize(dir.join(java_program())).ok())
+        .filter_map(|java| Some(java.parent()?.parent()?.to_path_buf()))
+        .collect()
+}
+
+/// The program name Java installers put in a home's `bin` on this OS.
+fn java_program() -> &'static str {
+    if cfg!(windows) {
+        "java.exe"
+    } else {
+        "java"
+    }
 }
 
 /// The folders Java installers put homes in, one home per child.
@@ -247,16 +278,11 @@ pub fn install(need: &Need, log: &dyn Fn(String)) -> Result<Runtime, String> {
             need.major
         ));
     }
-    let fetch = |url: &str| -> Result<Vec<u8>, String> {
-        let mut body = Vec::new();
-        std::io::Read::read_to_end(&mut backend::get(url)?.into_reader(), &mut body)
-            .map_err(|e| e.to_string())?;
-        Ok(body)
-    };
-    let home = mojang::java_runtime(
+    let fetch = crate::downloads::install_metadata;
+    let home = mojang::java_runtime_http(
         &need.component,
         &runtimes_dir(),
-        8,
+        mojang::JOBS,
         &fetch,
         &mojang::CANCEL,
         log,

@@ -23,7 +23,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.pickItem", "key.mouse.middle", "gameplay"),
     ("key.command", "key.keyboard.slash", "multiplayer"),
     ("key.friends", "key.keyboard.o", "multiplayer"),
-    ("key.socialInteractions", "key.keyboard.p", "multiplayer"),
+    ("key.otherPlayers", "key.keyboard.p", "multiplayer"),
     ("key.toggleGui", "key.keyboard.f1", "misc"),
     (
         "key.toggleSpectatorShaderEffects",
@@ -37,6 +37,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.spectatorOutlines", "key.keyboard.unknown", "spectator"),
     ("key.spectatorHotbar", "key.mouse.middle", "spectator"),
     ("key.swapOffhand", "key.keyboard.f", "inventory"),
+    ("key.repeatRecipeOrTrade", "key.keyboard.r", "inventory"),
     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
     ("key.advancements", "key.keyboard.l", "misc"),
@@ -74,6 +75,41 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.debug.lightmapTexture", "key.keyboard.4", "debug"),
     ("key.debug.improvedTransparency", "key.keyboard.x", "debug"),
 ];
+/// Registered key mappings (docs/layers.md, "Platform registries"): crate-registered mappings,
+/// kept in `horizon-extras.txt`, never in `options.txt`.
+pub fn crate_mappings() -> &'static [&'static [(&'static str, &'static str, &'static str)]] {
+    horizon_hooks::actions::engine::all()
+}
+/// Horizon's own key mappings: kept with registered defaults so standalone tests and
+/// defaults without external crates registered retain their fallback bindings.
+pub const HORIZON_MAPPINGS: &[(&str, &str, &str)] = &[
+    // The emote wheel (docs/cosmetics.md), on a key vanilla leaves free.
+    ("key.emote", "key.keyboard.b", "multiplayer"),
+    // Fullbright (`extras.fullbright`), unbound until a player picks a key: vanilla has only the
+    // gamma slider.
+    ("key.fullbright", "key.keyboard.unknown", "misc"),
+];
+/// Active non-vanilla mappings: registered crate mappings, falling back to HORIZON_MAPPINGS if empty.
+fn non_vanilla_mappings()
+-> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
+    active_non_vanilla(crate_mappings())
+}
+fn active_non_vanilla(
+    registered: &'static [&'static [(&'static str, &'static str, &'static str)]],
+) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
+    let horizon: &[(&'static str, &'static str, &'static str)] = if registered.is_empty() {
+        HORIZON_MAPPINGS
+    } else {
+        &[]
+    };
+    horizon
+        .iter()
+        .chain(registered.iter().flat_map(|m| m.iter()))
+}
+/// Every mapping the game binds: vanilla's in `Options.keyMappings` order, then registered crate mappings (or fallback).
+pub fn all_mappings() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
+    MAPPINGS.iter().chain(non_vanilla_mappings())
+}
 /// Mappings Options builds as `ToggleKeyMapping` (hold or toggle by option).
 pub fn is_toggle(name: &str) -> bool {
     matches!(name, "key.sneak" | "key.sprint" | "key.use" | "key.attack")
@@ -256,9 +292,6 @@ const KEYS: &[(&str, KeyCode)] = &[
     ("key.keyboard.right.alt", KeyCode::AltRight),
     ("key.keyboard.right.win", KeyCode::SuperRight),
 ];
-pub fn available_keys() -> &'static [(&'static str, KeyCode)] {
-    &KEYS
-}
 pub fn key_code(name: &str) -> Option<KeyCode> {
     KEYS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
 }
@@ -282,10 +315,20 @@ pub fn mouse_button(name: &str) -> Option<MouseButton> {
         "key.mouse.middle" => MouseButton::Middle,
         "key.mouse.4" => MouseButton::Back,
         "key.mouse.5" => MouseButton::Forward,
-        _ => return None,
+        other => {
+            let n: u16 = other.strip_prefix("key.mouse.")?.parse().ok()?;
+            if n >= 6 {
+                MouseButton::Other(n - 1)
+            } else {
+                return None;
+            }
+        }
     })
 }
-pub use horizon_client_core::key_display::display_name;
+pub use horizon_client_core::key_display::{
+    clear_action_bindings, clear_action_resolver, display_name, replace_action_bindings,
+    reset_action_bindings, set_action_binding, set_action_resolver,
+};
 
 /// A key event: what the layout writes on its key, without modifiers, names
 /// that key from now on (`key_display::learn_layout`), so an AZERTY player's
@@ -308,10 +351,64 @@ pub fn learn_layout(event: &winit::event::KeyEvent) {
     }
 }
 
-// Android's winit backend does not expose modifier-independent layout text.
-// Keep physical key labels rather than learning Shift/Ctrl-modified characters.
+// Android does not expose winit's unmodified key extension.
 #[cfg(target_os = "android")]
-pub fn learn_layout(_: &winit::event::KeyEvent) {}
+pub fn learn_layout(_event: &winit::event::KeyEvent) {}
+
+/// Vanilla's name for the key the layout produced (`InputEvent.Key.getKeycode`):
+/// `layout` is the event's key without modifiers. A letter or digit names its
+/// own key, so AZERTY's key at QWERTY's W gives `key.keyboard.z`; a named key
+/// (Enter, arrows, Shift) keeps its place on every layout, so it gets the
+/// physical key's name. `None` for any other character and for a physical key
+/// vanilla doesn't name. A dead key arrives as its character (winit's key
+/// without modifiers), so an accent key gives `None`, not a dead-key value.
+pub fn layout_key_name(
+    physical: winit::keyboard::PhysicalKey,
+    layout: &winit::keyboard::Key,
+) -> Option<&'static str> {
+    use winit::keyboard::{Key, PhysicalKey};
+    match layout {
+        Key::Character(text) => {
+            let mut chars = text.chars();
+            let c = chars.next().filter(|c| c.is_ascii_alphanumeric())?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let c = c.to_ascii_lowercase();
+            KEYS.iter().map(|(n, _)| *n).find(|n| {
+                n.strip_prefix("key.keyboard.")
+                    .is_some_and(|rest| rest.chars().eq([c]))
+            })
+        }
+        Key::Named(_) => match physical {
+            PhysicalKey::Code(code) => key_name(code),
+            PhysicalKey::Unidentified(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// A code telling physical keys apart, named or not (`InputEvent.Key.getScanCode`):
+/// the platform scan code, or the native code winit reports for a key it
+/// doesn't identify; 0 when there is neither. Stable within a platform only.
+pub fn raw_key_code(physical: winit::keyboard::PhysicalKey) -> u32 {
+    use winit::keyboard::{NativeKeyCode, PhysicalKey};
+    match physical {
+        PhysicalKey::Unidentified(native) => match native {
+            NativeKeyCode::Android(c) | NativeKeyCode::Xkb(c) => c,
+            NativeKeyCode::MacOS(c) | NativeKeyCode::Windows(c) => c.into(),
+            NativeKeyCode::Unidentified => 0,
+        },
+        #[cfg(not(target_os = "android"))]
+        PhysicalKey::Code(_) => {
+            use winit::platform::scancode::PhysicalKeyExtScancode;
+            physical.to_scancode().unwrap_or(0)
+        }
+        // Android does not expose winit's platform scancode extension.
+        #[cfg(target_os = "android")]
+        PhysicalKey::Code(_) => 0,
+    }
+}
 
 /// Current bindings by mapping name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,8 +418,7 @@ pub struct KeyBinds {
 impl Default for KeyBinds {
     fn default() -> Self {
         Self {
-            keys: MAPPINGS
-                .iter()
+            keys: all_mappings()
                 .map(|(n, d, _)| (*n, (*d).to_owned()))
                 .collect(),
         }
@@ -348,22 +444,40 @@ impl KeyBinds {
             .map_or("key.keyboard.unknown", String::as_str)
     }
     pub fn default_of(name: &str) -> &'static str {
-        MAPPINGS
-            .iter()
+        all_mappings()
             .find(|m| m.0 == name)
             .map_or("key.keyboard.unknown", |m| m.1)
     }
     pub fn is_default(&self, name: &str) -> bool {
         self.get(name) == Self::default_of(name)
     }
+    /// `KeyBindsScreen.extractRenderState`: Reset All is active only while a
+    /// mapping differs from its default (`KeyMapping.isDefault`, the bound key
+    /// against `defaultKey`).
+    pub fn changed_from_defaults(&self) -> bool {
+        self.keys.keys().any(|name| !self.is_default(name))
+    }
     pub fn set(&mut self, name: &str, key: &str) {
-        if let Some((n, _, _)) = MAPPINGS.iter().find(|m| m.0 == name) {
+        if let Some((n, _, _)) = all_mappings().find(|m| m.0 == name) {
             self.keys.insert(n, key.to_owned());
         }
     }
+    /// Publish these bindings as the ones `keybind` text components show
+    /// (`KeybindResolver`). Only the active set calls this: on load and after
+    /// the options change it.
+    pub fn sync_action_bindings(&self) {
+        replace_action_bindings(self.keys.iter().map(|(n, d)| (*n, d.as_str())));
+    }
+    /// The bindings `options.txt` holds: vanilla's mappings only.
     pub fn saved(&self) -> Vec<(&'static str, String)> {
         MAPPINGS
             .iter()
+            .map(|(n, _, _)| (*n, self.get(n).to_owned()))
+            .collect()
+    }
+    /// Horizon's own bindings, for `horizon-extras.txt`.
+    pub fn horizon_saved(&self) -> Vec<(&'static str, String)> {
+        non_vanilla_mappings()
             .map(|(n, _, _)| (*n, self.get(n).to_owned()))
             .collect()
     }
@@ -376,8 +490,7 @@ impl KeyBinds {
         if key == "key.keyboard.unknown" {
             return Vec::new();
         }
-        MAPPINGS
-            .iter()
+        all_mappings()
             .filter(|(n, _, _)| {
                 *n != name && self.get(n) == key && (!self.is_default(n) || !self.is_default(name))
             })
@@ -391,8 +504,7 @@ impl KeyBinds {
     /// Every mapping a physical input triggers, in list order: like
     /// `KeyMapping.set`/`click`, one key drives all the mappings bound to it.
     pub fn mappings_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-        MAPPINGS
-            .iter()
+        all_mappings()
             .map(|m| m.0)
             .filter(move |n| self.get(n) == key)
     }
@@ -401,9 +513,11 @@ impl KeyBinds {
     /// (`KeyboardHandler.handleDebugKeys`, `debug_keys.rs` reads the physical
     /// key and the binding itself); their defaults (A, S, D, T, L, 1 to 4...)
     /// would otherwise turn the key back into its old gameplay meaning.
-    fn translated_mappings<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-        MAPPINGS
-            .iter()
+    pub fn translated_mappings<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'static str> + 'a {
+        all_mappings()
             .filter(|m| m.2 != "debug")
             .map(|m| m.0)
             .filter(move |n| self.get(n) == key)
@@ -411,9 +525,7 @@ impl KeyBinds {
     /// Whether a mapping (other than a debug key) whose default is `key` was
     /// bound elsewhere.
     fn default_moved(&self, key: &str) -> bool {
-        MAPPINGS
-            .iter()
-            .any(|(n, d, c)| *d == key && *c != "debug" && !self.is_default(n))
+        all_mappings().any(|(n, d, c)| *d == key && *c != "debug" && !self.is_default(n))
     }
     /// Translate a physical key into the default key of the mapping it is
     /// bound to, so game code written against vanilla defaults follows the
@@ -448,6 +560,18 @@ impl KeyBinds {
             return Vec::new();
         }
         vec![Ok(key)]
+    }
+    /// `Minecraft.handleKeybinds`: key.pickItem and key.spectatorHotbar share the middle button by
+    /// default and are separate mappings, so a press of what `input` is bound to acts only as the
+    /// one this player can use: the spectator hotbar for a spectator, pick block otherwise. (Pick
+    /// block does nothing a spectator would see.)
+    pub fn middle_acts(&self, input: &str, spectator: bool) -> bool {
+        let mapping = if spectator {
+            "key.spectatorHotbar"
+        } else {
+            "key.pickItem"
+        };
+        self.get(mapping) == input
     }
     /// Translate a mouse button the same way (keys bound to mouse buttons).
     pub fn translate_mouse(&self, button: MouseButton) -> Option<Result<KeyCode, MouseButton>> {
@@ -492,11 +616,47 @@ impl KeyBinds {
             .find(|mapping| self.get(mapping) == name)
             .and_then(|mapping| key_code(Self::default_of(mapping)))
     }
+    /// `AbstractContainerScreen.checkHotbarKeyPressed`: the off hand and the
+    /// hotbar slots, as the controls bind them now. Answers the key the menu
+    /// acts on (`KeyF` for the off hand, `DigitN` for a slot), so a rebound key
+    /// swaps instead of reaching the screen.
+    pub fn container_hotbar_key(&self, key: KeyCode) -> Option<KeyCode> {
+        let name = key_name(key)?;
+        if self.get("key.swapOffhand") == name {
+            return Some(KeyCode::KeyF);
+        }
+        MAPPINGS
+            .iter()
+            .filter(|m| m.0.starts_with("key.hotbar."))
+            .find(|m| self.get(m.0) == name)
+            .and_then(|m| key_code(Self::default_of(m.0)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mappings_sharing_the_middle_button_act_as_themselves() {
+        let middle = "key.mouse.middle";
+        let z = "key.keyboard.z";
+        let mut keys = KeyBinds::default();
+        assert!(keys.middle_acts(middle, false) && keys.middle_acts(middle, true));
+        // The spectator hotbar on Z: the middle button only picks, and Z never picks.
+        keys.set("key.spectatorHotbar", z);
+        assert!(keys.middle_acts(middle, false));
+        assert!(!keys.middle_acts(middle, true));
+        assert!(keys.middle_acts(z, true));
+        assert!(!keys.middle_acts(z, false));
+        // Pick block on Z instead: the other way round.
+        keys.reset_all();
+        keys.set("key.pickItem", z);
+        assert!(keys.middle_acts(z, false));
+        assert!(!keys.middle_acts(z, true));
+        assert!(keys.middle_acts(middle, true));
+        assert!(!keys.middle_acts(middle, false));
+    }
     #[test]
     fn container_mouse_hotkeys_follow_slot_bindings_and_pick_item_priority() {
         for button in [MouseButton::Back, MouseButton::Forward, MouseButton::Middle] {
@@ -526,6 +686,29 @@ mod tests {
         assert_eq!(keys.container_mouse_key(MouseButton::Left, false), None);
         assert_eq!(keys.container_mouse_key(MouseButton::Right, false), None);
         assert_eq!(keys.container_mouse_key(MouseButton::Forward, false), None);
+    }
+
+    #[test]
+    fn container_hotkeys_follow_the_bound_keys() {
+        let mut keys = KeyBinds::default();
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::KeyF),
+            Some(KeyCode::KeyF)
+        );
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::Digit3),
+            Some(KeyCode::Digit3)
+        );
+        assert_eq!(keys.container_hotbar_key(KeyCode::Tab), None);
+        // The report's key: bound to the off hand, the menu takes it first.
+        keys.set("key.swapOffhand", "key.keyboard.tab");
+        assert_eq!(keys.container_hotbar_key(KeyCode::Tab), Some(KeyCode::KeyF));
+        assert_eq!(keys.container_hotbar_key(KeyCode::KeyF), None);
+        keys.set("key.hotbar.3", "key.keyboard.t");
+        assert_eq!(
+            keys.container_hotbar_key(KeyCode::KeyT),
+            Some(KeyCode::Digit3)
+        );
     }
 
     #[test]
@@ -571,9 +754,98 @@ mod tests {
         assert_eq!(k.translate_all(KeyCode::Digit9), [Ok(KeyCode::Digit9)]);
         assert_eq!(k.translate_all(KeyCode::F3), [Ok(KeyCode::F3)]);
     }
+
+    /// `KeyBindsScreen.extractRenderState`: Reset All is active only while a
+    /// binding differs from its default.
+    #[test]
+    fn reset_all_is_active_only_after_a_binding_moves() {
+        let mut keys = KeyBinds::default();
+        assert!(!keys.changed_from_defaults());
+        keys.set("key.attack", "key.mouse.right");
+        assert!(keys.changed_from_defaults());
+        // Setting a mapping back to its own default leaves nothing to reset.
+        keys.set("key.attack", KeyBinds::default_of("key.attack"));
+        assert!(!keys.changed_from_defaults());
+        keys.set("key.jump", "key.keyboard.z");
+        keys.reset_all();
+        assert!(!keys.changed_from_defaults());
+    }
     #[test]
     fn display_names() {
         assert_eq!(display_name("key.keyboard.w").plain(), "W");
         assert_eq!(display_name("key.keyboard.slash").plain(), "/");
+    }
+    #[test]
+    fn horizon_saved_falls_back_when_no_crates_registered() {
+        let mut keys = KeyBinds::default();
+        let saved = keys.horizon_saved();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0], ("key.emote", "key.keyboard.b".to_string()));
+        assert_eq!(
+            saved[1],
+            ("key.fullbright", "key.keyboard.unknown".to_string())
+        );
+        keys.set("key.emote", "key.keyboard.v");
+        let saved_rebound = keys.horizon_saved();
+        assert_eq!(
+            saved_rebound[0],
+            ("key.emote", "key.keyboard.v".to_string())
+        );
+    }
+    #[test]
+    fn active_non_vanilla_uses_registered_mappings_and_drops_fallback() {
+        static CUSTOM: &[(&str, &str, &str)] = &[
+            ("key.custom.test", "key.keyboard.k", "multiplayer"),
+            ("key.emote", "key.keyboard.x", "multiplayer"),
+        ];
+        static REGISTERED: &[&[(&str, &str, &str)]] = &[CUSTOM];
+        let active: Vec<_> = active_non_vanilla(REGISTERED).collect();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].0, "key.custom.test");
+        assert_eq!(active[1].0, "key.emote");
+        assert_eq!(active[1].1, "key.keyboard.x");
+        // Verify fallback is empty when registered is provided
+        let fallback_only: Vec<_> = active_non_vanilla(&[]).collect();
+        assert_eq!(fallback_only.len(), 2);
+        assert_eq!(fallback_only[0].0, "key.emote");
+        assert_eq!(fallback_only[0].1, "key.keyboard.b");
+        assert_eq!(fallback_only[1].0, "key.fullbright");
+        assert_eq!(fallback_only[1].1, "key.keyboard.unknown");
+    }
+    #[test]
+    fn only_a_synced_set_changes_keybind_display() {
+        let mut k = KeyBinds::default();
+        k.set("key.forward", "key.keyboard.up");
+        k.sync_action_bindings();
+        assert_eq!(display_name("key.forward").plain(), "key.keyboard.up");
+        let mut inactive = KeyBinds::default();
+        inactive.set("key.forward", "key.keyboard.x");
+        assert_eq!(display_name("key.forward").plain(), "key.keyboard.up");
+        clear_action_bindings();
+    }
+
+    #[test]
+    fn a_key_event_names_the_layout_key_and_tells_unnamed_keys_apart() {
+        use winit::keyboard::{Key, NamedKey, NativeKeyCode, PhysicalKey};
+        // AZERTY: the key at QWERTY's W writes z.
+        let w = PhysicalKey::Code(KeyCode::KeyW);
+        assert_eq!(key_name(KeyCode::KeyW), Some("key.keyboard.w"));
+        let z = layout_key_name(w, &Key::Character("Z".into()));
+        assert_eq!(z, Some("key.keyboard.z"));
+        let enter = PhysicalKey::Code(KeyCode::Enter);
+        let named = layout_key_name(enter, &Key::Named(NamedKey::Enter));
+        assert_eq!(named, Some("key.keyboard.enter"));
+        assert_eq!(layout_key_name(w, &Key::Character("é".into())), None);
+        assert_eq!(layout_key_name(w, &Key::Dead(Some('^'))), None);
+        // Two keys vanilla doesn't name share a name but not a code.
+        let a = PhysicalKey::Unidentified(NativeKeyCode::Windows(0x6a));
+        let b = PhysicalKey::Unidentified(NativeKeyCode::Windows(0x6b));
+        assert_eq!((raw_key_code(a), raw_key_code(b)), (0x6a, 0x6b));
+        assert_eq!(
+            raw_key_code(PhysicalKey::Unidentified(NativeKeyCode::Android(0x2a))),
+            0x2a
+        );
+        #[cfg(target_os = "android")]
+        assert_eq!(raw_key_code(w), 0);
     }
 }

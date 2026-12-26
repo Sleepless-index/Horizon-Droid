@@ -10,7 +10,7 @@
 //! codecs of each component declare, listed by component below.
 use super::gameplay::PREDICATE_BOOLS;
 use super::*;
-use horizon_world::nbt::{Compound, Tag};
+use horizon_core::nbt::{Compound, Tag};
 
 /// What a component's codec holds that NBT cannot tell apart.
 struct Shape {
@@ -61,7 +61,7 @@ fn shape(name: &str) -> Option<Shape> {
         | "jukebox_playable"
         | "painting/variant" => Shape::of(&TEXT_BOOLS),
         "use_effects" => Shape::of(&["can_sprint", "interact_vibrations"]),
-        "tooltip_display" => Shape::of(&["hide_tooltip"]),
+        "tooltip_display" => Shape::of(&["hide_tooltip", "split_lines"]),
         "food" => Shape::of(&["can_always_eat"]),
         "consumable" => {
             Shape::of(&["has_consume_particles", "directional_particles"]).with(&EFFECT)

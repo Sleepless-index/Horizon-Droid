@@ -1,6 +1,7 @@
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
+import com.mojang.serialization.JsonOps;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.RecordComponent;
@@ -22,7 +23,6 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.SupportType;
@@ -90,17 +90,22 @@ public final class VanillaBlockBehaviourExporter {
                 }
             }
             return o;
-        } else if (depth > 0 && v instanceof SoundType sound) {
-            var o = new JsonObject();
-            o.addProperty("volume", sound.getVolume());
-            o.addProperty("pitch", sound.getPitch());
-            o.addProperty("break", sound.getBreakSound().location().toString());
-            o.addProperty("place", sound.getPlaceSound().location().toString());
-            return o;
         } else if (v instanceof net.minecraft.core.particles.ParticleType<?> particle) {
             return new JsonPrimitive(BuiltInRegistries.PARTICLE_TYPE.getKey(particle).toString());
         } else if (depth > 0 && v.getClass().getName().startsWith("net.minecraft.world.level.block.grower.")) {
-            return fields(v, Object.class);
+            var o = fields(v, Object.class);
+            // 26.4's TreeGrower has no name field (26.3's subclasses carried one);
+            // the registered grower constants are its identity, lowercased.
+            if (v instanceof net.minecraft.world.level.block.grower.TreeGrower) {
+                for (var f : net.minecraft.world.level.block.grower.TreeGrower.class.getFields()) {
+                    try {
+                        if (f.get(null) == v) o.addProperty("name", f.getName().toLowerCase(java.util.Locale.ROOT));
+                    } catch (IllegalAccessException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+            return o;
         }
         return new JsonPrimitive("<" + v.getClass().getSimpleName() + ">");
     }
@@ -194,7 +199,7 @@ public final class VanillaBlockBehaviourExporter {
             var fluid = state.getFluidState();
             int fluidId = BuiltInRegistries.FLUID.getId(fluid.getType());
             int fluidAmount = fluid.getAmount();
-            boolean falling = fluid.hasProperty(FlowingFluid.FALLING) && fluid.getValue(FlowingFluid.FALLING);
+            boolean falling = fluid.getType() instanceof FlowingFluid flowing && flowing.isFalling(fluid);
             // Weak/strong signals over an empty level, packed 4 bits per direction.
             long weak = 0;
             long strong = 0;
@@ -249,6 +254,24 @@ public final class VanillaBlockBehaviourExporter {
             fluids.add(BuiltInRegistries.FLUID.getKey(fluid).toString());
         }
         result.add("fluids", fluids);
+        var fluidDefinitions = new JsonObject();
+        for (Fluid fluid : BuiltInRegistries.FLUID) {
+            var definition = new JsonObject();
+            var properties = new JsonObject();
+            for (var property : fluid.getStateDefinition().getProperties()) {
+                var values = new JsonArray();
+                for (var value : property.getPossibleValues()) {
+                    @SuppressWarnings({"rawtypes", "unchecked"})
+                    String name = ((net.minecraft.world.level.block.state.properties.Property) property).getName((Comparable) value);
+                    values.add(name);
+                }
+                properties.add(property.getName(), values);
+            }
+            definition.add("properties", properties);
+            definition.add("default", net.minecraft.world.level.material.FluidState.CODEC.encodeStart(JsonOps.INSTANCE, fluid.defaultFluidState()).getOrThrow());
+            fluidDefinitions.add(BuiltInRegistries.FLUID.getKey(fluid).toString(), definition);
+        }
+        result.add("fluid_state_definitions", fluidDefinitions);
         result.add("fire", fields(Blocks.FIRE, Block.class));
         Files.writeString(Path.of(args[0]), new Gson().toJson(result), StandardCharsets.UTF_8);
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Horizon's subtitle overlay with the vanilla 26.3 client's SubtitleOverlay.
+"""Compare Horizon's subtitle overlay with the vanilla 26.4 client's SubtitleOverlay.
 
 The Java oracle (VanillaSubtitleOracle) runs vanilla's own SubtitleOverlay with a
 stand-in client: sounds the sound engine reports to its listeners (subtitles from
@@ -39,14 +39,6 @@ def subtitle_keys(resources):
     sounds = json.loads((resources / 'assets/minecraft/sounds.json').read_text())
     keys = sorted({v['subtitle'] for v in sounds.values() if isinstance(v, dict) and 'subtitle' in v})
     return keys
-
-
-def unit(rng):
-    while True:
-        v = [rng.uniform(-1, 1) for _ in range(3)]
-        n = math.sqrt(sum(x * x for x in v))
-        if n > 0.1:
-            return [x / n for x in v]
 
 
 def listener(rng, pos):
@@ -133,7 +125,7 @@ def main():
          *(PARITY / f'{n}.java' for n in ('ParityFont', 'VanillaSubtitleOracle'))], 'compile-java')
     run(['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaSubtitleOracle',
          inputs, build / 'vanilla.jsonl'], 'vanilla')
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples' / ('client_probe.exe' if os.name=='nt' else 'client_probe')
     run([binary, 'subtitle_fixture',resources, inputs, build / 'rust.jsonl'], 'rust')

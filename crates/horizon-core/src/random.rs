@@ -1,8 +1,12 @@
 //! Vanilla's two seeded random streams. No platform/default Rust RNG is used.
 mod hash;
+mod ordered;
+mod owner;
 mod positional;
 mod worldgen;
 pub use hash::{seed_from_hash, seed_from_hash_utf16};
+pub use ordered::{LaneDone, OrderedDraws};
+pub use owner::{EntityPositional, EntityRandom, LevelPositional, LevelRandom};
 pub use positional::{
     LegacyPositionalRandom, PositionalRandom, XoroshiroPositionalRandom, java_string_hash,
     position_seed,
@@ -104,10 +108,41 @@ pub trait RandomSource: Sized {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LegacyRandom {
     state: u64,
     gaussian: Option<f64>,
+    /// A lane of an [`OrderedDraws`] stream: each item's first draw waits for its turn.
+    gate: Option<Box<ordered::Gate>>,
+}
+
+/// A copy draws on its own, from the state it was copied at: it is never gated.
+impl Clone for LegacyRandom {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state,
+            gaussian: self.gaussian,
+            gate: None,
+        }
+    }
+}
+
+/// The whole generator: its 48-bit state and the cached second gaussian, so a copy draws on
+/// exactly as the original would.
+impl From<&LegacyRandom> for (u64, Option<f64>) {
+    fn from(random: &LegacyRandom) -> Self {
+        (random.state, random.gaussian)
+    }
+}
+/// A generator from its state (masked to 48 bits) and cached gaussian.
+impl From<(u64, Option<f64>)> for LegacyRandom {
+    fn from((state, gaussian): (u64, Option<f64>)) -> Self {
+        Self {
+            state: state & Self::MASK,
+            gaussian,
+            gate: None,
+        }
+    }
 }
 
 impl LegacyRandom {
@@ -118,6 +153,7 @@ impl LegacyRandom {
         Self {
             state: (seed as u64 ^ Self::MULTIPLIER) & Self::MASK,
             gaussian: None,
+            gate: None,
         }
     }
 
@@ -126,6 +162,7 @@ impl LegacyRandom {
         Self {
             state,
             gaussian: None,
+            gate: None,
         }
     }
 
@@ -134,7 +171,111 @@ impl LegacyRandom {
         self.state
     }
 
+    /// The cached second `nextGaussian` value, if one is pending.
+    pub fn cached_gaussian(&self) -> Option<f64> {
+        self.gaussian
+    }
+
+    /// Restore a dumped generator (state masked to 48 bits, plus the cached gaussian): the
+    /// counterpart of [`state`](Self::state)/[`cached_gaussian`](Self::cached_gaussian), for
+    /// replaying another engine's recorded stream (the RNG tape). A gated lane keeps its gate,
+    /// whose first draw then takes the shared state over this one.
+    pub fn restore(&mut self, state: u64, gaussian: Option<f64>) {
+        self.state = state & Self::MASK;
+        self.gaussian = gaussian;
+    }
+
+    /// A gated lane's first draw of an item waits for its turn and takes the shared state.
+    #[inline]
+    fn sync(&mut self) {
+        if let Some(gate) = self.gate.as_deref_mut()
+            && !gate.held()
+        {
+            (self.state, self.gaussian) = gate.take();
+        }
+    }
+
+    /// Up to `max` calls of `next_int_bound(bound)`, ending after the first that returns 0:
+    /// how many returned non-zero before it, or `None` when all `max` did. The same stream as
+    /// those calls; only zero is told apart, so no quotient is formed. `bound` is not a power
+    /// of two (those draw differently).
+    // hidden: the random tick loop's shortcut, not part of the mod surface.
+    #[doc(hidden)]
+    #[inline]
+    pub fn skip_nonzero_draws(&mut self, bound: u32, max: u64) -> Option<u64> {
+        debug_assert!(!bound.is_power_of_two() && bound < 1 << 31);
+        if max == 0 {
+            return None;
+        }
+        self.sync();
+        // Java redraws while `bits - value + bound - 1` overflows i32.
+        let limit = (1u32 << 31) - bound;
+        // Four steps at once from one state: none of them needs the one before. A draw
+        // whose low bits are not those of a multiple of `bound`, too small to be redrawn,
+        // is a miss with no remainder taken; `bits` is the state from bit 17 up.
+        let low = u64::from((1u32 << bound.trailing_zeros()) - 1) << 17;
+        let ceiling = (u64::from(limit) + 1) << 17;
+        let mut draws = 0;
+        while draws < max {
+            #[cfg(not(feature = "rng-trace"))]
+            if low != 0 && max - draws >= 4 {
+                let state = self.state;
+                let next: [u64; 4] = std::array::from_fn(|i| {
+                    state
+                        .wrapping_mul(Self::JUMPS[i].0)
+                        .wrapping_add(Self::JUMPS[i].1)
+                        & Self::MASK
+                });
+                if next
+                    .iter()
+                    .fold(true, |miss, &s| miss & (s & low != 0) & (s < ceiling))
+                {
+                    self.state = next[3];
+                    draws += 4;
+                    continue;
+                }
+            }
+            let until = max.min(draws + 4);
+            while draws < until {
+                let bits = self.stepped(31) as u32;
+                let value = bits % bound;
+                if bits - value > limit {
+                    continue;
+                }
+                if value == 0 {
+                    return Some(draws);
+                }
+                draws += 1;
+            }
+        }
+        None
+    }
+
+    /// The multiplier and addend of one to four steps of the generator taken at once.
+    const JUMPS: [(u64, u64); 4] = {
+        let mut jumps = [(Self::MULTIPLIER, 11u64); 4];
+        let mut i = 1;
+        while i < 4 {
+            let (a, c) = jumps[i - 1];
+            jumps[i] = (
+                a.wrapping_mul(Self::MULTIPLIER),
+                c.wrapping_mul(Self::MULTIPLIER).wrapping_add(11),
+            );
+            i += 1;
+        }
+        jumps
+    };
+
     fn bits(&mut self, count: u32) -> i32 {
+        self.sync();
+        self.stepped(count)
+    }
+
+    /// One LCG step on an already-synced generator: the top `count` bits of
+    /// the new state. `next_int_bound` syncs once for the whole call, since a
+    /// rejection redraw's sync would be a no-op (the gate is held, or absent).
+    #[inline]
+    fn stepped(&mut self, count: u32) -> i32 {
         self.state = self.state.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
         let value = (self.state >> (48 - count)) as i32;
         #[cfg(feature = "rng-trace")]
@@ -149,7 +290,11 @@ impl RandomSource for LegacyRandom {
         LegacyPositionalRandom::new(self.next_long())
     }
     fn set_seed(&mut self, seed: i64) {
-        *self = Self::new(seed);
+        // LegacyRandomSource.setSeed resets the stream and its gaussian cache, not the lane.
+        // Reseeding is an ordered mutation even when this item makes no draws afterwards.
+        self.sync();
+        self.state = (seed as u64 ^ Self::MULTIPLIER) & Self::MASK;
+        self.gaussian = None;
     }
 
     fn next_int(&mut self) -> i32 {
@@ -160,15 +305,35 @@ impl RandomSource for LegacyRandom {
         if bound <= 0 {
             return Err(InvalidBound);
         }
+        self.sync();
         if bound & (bound - 1) == 0 {
-            return Ok(((i64::from(bound) * i64::from(self.bits(31))) >> 31) as i32);
+            return Ok(((i64::from(bound) * i64::from(self.stepped(31))) >> 31) as i32);
         }
+        // The quotient comes from a double reciprocal instead of a hardware
+        // div, but the result must be Java's exactly: `bits % bound`, with
+        // Java's rejection rule, so the stream (values and draws consumed)
+        // is unchanged. Each rounding below is at most 2^-53 relative and
+        // the exact quotient is below 2^31, so the truncated estimate is
+        // within one of the true quotient; one exact integer correction
+        // step restores it, hence the true remainder (see the unit test
+        // that replays Java's algorithm over the same stream).
+        let bound64 = i64::from(bound);
+        let inv_bound = 1.0 / bound64 as f64;
+        // Java accepts a draw while `bits - value + bound - 1` does not
+        // overflow i32. That sum lies below 2^32, so as unsigned arithmetic
+        // the accept test is `bits - value <= 2^31 - bound`.
+        let limit = (1i64 << 31) - bound64;
         loop {
-            let bits = self.bits(31);
-            let value = bits % bound;
-            // Java's signed overflow is part of the rejection rule.
-            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
-                return Ok(value);
+            let bits = i64::from(self.stepped(31));
+            let quotient = (bits as f64 * inv_bound) as i64;
+            let mut value = bits - quotient * bound64;
+            if value >= bound64 {
+                value -= bound64;
+            } else if value < 0 {
+                value += bound64;
+            }
+            if bits - value <= limit {
+                return Ok(value as i32);
             }
         }
     }
@@ -190,6 +355,7 @@ impl RandomSource for LegacyRandom {
         value as f64 * (1.0 / 9_007_199_254_740_992.0)
     }
     fn next_gaussian(&mut self) -> f64 {
+        self.sync();
         let mut cache = self.gaussian.take();
         let value = marsaglia_polar(&mut cache, || self.next_double());
         self.gaussian = cache;
@@ -201,7 +367,7 @@ impl RandomSource for LegacyRandom {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct XoroshiroRandom {
     lo: u64,
     hi: u64,
@@ -327,6 +493,22 @@ pub const fn mix_stafford13(mut value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skipped_draws_are_next_int_bound_draws() {
+        use super::{LegacyRandom, RandomSource};
+        // 3 * 2^28 redraws a quarter of the time.
+        for bound in [3u32, 48, 3 << 28] {
+            let mut skipping = LegacyRandom::new(i64::from(bound));
+            let mut drawing = skipping.clone();
+            for max in (0..200).chain([5000, 100_000]) {
+                let skipped = skipping.skip_nonzero_draws(bound, max);
+                let drawn = (0..max).find(|_| drawing.next_int_bound(bound as i32).unwrap() == 0);
+                assert_eq!(skipped, drawn, "bound {bound}, max {max}");
+                assert_eq!(skipping.state(), drawing.state());
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -353,6 +535,102 @@ mod tests {
     }
 
     #[test]
+    fn legacy_next_int_bound_matches_java_rejection_stream() {
+        // Oracle: Java's nextInt(bound) replayed over the same bits(31)
+        // stream, drawn as `next_int() >>> 1` (one LCG step apiece, as in
+        // Java), with Java's signed-overflow rejection rule verbatim.
+        fn java_next_int_bound(rng: &mut LegacyRandom, bound: i32) -> i32 {
+            let bits = (rng.next_int() as u32 >> 1) as i32;
+            if bound & (bound - 1) == 0 {
+                return ((i64::from(bound) * i64::from(bits)) >> 31) as i32;
+            }
+            let mut bits = bits;
+            loop {
+                let value = bits % bound;
+                if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                    return value;
+                }
+                bits = (rng.next_int() as u32 >> 1) as i32;
+            }
+        }
+        // (1 << 30) + 1 rejects about half its draws and 715_827_883 about a
+        // third, so the rejection redraws (and the draws they consume) are
+        // exercised, not just the common accept path.
+        for seed in [0, 1, -1, 42, 0x5EED_2026, i64::MIN, i64::MAX] {
+            for bound in [
+                1,
+                2,
+                3,
+                5,
+                6,
+                7,
+                16,
+                17,
+                33,
+                100,
+                129,
+                1000,
+                1 << 30,
+                (1 << 30) + 1,
+                715_827_883,
+                1_073_741_825,
+                i32::MAX,
+            ] {
+                let mut actual = LegacyRandom::new(seed);
+                let mut expected = LegacyRandom::new(seed);
+                for draw in 0..64 {
+                    assert_eq!(
+                        actual.next_int_bound(bound).unwrap(),
+                        java_next_int_bound(&mut expected, bound),
+                        "seed {seed} bound {bound} draw {draw}",
+                    );
+                }
+                assert_eq!(
+                    actual.state(),
+                    expected.state(),
+                    "seed {seed} bound {bound}"
+                );
+                assert_eq!(actual.next_long(), expected.next_long());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_reseed_resets_the_gaussian_cache_and_stream() {
+        let mut rng = LegacyRandom::new(42);
+        for seed in [i64::MIN, -1, 0, 42, i64::MAX] {
+            // Leave a cached second gaussian before reseeding.
+            rng.next_gaussian();
+            rng.set_seed(seed);
+            let mut fresh = LegacyRandom::new(seed);
+            for _ in 0..3 {
+                assert_eq!(
+                    rng.next_gaussian().to_bits(),
+                    fresh.next_gaussian().to_bits()
+                );
+                assert_eq!(rng.next_long(), fresh.next_long());
+            }
+        }
+    }
+
+    #[test]
+    fn restore_replays_the_dumped_stream() {
+        let mut source = LegacyRandom::new(4242);
+        source.next_gaussian();
+        source.next_long();
+        let mut replayed = LegacyRandom::new(0);
+        replayed.restore(source.state() | (7 << 48), source.cached_gaussian());
+        assert_eq!(replayed.state(), source.state());
+        for _ in 0..4 {
+            assert_eq!(
+                replayed.next_gaussian().to_bits(),
+                source.next_gaussian().to_bits()
+            );
+            assert_eq!(replayed.next_long(), source.next_long());
+        }
+    }
+
+    #[test]
     fn zero_state_fallback_and_reseed() {
         let mut a = XoroshiroRandom::from_state(0, 0);
         let mut b = XoroshiroRandom::from_state(
@@ -364,5 +642,134 @@ mod tests {
         }
         a.set_seed(-1);
         assert_eq!(a.next_long(), XoroshiroRandom::new(-1).next_long());
+    }
+
+    #[test]
+    fn next_gaussian_matches_vanilla_java_bits() {
+        // Double.doubleToRawLongBits from vanilla 26.3 LegacyRandomSource and
+        // XoroshiroRandomSource (first pair, second pair, and forked stream).
+        let legacy_cases: &[(i64, [u64; 4], [u64; 3])] = &[
+            (
+                0,
+                [
+                    0x3fe9_ae59_d1d6_f861,
+                    0xbfec_d977_2eb2_e0c8,
+                    0x4000_a5b9_cca3_a4b8,
+                    0x3fe8_70cf_6502_6a96,
+                ],
+                [
+                    0x3fd8_69e6_3cbd_17c0,
+                    0x3fef_f985_c795_ea37,
+                    0xbff0_395c_c4af_c729,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x3ff2_453e_8211_5d87,
+                    0x3fed_6bca_3812_0848,
+                    0xbfee_654e_b7a0_40c2,
+                    0xbff1_b63b_7251_3280,
+                ],
+                [
+                    0x3fb9_f1cf_5823_3c9e,
+                    0xbffb_87df_a90f_6221,
+                    0xbff8_0034_e6c0_adad,
+                ],
+            ),
+            (
+                -1,
+                [
+                    0x3ffc_90b7_b379_0a3a,
+                    0xbfed_740e_27d7_f93c,
+                    0x3fdf_2a03_38e4_5a13,
+                    0x3fdd_3daa_8a17_80ed,
+                ],
+                [
+                    0xbfea_fc2d_6c38_54f0,
+                    0xbff7_843c_956d_8637,
+                    0x3fe0_bccf_87ef_924a,
+                ],
+            ),
+        ];
+        for &(seed, expected, expected_fork) in legacy_cases {
+            let mut rng = LegacyRandom::new(seed);
+            let draws = [
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+            ];
+            assert_eq!(draws, expected, "LegacyRandom({seed})");
+            let mut forked = rng.fork();
+            let fork_draws = [
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+            ];
+            assert_eq!(fork_draws, expected_fork, "LegacyRandom({seed}).fork()");
+        }
+
+        let xoroshiro_cases: &[(i64, [u64; 4], [u64; 3])] = &[
+            (
+                0,
+                [
+                    0xbfdf_10e8_21b3_b757,
+                    0x3fdb_c687_8972_70ba,
+                    0xbfd5_034d_41ee_3932,
+                    0xbfe0_2b01_6f6c_d997,
+                ],
+                [
+                    0xbff0_bec1_7b36_ddb4,
+                    0x3fd2_77e2_c2b9_8435,
+                    0xbfd8_3133_8003_ed50,
+                ],
+            ),
+            (
+                42,
+                [
+                    0x3ff7_7d68_4b37_57f5,
+                    0xbfe3_8681_9688_b030,
+                    0x3fe3_2692_7277_ed25,
+                    0xbff8_b209_1c41_d9ce,
+                ],
+                [
+                    0x3ff3_ea1c_8d00_1a96,
+                    0x3ff0_0497_eed6_d3c6,
+                    0xc007_114a_38fe_6514,
+                ],
+            ),
+            (
+                -1,
+                [
+                    0x3fa4_ce48_9927_0884,
+                    0x3fe3_ddca_bef9_4609,
+                    0x3fd4_40a2_9f6f_5899,
+                    0x3fe9_0e23_f3ce_43a6,
+                ],
+                [
+                    0x4007_3879_a949_ae03,
+                    0x3ff3_4618_a8e4_3866,
+                    0xbfe7_970b_8ccd_8c43,
+                ],
+            ),
+        ];
+        for &(seed, expected, expected_fork) in xoroshiro_cases {
+            let mut rng = XoroshiroRandom::new(seed);
+            let draws = [
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+                rng.next_gaussian().to_bits(),
+            ];
+            assert_eq!(draws, expected, "XoroshiroRandom({seed})");
+            let mut forked = rng.fork();
+            let fork_draws = [
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+                forked.next_gaussian().to_bits(),
+            ];
+            assert_eq!(fork_draws, expected_fork, "XoroshiroRandom({seed}).fork()");
+        }
     }
 }

@@ -5,12 +5,13 @@
 //! generated around them blend with them (`Blender.of`).
 //!
 //! old_world_fixture <source world> <destination world> <x0,z0,x1,z1>
+extern crate horizon_client_lib as horizon_client;
 use horizon_core::position::ChunkPos;
-use horizon_world::{
-    nbt::{Limits, Tag},
-    region::{ChunkRecord, RegionFile},
-};
 use std::{fs, path::Path};
+use {
+    horizon_core::nbt::{Limits, Tag},
+    horizon_world::region::{ChunkRecord, RegionFile},
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -51,7 +52,7 @@ fn main() -> Result<(), Error> {
                 continue;
             };
             let mut root = record.nbt(Limits::saved())?;
-            if !matches!(root.tag.get("Status"), Some(Tag::String(s)) if s.to_string_lossy().ends_with("full"))
+            if !matches!(root.tag.get("status").or_else(|| root.tag.get("Status")), Some(Tag::String(s)) if s.to_string_lossy().ends_with("full"))
             {
                 continue;
             }

@@ -27,6 +27,12 @@ pub enum SurvivalRule {
     SeaPickle,
     Bell,
     GrowingPlant,
+    GrowingPlantFamily {
+        head: String,
+        body: String,
+        direction: Direction,
+        kelp: bool,
+    },
     MangrovePropagule,
     Speleothem,
     Scaffolding,
@@ -157,18 +163,41 @@ impl<E: std::fmt::Display> std::fmt::Display for SurvivalError<E> {
     }
 }
 impl<E: std::error::Error + 'static> std::error::Error for SurvivalError<E> {}
+/// A content mod's block whose states can't take the rule its template gave
+/// it (a growing-plant family vanilla doesn't have, a property it lacks) gets
+/// no rule, named once in the log, as a condition vanilla doesn't know: one
+/// block doesn't stop every world from starting (#12428). Vanilla's own rules
+/// stay strict.
+fn rule_or_skip(
+    name: &str,
+    built: io::Result<Rule>,
+    skipped: &mut BTreeSet<String>,
+) -> io::Result<Option<Rule>> {
+    match built {
+        Ok(rule) => Ok(Some(rule)),
+        Err(e) if !name.starts_with("minecraft:") => {
+            if skipped.insert(name.to_owned()) {
+                log::warn!("{name} has no block survival rule: {e}");
+            }
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 pub struct BlockSurvivalRegistry<'r> {
     registry: &'r BlockRegistry,
     support: Arc<BlockSupportRegistry<'r>>,
     collision: Arc<BlockCollisionRegistry<'r>>,
     solid: BoundBlockProperty,
     liquid: BoundBlockProperty,
-    solid_render: BoundBlockProperty,
     flammable: BTreeSet<BlockStateId>,
     fence_gates: BTreeSet<BlockStateId>,
     cactus_support: BTreeSet<BlockStateId>,
-    mushroom_light_override: BTreeSet<BlockStateId>,
     rules: Vec<Option<Rule>>,
+    /// The states whose own template asks its ground
+    /// (`Behaviours::states_asking_their_ground`): the only ones whose rules may consult
+    /// the ground hooks (#17943).
+    asks_their_ground: BTreeSet<BlockStateId>,
     unstable_bottom_center: BTreeSet<BlockStateId>,
     supports_bamboo: BTreeSet<BlockStateId>,
     bound_tags: Vec<BTreeSet<BlockStateId>>,
@@ -204,6 +233,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
         definitions: &SurvivalDefinitions,
         tags: &BTreeMap<String, Vec<String>>,
         fluid_tags: &BTreeMap<String, Vec<String>>,
+        asks_their_ground: BTreeSet<BlockStateId>,
     ) -> io::Result<Self> {
         if !std::ptr::eq(registry, properties.registry())
             || !std::ptr::eq(registry, support.registry())
@@ -222,6 +252,7 @@ impl<'r> BlockSurvivalRegistry<'r> {
             }
         }
         let mut rules = Vec::with_capacity(registry.len());
+        let mut skipped = BTreeSet::new();
         let mut tag_names = Vec::<String>::new();
         let mut tag_indices = BTreeMap::<String, usize>::new();
         for id in 0..registry.len() {
@@ -278,155 +309,173 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 }
                 Ok(mask)
             };
-            rules.push(Some(match rule {
-                SurvivalRule::Fire => Rule::Fire,
-                SurvivalRule::Cactus => Rule::Cactus,
-                SurvivalRule::Path => Rule::Path,
-                SurvivalRule::Mushroom => Rule::Mushroom,
-                SurvivalRule::Multiface => Rule::Multiface(faces()?),
-                SurvivalRule::Vine => Rule::Vine(faces()?),
-                SurvivalRule::HangingMoss => Rule::HangingMoss,
-                SurvivalRule::SnowLayer => Rule::SnowLayer,
-                SurvivalRule::SeaPickle => Rule::SeaPickle,
-                SurvivalRule::Bell => {
-                    let (face, kind, center_restriction) = match property("attachment")? {
-                        "floor" => (Direction::Up, SupportType::Full, false),
-                        "ceiling" => (Direction::Down, SupportType::Center, true),
-                        "single_wall" | "double_wall" => {
-                            (facing()?.opposite(), SupportType::Full, false)
+            let built = (|| -> io::Result<Rule> {
+                Ok(match rule {
+                    SurvivalRule::Fire => Rule::Fire,
+                    SurvivalRule::Cactus => Rule::Cactus,
+                    SurvivalRule::Path => Rule::Path,
+                    SurvivalRule::Mushroom => Rule::Mushroom,
+                    SurvivalRule::Multiface => Rule::Multiface(faces()?),
+                    SurvivalRule::Vine => Rule::Vine(faces()?),
+                    SurvivalRule::HangingMoss => Rule::HangingMoss,
+                    SurvivalRule::SnowLayer => Rule::SnowLayer,
+                    SurvivalRule::SeaPickle => Rule::SeaPickle,
+                    SurvivalRule::Bell => {
+                        let (face, kind, center_restriction) = match property("attachment")? {
+                            "floor" => (Direction::Up, SupportType::Full, false),
+                            "ceiling" => (Direction::Down, SupportType::Center, true),
+                            "single_wall" | "double_wall" => {
+                                (facing()?.opposite(), SupportType::Full, false)
+                            }
+                            _ => return Err(invalid("invalid bell attachment")),
+                        };
+                        Rule::Support {
+                            face,
+                            kind,
+                            center_restriction,
                         }
-                        _ => return Err(invalid("invalid bell attachment")),
-                    };
-                    Rule::Support {
-                        face,
-                        kind,
-                        center_restriction,
                     }
-                }
-                SurvivalRule::GrowingPlant => {
-                    let (head, body, direction, kelp) = match state.name.as_str() {
-                        "minecraft:kelp" | "minecraft:kelp_plant" => (
-                            "minecraft:kelp",
-                            "minecraft:kelp_plant",
-                            Direction::Up,
-                            true,
-                        ),
-                        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => (
-                            "minecraft:cave_vines",
-                            "minecraft:cave_vines_plant",
-                            Direction::Down,
-                            false,
-                        ),
-                        "minecraft:twisting_vines" | "minecraft:twisting_vines_plant" => (
-                            "minecraft:twisting_vines",
-                            "minecraft:twisting_vines_plant",
-                            Direction::Up,
-                            false,
-                        ),
-                        "minecraft:weeping_vines" | "minecraft:weeping_vines_plant" => (
-                            "minecraft:weeping_vines",
-                            "minecraft:weeping_vines_plant",
-                            Direction::Down,
-                            false,
-                        ),
-                        _ => return Err(invalid("unknown growing plant family")),
-                    };
-                    Rule::GrowingPlant {
+                    SurvivalRule::GrowingPlant => {
+                        let (head, body, direction, kelp) = match state.name.as_str() {
+                            "minecraft:kelp" | "minecraft:kelp_plant" => (
+                                "minecraft:kelp",
+                                "minecraft:kelp_plant",
+                                Direction::Up,
+                                true,
+                            ),
+                            "minecraft:cave_vines" | "minecraft:cave_vines_plant" => (
+                                "minecraft:cave_vines",
+                                "minecraft:cave_vines_plant",
+                                Direction::Down,
+                                false,
+                            ),
+                            "minecraft:twisting_vines" | "minecraft:twisting_vines_plant" => (
+                                "minecraft:twisting_vines",
+                                "minecraft:twisting_vines_plant",
+                                Direction::Up,
+                                false,
+                            ),
+                            "minecraft:weeping_vines" | "minecraft:weeping_vines_plant" => (
+                                "minecraft:weeping_vines",
+                                "minecraft:weeping_vines_plant",
+                                Direction::Down,
+                                false,
+                            ),
+                            _ => return Err(invalid("unknown growing plant family")),
+                        };
+                        Rule::GrowingPlant {
+                            head: registry
+                                .default_state(head)
+                                .ok_or_else(|| invalid("missing growing plant head"))?,
+                            body: registry
+                                .default_state(body)
+                                .ok_or_else(|| invalid("missing growing plant body"))?,
+                            direction,
+                            kelp,
+                        }
+                    }
+                    SurvivalRule::GrowingPlantFamily {
+                        head,
+                        body,
+                        direction,
+                        kelp,
+                    } => Rule::GrowingPlant {
                         head: registry
                             .default_state(head)
                             .ok_or_else(|| invalid("missing growing plant head"))?,
                         body: registry
                             .default_state(body)
                             .ok_or_else(|| invalid("missing growing plant body"))?,
-                        direction,
-                        kelp,
+                        direction: *direction,
+                        kelp: *kelp,
+                    },
+                    SurvivalRule::MangrovePropagule => Rule::MangrovePropagule(boolean("hanging")?),
+                    SurvivalRule::Speleothem => {
+                        Rule::Speleothem(match property("vertical_direction")? {
+                            "up" => Direction::Up,
+                            "down" => Direction::Down,
+                            _ => return Err(invalid("invalid speleothem direction")),
+                        })
                     }
-                }
-                SurvivalRule::MangrovePropagule => Rule::MangrovePropagule(boolean("hanging")?),
-                SurvivalRule::Speleothem => {
-                    Rule::Speleothem(match property("vertical_direction")? {
-                        "up" => Direction::Up,
-                        "down" => Direction::Down,
-                        _ => return Err(invalid("invalid speleothem direction")),
-                    })
-                }
-                SurvivalRule::Scaffolding => Rule::Scaffolding,
-                SurvivalRule::PistonHead => Rule::PistonHead {
-                    direction: facing()?,
-                    sticky: match property("type")? {
-                        "normal" => false,
-                        "sticky" => true,
-                        _ => return Err(invalid("invalid piston head type")),
+                    SurvivalRule::Scaffolding => Rule::Scaffolding,
+                    SurvivalRule::PistonHead => Rule::PistonHead {
+                        direction: facing()?,
+                        sticky: match property("type")? {
+                            "normal" => false,
+                            "sticky" => true,
+                            _ => return Err(invalid("invalid piston head type")),
+                        },
                     },
-                },
-                SurvivalRule::ChorusPlant => Rule::ChorusPlant,
-                SurvivalRule::ChorusFlower => Rule::ChorusFlower,
-                SurvivalRule::PitcherCrop => Rule::PitcherCrop(upper_half()?),
-                SurvivalRule::SugarCane => Rule::SugarCane,
-                SurvivalRule::LilyPad => Rule::LilyPad,
-                SurvivalRule::Frogspawn => Rule::Frogspawn,
-                SurvivalRule::SporeBlossom => Rule::SporeBlossom,
-                SurvivalRule::SmallDripleaf => Rule::SmallDripleaf(upper_half()?),
-                SurvivalRule::TallSeagrass => Rule::TallSeagrass(upper_half()?),
-                SurvivalRule::BigDripleaf => Rule::BigDripleaf,
-                SurvivalRule::BigDripleafStem => Rule::BigDripleafStem,
-                SurvivalRule::Farmland => Rule::Farmland,
-                SurvivalRule::Cocoa => Rule::Cocoa(facing()?),
-                SurvivalRule::Crop => Rule::Crop,
-                SurvivalRule::DoublePlant => Rule::DoublePlant(upper_half()?),
-                SurvivalRule::Door => Rule::Door(upper_half()?),
-                SurvivalRule::TagBelow(name) => {
-                    Rule::TagBelow(*tag_indices.entry(name.clone()).or_insert_with(|| {
-                        let index = tag_names.len();
-                        tag_names.push(name.clone());
-                        index
-                    }))
-                }
-                SurvivalRule::CactusFlower => Rule::CactusFlower,
-                SurvivalRule::Seagrass => Rule::Seagrass,
-                SurvivalRule::BubbleColumn => Rule::BubbleColumn,
-                SurvivalRule::RedstoneWire => Rule::RedstoneWire,
-                SurvivalRule::Always => Rule::Always,
-                SurvivalRule::SolidBelow => Rule::Solid(Direction::Down),
-                SurvivalRule::SolidBehind => Rule::Solid(facing()?.opposite()),
-                SurvivalRule::NonAirBelow => Rule::NonAirBelow,
-                SurvivalRule::MossCarpet => Rule::MossCarpet(boolean("bottom")?),
-                SurvivalRule::CenterBelow => Rule::Support {
-                    face: Direction::Up,
-                    kind: SupportType::Center,
-                    center_restriction: true,
-                },
-                SurvivalRule::Lantern => Rule::Support {
-                    face: if boolean("hanging")? {
-                        Direction::Down
-                    } else {
-                        Direction::Up
+                    SurvivalRule::ChorusPlant => Rule::ChorusPlant,
+                    SurvivalRule::ChorusFlower => Rule::ChorusFlower,
+                    SurvivalRule::PitcherCrop => Rule::PitcherCrop(upper_half()?),
+                    SurvivalRule::SugarCane => Rule::SugarCane,
+                    SurvivalRule::LilyPad => Rule::LilyPad,
+                    SurvivalRule::Frogspawn => Rule::Frogspawn,
+                    SurvivalRule::SporeBlossom => Rule::SporeBlossom,
+                    SurvivalRule::SmallDripleaf => Rule::SmallDripleaf(upper_half()?),
+                    SurvivalRule::TallSeagrass => Rule::TallSeagrass(upper_half()?),
+                    SurvivalRule::BigDripleaf => Rule::BigDripleaf,
+                    SurvivalRule::BigDripleafStem => Rule::BigDripleafStem,
+                    SurvivalRule::Farmland => Rule::Farmland,
+                    SurvivalRule::Cocoa => Rule::Cocoa(facing()?),
+                    SurvivalRule::Crop => Rule::Crop,
+                    SurvivalRule::DoublePlant => Rule::DoublePlant(upper_half()?),
+                    SurvivalRule::Door => Rule::Door(upper_half()?),
+                    SurvivalRule::TagBelow(name) => {
+                        Rule::TagBelow(*tag_indices.entry(name.clone()).or_insert_with(|| {
+                            let index = tag_names.len();
+                            tag_names.push(name.clone());
+                            index
+                        }))
+                    }
+                    SurvivalRule::CactusFlower => Rule::CactusFlower,
+                    SurvivalRule::Seagrass => Rule::Seagrass,
+                    SurvivalRule::BubbleColumn => Rule::BubbleColumn,
+                    SurvivalRule::RedstoneWire => Rule::RedstoneWire,
+                    SurvivalRule::Always => Rule::Always,
+                    SurvivalRule::SolidBelow => Rule::Solid(Direction::Down),
+                    SurvivalRule::SolidBehind => Rule::Solid(facing()?.opposite()),
+                    SurvivalRule::NonAirBelow => Rule::NonAirBelow,
+                    SurvivalRule::MossCarpet => Rule::MossCarpet(boolean("bottom")?),
+                    SurvivalRule::CenterBelow => Rule::Support {
+                        face: Direction::Up,
+                        kind: SupportType::Center,
+                        center_restriction: true,
                     },
-                    kind: SupportType::Center,
-                    center_restriction: true,
-                },
-                SurvivalRule::FullAbove => full(Direction::Down),
-                SurvivalRule::FullBehind => full(facing()?),
-                SurvivalRule::RigidOrCenterBelow => Rule::RigidOrCenterBelow,
-                SurvivalRule::RigidBelow => Rule::Support {
-                    face: Direction::Up,
-                    kind: SupportType::Rigid,
-                    center_restriction: false,
-                },
-                SurvivalRule::FullBelow => full(Direction::Up),
-                SurvivalRule::CenterAbove => Rule::Support {
-                    face: Direction::Down,
-                    kind: SupportType::Center,
-                    center_restriction: false,
-                },
-                SurvivalRule::FaceAttached => full(match property("face")? {
-                    "floor" => Direction::Up,
-                    "ceiling" => Direction::Down,
-                    "wall" => facing()?,
-                    _ => return Err(invalid("invalid attachment face")),
-                }),
-                SurvivalRule::SupportsBamboo => Rule::SupportsBamboo,
-            }));
+                    SurvivalRule::Lantern => Rule::Support {
+                        face: if boolean("hanging")? {
+                            Direction::Down
+                        } else {
+                            Direction::Up
+                        },
+                        kind: SupportType::Center,
+                        center_restriction: true,
+                    },
+                    SurvivalRule::FullAbove => full(Direction::Down),
+                    SurvivalRule::FullBehind => full(facing()?),
+                    SurvivalRule::RigidOrCenterBelow => Rule::RigidOrCenterBelow,
+                    SurvivalRule::RigidBelow => Rule::Support {
+                        face: Direction::Up,
+                        kind: SupportType::Rigid,
+                        center_restriction: false,
+                    },
+                    SurvivalRule::FullBelow => full(Direction::Up),
+                    SurvivalRule::CenterAbove => Rule::Support {
+                        face: Direction::Down,
+                        kind: SupportType::Center,
+                        center_restriction: false,
+                    },
+                    SurvivalRule::FaceAttached => full(match property("face")? {
+                        "floor" => Direction::Up,
+                        "ceiling" => Direction::Down,
+                        "wall" => facing()?,
+                        _ => return Err(invalid("invalid attachment face")),
+                    }),
+                    SurvivalRule::SupportsBamboo => Rule::SupportsBamboo,
+                })
+            })();
+            rules.push(rule_or_skip(&state.name, built, &mut skipped)?);
         }
         let tag_states = |name: &str| -> io::Result<BTreeSet<BlockStateId>> {
             let names = tags
@@ -462,7 +511,6 @@ impl<'r> BlockSurvivalRegistry<'r> {
             collision,
             solid: properties.bind(BlockProperty::Solid),
             liquid: properties.bind(BlockProperty::Liquid),
-            solid_render: properties.bind(BlockProperty::SolidRender),
             flammable: (0..registry.len())
                 .map(|i| BlockStateId(i as u32))
                 .filter(|id| {
@@ -486,8 +534,8 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 })
                 .collect(),
             cactus_support: tag_states("minecraft:supports_cactus")?,
-            mushroom_light_override: tag_states("minecraft:overrides_mushroom_light_requirement")?,
             rules,
+            asks_their_ground,
             unstable_bottom_center: tag_states("minecraft:unstable_bottom_center")?,
             supports_bamboo: tag_states("minecraft:supports_bamboo")?,
             bound_tags: tag_names
@@ -637,17 +685,50 @@ impl<'r> BlockSurvivalRegistry<'r> {
     fn fluid_matches(&self, tag: usize, fluid: FluidState) -> bool {
         self.fluid_tags[tag] & fluid.kind().mask() != 0
     }
+    /// The plant's own ground rule for the plant `state` on `ground`, read at `ground_pos`, as
+    /// the live game's `VegetationBlock.mayPlaceOn` asks it: the parts of the soil first, the
+    /// parts of the plant's own block second (`Survive::may_place_on`, `level/survive.rs`), and
+    /// `None` when neither answered, leaving the caller's own rule to decide. The caller hands
+    /// in the ground it already read: vanilla reads it once, and the parity traces count
+    /// every level read.
+    fn plant_place_on(
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: [i32; 3],
+    ) -> Option<bool> {
+        crate::native_worldgen_hooks::can_sustain_plant(state, ground, ground_pos)
+            .or_else(|| crate::native_worldgen_hooks::may_place_on(state, ground, ground_pos))
+    }
     pub fn can_survive<W: SurvivalWorld>(
         &self,
         world: &mut W,
         state: BlockStateId,
         position: [i32; 3],
     ) -> Result<bool, SurvivalError<W::Error>> {
-        let rule = self
-            .rules
-            .get(state.0 as usize)
-            .ok_or_else(|| SurvivalError::Registry(invalid("survival candidate outside registry")))?
-            .ok_or(SurvivalError::Unsupported(state))?;
+        // The block's own rule is a mod's to replace: the parts of `state`'s block answer
+        // before the table does, as they do in the live game (#17943). Asked before the rule
+        // lookup, since a mod block's states have no rule here (Unsupported).
+        if let Some(survives) = crate::native_worldgen_hooks::can_survive(state, position) {
+            return Ok(survives);
+        }
+        let rule = self.rules.get(state.0 as usize).ok_or_else(|| {
+            SurvivalError::Registry(invalid("survival candidate outside registry"))
+        })?;
+        let Some(rule) = *rule else {
+            // A block the table has no rule for: its template's own `canSurvive` answers,
+            // which asks the ground only in the templates that ask it at all — a modded
+            // torch's parts never decide where it stands — and an unanswered one is
+            // unsupported (#17943).
+            if !self.asks_their_ground.contains(&state) {
+                return Err(SurvivalError::Unsupported(state));
+            }
+            let below = relative(position, Direction::Down);
+            let ground = self.read(world, below)?;
+            return match Self::plant_place_on(state, ground, below) {
+                Some(survives) => Ok(survives),
+                None => Err(SurvivalError::Unsupported(state)),
+            };
+        };
         match rule {
             Rule::Fire => {
                 let below = relative(position, Direction::Down);
@@ -694,16 +775,12 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 let above = self.read(world, relative(position, Direction::Up))?;
                 Ok(!self.solid.contains(above) || self.fence_gates.contains(&above))
             }
+            // 26.4 `MushroomBlock.canSurvive`: `canSupportCenter(level, below, UP)`.
+            // The light requirement and its override tag now gate only spreading
+            // (`canSpreadTo`), not survival.
             Rule::Mushroom => {
-                let below = self.read(world, relative(position, Direction::Down))?;
-                if self.mushroom_light_override.contains(&below) {
-                    return Ok(true);
-                }
-                Ok(world
-                    .raw_brightness(position, 0)
-                    .map_err(SurvivalError::World)?
-                    < 13
-                    && self.solid_render.contains(below))
+                let below = relative(position, Direction::Down);
+                self.support(world, below, Direction::Up, SupportType::Center, true)
             }
             Rule::Multiface(faces) => {
                 for direction in Direction::ALL {
@@ -793,6 +870,11 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::SeaPickle => {
                 let at = relative(position, Direction::Down);
                 let neighbor = self.read(world, at)?;
+                // `SeaPickleBlock.canSurvive` asks `mayPlaceOn`, which a mod may replace: the
+                // soil's parts first, the plant's second (#17943).
+                if let Some(may) = Self::plant_place_on(state, neighbor, at) {
+                    return Ok(may);
+                }
                 let shape = self
                     .collision
                     .collision_shape(world, neighbor, at)
@@ -1019,17 +1101,23 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
                 Ok(
-                    (self.fluid_matches(1, fluid_below) || self.lily_pad.contains(&neighbor))
+                    ((fluid_below.is_source() && self.fluid_matches(1, fluid_below))
+                        || self.lily_pad.contains(&neighbor))
                         && fluid_here.kind() == FluidKind::Empty,
                 )
             }
             Rule::Frogspawn => {
                 let below = relative(position, Direction::Down);
-                let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
+                // `FrogspawnBlock.mayPlaceOn` reads the plant's fluid first, then
+                // asks whether the ground's fluid is a supported source or its
+                // block is in the support tag (`supportsFrogSpawn`).
                 let fluid_here = world.fluid_state(position).map_err(SurvivalError::World)?;
-                Ok((self.fluid_matches(2, fluid_below)
-                    || self.frogspawn.contains(&self.read(world, below)?))
-                    && fluid_here.kind() == FluidKind::Empty)
+                let fluid_below = world.fluid_state(below).map_err(SurvivalError::World)?;
+                Ok(
+                    ((fluid_below.is_source() && self.fluid_matches(2, fluid_below))
+                        || self.frogspawn.contains(&self.read(world, below)?))
+                        && fluid_here.kind() == FluidKind::Empty,
+                )
             }
             Rule::SporeBlossom => Ok(self.support(
                 world,
@@ -1042,9 +1130,16 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 world.fluid_state(position).map_err(SurvivalError::World)?,
             )),
             Rule::SmallDripleaf(upper) => {
-                let neighbor = self.read(world, relative(position, Direction::Down))?;
+                let below = relative(position, Direction::Down);
+                let neighbor = self.read(world, below)?;
                 if upper {
                     return Ok(self.is_lower_half(neighbor, state));
+                }
+                // The lower half's `canSurvive` asks the ground its template asks
+                // (`SmallDripleafBlock` reaches `VegetationBlock.mayPlaceOn`), where a mod
+                // may replace the plant's rule, before the table's tags decide (#17943).
+                if let Some(may) = Self::plant_place_on(state, neighbor, below) {
+                    return Ok(may);
                 }
                 Ok(self.small_dripleaf.contains(&neighbor)
                     || (world
@@ -1096,16 +1191,33 @@ impl<'r> BlockSurvivalRegistry<'r> {
             Rule::Cocoa(direction) => Ok(self
                 .cocoa
                 .contains(&self.read(world, relative(position, direction))?)),
-            Rule::Crop => Ok(world
-                .raw_brightness(position, 0)
-                .map_err(SurvivalError::World)?
-                >= 8
-                && self
-                    .crops
-                    .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::Crop => {
+                if world
+                    .raw_brightness(position, 0)
+                    .map_err(SurvivalError::World)?
+                    < 8
+                {
+                    return Ok(false);
+                }
+                // `CropBlock.mayPlaceOn`: the plant's own rule, which a mod may replace — the
+                // soil's parts first, as the live game asks them, then the plant's.
+                let below = relative(position, Direction::Down);
+                let ground = self.read(world, below)?;
+                if let Some(may) = Self::plant_place_on(state, ground, below) {
+                    return Ok(may);
+                }
+                Ok(self.crops.contains(&ground))
+            }
             Rule::DoublePlant(upper) => {
-                let below = self.read(world, relative(position, Direction::Down))?;
+                let below_pos = relative(position, Direction::Down);
+                let below = self.read(world, below_pos)?;
                 if !upper {
+                    // The lower half's `canSurvive` goes on to the plant's ground rule
+                    // (`VegetationBlock.mayPlaceOn`), where a mod may replace the tag the
+                    // table holds, before that tag decides (#17943).
+                    if let Some(may) = Self::plant_place_on(state, below, below_pos) {
+                        return Ok(may);
+                    }
                     return Ok(self.vegetation.contains(&below));
                 }
                 let neighbor = self.registry.state(below).unwrap();
@@ -1126,8 +1238,20 @@ impl<'r> BlockSurvivalRegistry<'r> {
                     .is_face_sturdy(world, neighbor, below, Direction::Up, SupportType::Full)
                     .map_err(SurvivalError::Support)
             }
-            Rule::TagBelow(index) => Ok(self.bound_tags[index]
-                .contains(&self.read(world, relative(position, Direction::Down))?)),
+            Rule::TagBelow(index) => {
+                // `VegetationBlock.mayPlaceOn`: the plant's ground rule, which a mod may
+                // replace before the tag the table holds for it decides. Only a template
+                // that asks its ground asks it here: soul fire shares this rule and keeps
+                // its own base-block tag (#17943).
+                let below = relative(position, Direction::Down);
+                let ground = self.read(world, below)?;
+                if self.asks_their_ground.contains(&state)
+                    && let Some(may) = Self::plant_place_on(state, ground, below)
+                {
+                    return Ok(may);
+                }
+                Ok(self.bound_tags[index].contains(&ground))
+            }
             Rule::CactusFlower => {
                 let below = relative(position, Direction::Down);
                 self.read(world, below)?;
@@ -1218,3 +1342,28 @@ fn direction_name(direction: Direction) -> &'static str {
         Direction::East => "east",
     }
 }
+
+#[cfg(test)]
+mod rule_or_skip_tests {
+    use super::{Rule, invalid, rule_or_skip};
+    use std::collections::BTreeSet;
+
+    /// A content block's unusable rule leaves it without one, counted once
+    /// for all its states; a vanilla block's still fails the load.
+    #[test]
+    fn only_a_content_blocks_bad_rule_is_skipped() {
+        let mut skipped = BTreeSet::new();
+        let bad = || Err(invalid("unknown growing plant family"));
+        for _ in 0..3 {
+            let rule = rule_or_skip("biomesoplenty:spanish_moss", bad(), &mut skipped);
+            assert!(rule.unwrap().is_none());
+        }
+        assert_eq!(skipped.len(), 1);
+        assert!(rule_or_skip("minecraft:kelp", bad(), &mut skipped).is_err());
+        let good = rule_or_skip("biomesoplenty:high_grass", Ok(Rule::Always), &mut skipped);
+        assert!(matches!(good.unwrap(), Some(Rule::Always)));
+    }
+}
+
+#[cfg(test)]
+mod part_hook_tests;

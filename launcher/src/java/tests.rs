@@ -93,6 +93,24 @@ fn mojangs_runtimes_are_found_in_their_layout() {
 }
 
 #[test]
+fn installer_folder_homes_come_newest_name_first() {
+    let dir = scratch("parents-order");
+    let parent = dir.join("Java");
+    for name in ["jdk-21.0.3", "jdk-21.0.9", "jdk-17.0.12"] {
+        fs::create_dir_all(parent.join(name)).unwrap();
+    }
+    assert_eq!(
+        parent_homes(std::slice::from_ref(&parent)),
+        [
+            parent.join("jdk-21.0.9"),
+            parent.join("jdk-21.0.3"),
+            parent.join("jdk-17.0.12"),
+        ]
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_pick_is_the_exact_major_mojangs_first_never_a_newer_one() {
     let dir = scratch("pick");
     let rt = |name: &str, version: &str, source| {
@@ -132,4 +150,20 @@ fn a_typed_java_is_a_major_or_a_component() {
     assert!(Need::named("11")
         .unwrap_err()
         .contains("Known: 8 (jre-legacy)"));
+}
+
+#[test]
+fn a_java_bin_on_the_path_names_the_home_above_it() {
+    let dir = scratch("path");
+    // A real home spells its program the way this OS starts one: java.exe on Windows.
+    let home = fake_home(&dir.join("jdk"), "21.0.5");
+    let path = std::env::join_paths([
+        // Not a `bin` folder at all, then a `bin` with no java in it.
+        dir.join("Programs").join("Java"),
+        dir.join("nobin").join("bin"),
+        home.join("bin"),
+    ])
+    .unwrap();
+    assert_eq!(homes_from_path(&path), [fs::canonicalize(&home).unwrap()]);
+    fs::remove_dir_all(&dir).unwrap();
 }

@@ -9,22 +9,6 @@ use horizon_core::{
     position::ChunkPos,
     random::{LegacyRandom, PositionalRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::{
-    DATA_VERSION,
-    heightmap::{HeightmapState, HeightmapType},
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId},
-    worldgen::{
-        aquifer::{
-            AquiferConfig, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer,
-            RegistryAquiferBlockStates,
-        },
-        density::DensityRegistry,
-        router::{NoiseRouter, RouterField},
-        tags::TagDefinitions,
-        terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
-    },
-};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +16,24 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::Arc,
+};
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        DATA_VERSION,
+        heightmap::{HeightmapState, HeightmapType},
+        registry::{BlockRegistry, BlockStateId},
+        worldgen::{
+            aquifer::{
+                AquiferConfig, DisabledAquifer, GlobalFluidPicker, NoiseBasedAquifer,
+                RegistryAquiferBlockStates,
+            },
+            density::DensityRegistry,
+            router::{NoiseRouter, RouterField},
+            tags::TagDefinitions,
+            terrain::{TerrainAquifer, TerrainBlockStates, TerrainChunk, fill_noise},
+        },
+    },
 };
 #[derive(Clone, Copy)]
 struct State {
@@ -195,6 +197,9 @@ fn fixture(
     let density = compiler.get_sampler(router.function(RouterField::FinalDensity))?;
     writeln!(out, "chunk {cx} {cz} {min} {height}")?;
     for repeat in 0..n(&f["repeats"]) {
+        // 26.4 has no NoiseGeneratorSettings.default_block: the fixture block is
+        // the settings material rule's unconditional terminal block, passed here
+        // as the constant-rule default block (VanillaTerrainOracle's BlockRule).
         fill_noise(
             &mut chunk,
             volume,

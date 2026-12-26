@@ -3,40 +3,45 @@ use horizon_core::{
     geometry::{Direction, VoxelShape},
     random::{LegacyRandom, RandomSource, XoroshiroRandom},
 };
-use horizon_world::{
-    block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
-    block_placement::BlockPlacementBindings,
-    block_properties::BlockPropertiesRegistry,
-    block_support::{BlockSupportRegistry, SupportType},
-    block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
-    collision::CachedCollisionRegistry,
-    dynamic_support::DynamicSupportWorld,
-    fluid::{FluidKind, FluidState, FluidStateTable},
-    heightmap::HeightmapType,
-    nbt::{self, Limits, Tag},
-    registry::{BlockRegistry, BlockStateId},
-    worldgen::{
-        anchor::WorldGenerationContext,
-        biome::BiomeId,
-        biome_temperature::{BiomeTemperature, BiomeTemperatureSettings, TemperatureModifier},
-        biome_weather::BiomeWeatherBindings,
-        block_feature::FeatureBlockBindings,
-        feature::{FeatureBlocks, FeatureWorld},
-        feature_catalog::FeatureCatalog,
-        feature_graph::{FeatureDefinition, PlacedFeatureDefinition},
-        placement::{PlacementContext, PlacementQueryError},
-        simple_block::SimpleBlockFeature,
-        state_provider::{StateProviderBindings, StateProviderCatalog},
-        tags::TagDefinitions,
-    },
-};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, Write},
     path::Path,
     sync::Arc,
+};
+use {
+    horizon_core::{
+        nbt,
+        nbt::{Limits, Tag},
+    },
+    horizon_world::{
+        block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
+        block_placement::BlockPlacementBindings,
+        block_properties::BlockPropertiesRegistry,
+        block_support::{BlockSupportRegistry, SupportType},
+        block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
+        collision::CachedCollisionRegistry,
+        dynamic_support::DynamicSupportWorld,
+        fluid::{FluidKind, FluidState, FluidStateTable},
+        heightmap::HeightmapType,
+        registry::{BlockRegistry, BlockStateId},
+        worldgen::{
+            anchor::WorldGenerationContext,
+            biome::BiomeId,
+            biome_temperature::{BiomeTemperature, BiomeTemperatureSettings, TemperatureModifier},
+            biome_weather::BiomeWeatherBindings,
+            block_feature::{BoundTags, FeatureBlockBindings},
+            feature::{FeatureBlocks, FeatureWorld},
+            feature_catalog::FeatureCatalog,
+            feature_graph::{FeatureDefinition, PlacedFeatureDefinition},
+            placement::{PlacementContext, PlacementQueryError},
+            simple_block::SimpleBlockFeature,
+            state_provider::{StateProviderBindings, StateProviderCatalog},
+            tags::TagDefinitions,
+        },
+    },
 };
 struct World<'a, 'r, W, R> {
     out: &'a mut W,
@@ -47,6 +52,7 @@ struct World<'a, 'r, W, R> {
     fluids: &'a FluidStateTable,
     water_mask: u8,
     survival: &'a BlockSurvivalRegistry<'r>,
+    block_tags: &'a Arc<BoundTags>,
     support: &'a BlockSupportRegistry<'r>,
     collision: &'a BlockCollisionRegistry<'r>,
     loot_container: bool,
@@ -335,6 +341,13 @@ impl<W: Write, R: RandomSource> PlacementContext for World<'_, '_, W, R> {
     fn block_state(&mut self, p: [i32; 3]) -> Result<BlockStateId, PlacementQueryError> {
         self.get(p).map_err(query)
     }
+    fn block_matches_tag(&mut self, p: [i32; 3], tag: &str) -> Result<bool, PlacementQueryError> {
+        let state = self.get(p).map_err(query)?;
+        Ok(self
+            .block_tags
+            .get(tag)
+            .is_some_and(|states| states.contains(&state)))
+    }
     fn block_survives(
         &mut self,
         state: BlockStateId,
@@ -375,7 +388,6 @@ enum Feature {
     Graph(Box<FeatureDefinition>),
     Placed(Box<PlacedFeatureDefinition>),
 }
-#[allow(clippy::too_many_arguments)]
 fn fixture<R: RandomSource>(
     f: &Value,
     mut random: R,
@@ -384,6 +396,7 @@ fn fixture<R: RandomSource>(
     catalog: &StateProviderCatalog,
     placement: &BlockPlacementBindings<'_>,
     feature_bindings: &FeatureBlockBindings<'_>,
+    block_tags: &Arc<BoundTags>,
     feature_catalog: &FeatureCatalog,
     blocks: FeatureBlocks,
     survival: &BlockSurvivalRegistry<'_>,
@@ -472,6 +485,7 @@ fn fixture<R: RandomSource>(
         fluids,
         water_mask,
         survival,
+        block_tags,
         support,
         calls: 0,
         fail: f["fail"].as_i64().unwrap() as i32,
@@ -579,6 +593,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let tags = tags.build(|name, _| registry.default_state(name).map(|_| name.to_owned()))?;
     assert!(tags.missing.is_empty());
+    let bound_block_tags = FeatureBlockBindings::bind_tags(&registry, &tags.tags)?;
     let definitions: BTreeMap<String, String> =
         serde_json::from_str(&fs::read_to_string(dir.join("survival-rules.json"))?)?;
     let definitions = definitions
@@ -669,6 +684,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &definitions,
         &tags.tags,
         &fluid_tags.tags,
+        // These probes run with no worldgen hooks installed, so no state's parts answer
+        // and the ground question changes nothing here.
+        BTreeSet::new(),
     )?;
     let facts: Value = serde_json::from_str(&fs::read_to_string(dir.join("facts.json"))?)?;
     let integers: std::collections::BTreeSet<(String, String)> = facts["integers"]
@@ -696,22 +714,25 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &serde_json::from_value(definitions["double_plants"].clone())?,
         &serde_json::from_value(definitions["mossy_carpets"].clone())?,
     )?;
-    let feature_bindings =
-        FeatureBlockBindings::with_tags(&registry, integers.clone(), &tags.tags)?
+    let feature_bindings = FeatureBlockBindings::with_bound_tags(
+        &registry,
+        integers.clone(),
+        bound_block_tags.clone(),
+    )?
+    .with_block_properties(&properties)?
+    .with_fluid_tags(&fluid_tags.tags)?
+    .with_state_providers(
+        StateProviderBindings::new(&registry, integers, &tags.tags)?
             .with_block_properties(&properties)?
-            .with_fluid_tags(&fluid_tags.tags)?
-            .with_state_providers(
-                StateProviderBindings::new(&registry, integers, &tags.tags)?
-                    .with_block_properties(&properties)?
-                    .with_fluid_tags(&fluid_tags.tags)?,
-                StateProviderCatalog::from_resources(&resources)?,
-                BlockPlacementBindings::new(
-                    &registry,
-                    &properties,
-                    &serde_json::from_value(definitions["double_plants"].clone())?,
-                    &serde_json::from_value(definitions["mossy_carpets"].clone())?,
-                )?,
-            )?;
+            .with_fluid_tags(&fluid_tags.tags)?,
+        StateProviderCatalog::from_resources(&resources)?,
+        BlockPlacementBindings::new(
+            &registry,
+            &properties,
+            &serde_json::from_value(definitions["double_plants"].clone())?,
+            &serde_json::from_value(definitions["mossy_carpets"].clone())?,
+        )?,
+    )?;
     let feature_resources: Value =
         serde_json::from_str(&fs::read_to_string(dir.join("feature-catalog.json"))?)?;
     let feature_catalog = FeatureCatalog::from_resources(
@@ -739,6 +760,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &catalog,
                 &placement,
                 &feature_bindings,
+                &bound_block_tags.1,
                 &feature_catalog,
                 blocks,
                 &survival,
@@ -757,6 +779,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &catalog,
                 &placement,
                 &feature_bindings,
+                &bound_block_tags.1,
                 &feature_catalog,
                 blocks,
                 &survival,

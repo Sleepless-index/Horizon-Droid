@@ -1,37 +1,48 @@
+//! Optional, texture-matched overlays drawn full bright over their base texture in the same
+//! terrain fragment: native mods' (`<ns>:emissive/...`) and OptiFine's emissive block textures
+//! (`block/stone_e.png` beside `block/stone.png`). No extra draw calls or world light changes.
+use crate::resource_source::ResourceSource;
 use crate::sprites::Sprites;
-use horizon_optifine::source::ResourceSource;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
-pub const MAX: usize = 32;
-const MAX_BYTES: u64 = 1 << 20;
+/// Overlay pairs the terrain shader reads (`Globals.emissive_layers`, terrain.wgsl).
+pub const MAX: usize = 128;
+/// Native mods' own `emissive/` textures, as their API documents.
+const NATIVE: usize = 32;
 
 /// Load only bounded, explicitly named emissive textures from the active pack.
-pub fn load(root: &Path, sprites: &mut Sprites) {
+pub fn load(root: &ResourceSource, sprites: &mut Sprites) {
     let mut names: Vec<_> = crate::atlas_sources::list_textures(root)
         .into_iter()
         .filter(|name| {
             name.split_once(':')
                 .is_some_and(|(_, p)| p.starts_with("emissive/"))
         })
-        .take(MAX)
+        .take(NATIVE)
         .collect();
     names.sort();
     for name in names {
-        let file = crate::atlas_sources::texture_path(root, &name, "textures");
-        if std::fs::metadata(file).is_ok_and(|m| m.len() <= 1 << 20) {
-            let _ = sprites.insert(root, &name);
-        }
+        let _ = sprites.insert_limited(&name, 1 << 20);
     }
 }
 
+/// A connected-texture tile's sprite name without `.png`: tiles outside `textures/` are named by
+/// their resource path (`Sprites::insert_file`, which only they use), block sprites by an id.
 fn tile_file(name: &str) -> Option<&str> {
     name.strip_prefix("assets/")?;
     name.strip_suffix(".png")
 }
 
-pub fn load_optifine(root: &Path, sprites: &mut Sprites) -> Vec<(String, String)> {
-    let source = ResourceSource::directory(root.to_path_buf());
-    let suffix = horizon_optifine::emissive::suffix(&source);
+/// OptiFine's emissive overlays of the block sprites already loaded (what the terrain draws;
+/// items draw from the HUD atlas): for each
+/// `<ns>:block/<name>`, or connected-texture tile `assets/<ns>/.../<name>.png`, whose
+/// `<name><suffix>.png` sits beside it, the overlay is loaded too and paired with it, blocks
+/// first, then tiles, each by name, at most [`MAX`] - [`NATIVE`] (native mods keep their share of
+/// the table). A pack without such files adds nothing.
+pub fn load_optifine(root: &ResourceSource, sprites: &mut Sprites) -> Vec<(String, String)> {
+    let suffix = horizon_optifine::emissive::suffix(root);
+    // Blocks with identical pixels share a layer (and the shader pairs by layer): a shared
+    // base would glow on every block that shares it, so it gets no overlay.
     let mut sharing: BTreeMap<u32, usize> = BTreeMap::new();
     for layer in sprites.layers.values() {
         *sharing.entry(*layer).or_default() += 1;
@@ -48,38 +59,34 @@ pub fn load_optifine(root: &Path, sprites: &mut Sprites) -> Vec<(String, String)
         })
         .map(|(name, _)| name.clone())
         .collect();
+    // Blocks before tiles: a pack's many tiles must not crowd vanilla blocks' overlays out.
     bases.sort_by_key(|name| (tile_file(name).is_some(), name.clone()));
     let mut pairs = Vec::new();
     for base in bases {
+        // A tile is named by its file, a block sprite by its id.
         let (overlay, file) = match tile_file(&base) {
             Some(stem) => {
                 let overlay = format!("{stem}{suffix}.png");
-                (overlay.clone(), root.join(&overlay))
+                (overlay.clone(), overlay)
             }
             None => {
                 let overlay = format!("{base}{suffix}");
-                let file = crate::atlas_sources::texture_path(root, &overlay, "textures");
+                let file = crate::atlas_sources::texture_resource(&overlay, "textures");
                 (overlay, file)
             }
         };
-        let Ok(meta) = std::fs::metadata(&file) else {
+        if !root.contains(&file) {
             continue;
-        };
-        if pairs.len() == MAX {
+        }
+        if pairs.len() == MAX - NATIVE {
             log::warn!(
-                "Horizon: more than {MAX} emissive block overlays: {overlay} and later skipped"
+                "Horizon: more than {} emissive block overlays: {overlay} and later skipped",
+                MAX - NATIVE
             );
             break;
         }
-        if meta.len() > MAX_BYTES {
-            log::warn!("Horizon: emissive overlay {overlay} skipped: larger than 1 MiB");
-            continue;
-        }
-        let loaded = if tile_file(&base).is_some() {
-            sprites.insert_file(root, &overlay)
-        } else {
-            sprites.try_insert(root, &overlay)
-        };
+        // Bound the actual PNG bytes even when an archive lies about their size.
+        let loaded = sprites.try_insert_limited(&overlay, 1 << 20);
         match loaded {
             Ok(_) => pairs.push((base, overlay)),
             Err(e) => log::warn!("Horizon: emissive overlay {overlay} skipped: {e}"),
@@ -88,22 +95,24 @@ pub fn load_optifine(root: &Path, sprites: &mut Sprites) -> Vec<(String, String)
     pairs
 }
 
+/// The overlay layer's flag (its high bit) for an OptiFine overlay, which draws cutout: opaque
+/// where its alpha is at least 0.1 (OptiFine renders SOLID textures' overlays as CUTOUT).
 pub const CUTOUT: u32 = 1 << 31;
 
+/// The frame's overlay table: native mods' pairs (at most [`NATIVE`] requested), then the packs'
+/// OptiFine pairs flagged [`CUTOUT`] (at most [`MAX`] - [`NATIVE`], as [`load_optifine`] loads),
+/// one per base layer with native mods' first, sorted by base layer for the shader's early exit.
 pub fn table<'a>(
     layers: &BTreeMap<String, u32>,
     native: impl IntoIterator<Item = (&'a str, &'a str)>,
     optifine: &'a [(String, String)],
 ) -> Vec<[u32; 4]> {
     let mut by_base: BTreeMap<u32, [u32; 4]> = BTreeMap::new();
-    for pair in mappings(layers, native) {
+    for pair in mappings(layers, native.into_iter().take(NATIVE)) {
         by_base.insert(pair[0], pair);
     }
     let optifine = optifine.iter().map(|(b, o)| (b.as_str(), o.as_str()));
     for [b, o, z, w] in mappings(layers, optifine) {
-        if by_base.len() == MAX {
-            break;
-        }
         by_base.entry(b).or_insert([b, o | CUTOUT, z, w]);
     }
     by_base.into_values().collect()
@@ -126,7 +135,10 @@ pub fn mappings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
+    /// A 16x16 image of one colour, `shade` its red (images of different shades never share a
+    /// sprite layer).
     fn png(path: &Path, shade: u8) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
@@ -157,15 +169,19 @@ mod tests {
         for (i, name) in names.iter().enumerate() {
             png(&block.join(format!("{name}.png")), i as u8 * 20);
         }
+        // Same pixels as andesite: the two share a layer, so neither gets an overlay.
         png(&block.join("diorite.png"), 6 * 20);
         png(&block.join("diorite_e.png"), 200);
+        // A broken overlay: skipped, not drawn as the missing texture.
         std::fs::write(block.join("granite_e.png"), b"not a png").unwrap();
         png(&root.join("assets/minecraft/textures/item/stick.png"), 210);
         png(
             &root.join("assets/minecraft/textures/item/stick_e.png"),
             220,
         );
-        let mut sprites = Sprites::default();
+        let mut sprites = Sprites::new(crate::resource_source::ResourceSource::directory(
+            root.clone(),
+        ));
         for name in [
             "stone",
             "dirt",
@@ -174,12 +190,12 @@ mod tests {
             "diorite",
             "granite",
         ] {
-            sprites
-                .insert(&root, &format!("minecraft:block/{name}"))
-                .unwrap();
+            sprites.insert(&format!("minecraft:block/{name}")).unwrap();
         }
-        sprites.insert(&root, "minecraft:item/stick").unwrap();
-        let pairs = load_optifine(&root, &mut sprites);
+        // Items draw from the HUD atlas, not the terrain: no pair.
+        sprites.insert("minecraft:item/stick").unwrap();
+        // glowstone isn't loaded: its overlay pairs with nothing.
+        let pairs = load_optifine(&ResourceSource::directory(root.clone()), &mut sprites);
         assert_eq!(
             pairs,
             [(
@@ -187,22 +203,32 @@ mod tests {
                 "minecraft:block/stone_e".into()
             )]
         );
+        assert!(sprites.layers.contains_key("minecraft:block/stone_e"));
         assert!(!sprites.layers.contains_key("minecraft:block/granite_e"));
+        // The pack's own suffix.
         let props = root.join("assets/minecraft/optifine/emissive.properties");
         std::fs::create_dir_all(props.parent().unwrap()).unwrap();
         std::fs::write(&props, "suffix.emissive=_glow").unwrap();
+        // Connected-texture tiles pair with the overlay beside them.
         let tiles = root.join("assets/minecraft/optifine/ctm/lamp");
         png(&tiles.join("0.png"), 230);
         png(&tiles.join("0_glow.png"), 240);
         png(&tiles.join("1.png"), 250);
-        for tile in ["ctm/lamp/0", "ctm/lamp/1"] {
+        // A tile outside `ctm/` (`tiles=~/glass/2`) is a tile all the same.
+        png(&root.join("assets/minecraft/optifine/glass/2.png"), 245);
+        png(
+            &root.join("assets/minecraft/optifine/glass/2_glow.png"),
+            246,
+        );
+        for tile in ["ctm/lamp/0", "ctm/lamp/1", "glass/2"] {
             sprites
-                .insert_file(&root, &format!("assets/minecraft/optifine/{tile}.png"))
+                .insert_file(&format!("assets/minecraft/optifine/{tile}.png"))
                 .unwrap();
         }
-        let pairs = load_optifine(&root, &mut sprites);
+        let pairs = load_optifine(&ResourceSource::directory(root.clone()), &mut sprites);
         assert_eq!(
             pairs,
+            // Blocks first, then tiles.
             [
                 (
                     "minecraft:block/deepslate".into(),
@@ -211,6 +237,10 @@ mod tests {
                 (
                     "assets/minecraft/optifine/ctm/lamp/0.png".into(),
                     "assets/minecraft/optifine/ctm/lamp/0_glow.png".into()
+                ),
+                (
+                    "assets/minecraft/optifine/glass/2.png".into(),
+                    "assets/minecraft/optifine/glass/2_glow.png".into()
                 ),
             ]
         );
@@ -227,19 +257,25 @@ mod tests {
             ("a".to_owned(), "a_e".to_owned()),
             ("b".to_owned(), "b_e".to_owned()),
         ];
+        // A native mod pairs `a` too: its pair wins; `b` stays the pack's, flagged.
+        let t = table(&layers, [("a", "native")], &optifine);
         assert_eq!(
-            table(&layers, [("a", "native")], &optifine),
-            [[2, 3 | CUTOUT, 0, 0], [5, 9, 0, 0]]
+            t,
+            [[2, 3 | CUTOUT, 0, 0], [5, 9, 0, 0]],
+            "sorted by base layer"
         );
-        let mut layers: BTreeMap<String, u32> =
-            (0..40u32).map(|i| (format!("s{i}"), 100 + i)).collect();
-        layers.insert("o".into(), 1);
-        layers.insert("o_e".into(), 2);
-        let names: Vec<String> = (1..40).map(|i| format!("s{i}")).collect();
-        let optifine = [("o".to_owned(), "o_e".to_owned())];
-        let t = table(&layers, names.iter().map(|n| (n.as_str(), "s0")), &optifine);
-        assert_eq!(t.len(), MAX);
-        assert!(t.iter().all(|p| p[1] & CUTOUT == 0));
+        // Native mods keep their 32: of 40 requests on 40 bases, the first 32.
+        let layers: BTreeMap<String, u32> =
+            (0..41u32).map(|i| (format!("s{i}"), 100 + i)).collect();
+        let names: Vec<String> = (1..41).map(|i| format!("s{i}")).collect();
+        let many = names.iter().map(|n| (n.as_str(), "s0"));
+        let t = table(&layers, many, &[]);
+        assert_eq!(t.len(), 32);
+        assert_eq!(
+            t.last(),
+            Some(&[132, 100, 0, 0]),
+            "s32 last; s33 to s40 cut"
+        );
     }
     #[test]
     fn only_existing_pairs_are_mapped() {

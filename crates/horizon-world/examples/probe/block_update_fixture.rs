@@ -3,17 +3,9 @@
 //! `test_redstone_parity.py`): replays `VanillaBlockUpdateOracle` cases against
 //! `Behaviours` over a map-backed level and prints the same result text.
 use horizon_core::{
-    geometry::{Aabb, Direction},
+    geometry::{Aabb, Direction, Vec3},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, RandomSource},
-};
-use horizon_world::{
-    level::{
-        Behaviours, Dimension, EntityQuery, GameRules, LevelAccess, LevelEvent, Ticks,
-        data::load_registry,
-        removal::{PreRemove, drop_item_stack, pre_remove},
-    },
-    registry::BlockStateId,
 };
 use serde_json::Value;
 use std::{
@@ -22,8 +14,20 @@ use std::{
     io::{BufRead, Write},
     path::Path,
 };
+use {
+    horizon_core::dimension::Dimension,
+    horizon_world::{
+        level::{
+            Behaviours, EntityQuery, GameRules, LevelAccess, LevelEvent, Ticks,
+            data::load_registry,
+            removal::{PreRemove, drop_item_stack, pre_remove},
+        },
+        registry::BlockStateId,
+    },
+};
 
 struct Cells {
+    border: Option<horizon_world::level::portal_travel::BorderBounds>,
     cells: HashMap<BlockPos, BlockStateId>,
     air: BlockStateId,
     random: LegacyRandom,
@@ -34,11 +38,18 @@ struct Cells {
     thundering: bool,
     events: Vec<LevelEvent>,
     command_blocks: HashMap<BlockPos, bool>,
+    opening_shulker: Option<(BlockPos, f32)>,
     lecterns_with_books: std::rc::Rc<std::collections::HashSet<BlockStateId>>,
     /// `preRemoveSideEffects` of each state's block entity.
     removals: std::rc::Rc<Vec<PreRemove>>,
+    /// Entity boxes a case opts into with `entity_box`, for `count_entities`.
+    entity_boxes: Vec<Aabb>,
 }
+impl horizon_world::level::BlockEntityNeighbors for Cells {}
 impl LevelAccess for Cells {
+    fn within_world_border(&self, pos: BlockPos) -> bool {
+        self.border.is_none_or(|border| border.contains_block(pos))
+    }
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.cells.get(&pos).copied().unwrap_or(self.air)
     }
@@ -57,7 +68,7 @@ impl LevelAccess for Cells {
     /// Fresh block entities hold nothing, but a lectern whose state has a book
     /// reads page progress 1 of an empty book: signal 14.
     fn block_entity_analog_signal(
-        &self,
+        &mut self,
         _pos: BlockPos,
         state: BlockStateId,
         _direction: Direction,
@@ -78,6 +89,16 @@ impl LevelAccess for Cells {
             self.command_blocks.insert(pos, powered).unwrap_or(false),
             false,
         ))
+    }
+    fn shulker_is_closed(&self, pos: BlockPos) -> Option<bool> {
+        self.opening_shulker
+            .filter(|&(at, _)| at == pos)
+            .map(|_| false)
+    }
+    fn shulker_lid_progress(&self, pos: BlockPos) -> Option<f32> {
+        self.opening_shulker
+            .filter(|&(at, _)| at == pos)
+            .map(|(_, progress)| progress)
     }
     fn random(&mut self) -> &mut LegacyRandom {
         &mut self.random
@@ -106,8 +127,11 @@ impl LevelAccess for Cells {
     fn game_rules(&self) -> GameRules {
         GameRules::default()
     }
-    fn count_entities(&self, _area: Aabb, _query: EntityQuery) -> usize {
-        0
+    fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+        self.entity_boxes
+            .iter()
+            .filter(|b| area.intersects(**b))
+            .count()
     }
     fn emit(&mut self, event: LevelEvent) {
         self.events.push(event);
@@ -143,11 +167,13 @@ impl LevelAccess for Cells {
                     pos,
                     event: "minecraft:jukebox_stop_play",
                     state: Some(old),
+                    sourceless: true,
                 });
                 self.events.push(LevelEvent::LevelEvent {
                     id: 1011,
                     pos,
                     data: 0,
+                    source: None,
                 });
             }
             Some(PreRemove::Beacon) => self.events.push(LevelEvent::Sound {
@@ -217,7 +243,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|id| {
                 registry
                     .state(BlockStateId(id))
-                    .map_or(PreRemove::Nothing, |s| pre_remove(&s.name))
+                    .map_or(PreRemove::Nothing, |_| {
+                        pre_remove(&behaviours, BlockStateId(id))
+                    })
             })
             .collect(),
     );
@@ -245,6 +273,20 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let before = cells.clone();
         let light = case.get("light").and_then(|v| v.as_array());
         let mut level = Cells {
+            border: case.get("border").map(|v| {
+                let c = v.as_array().unwrap();
+                let (x, z, size) = (
+                    c[0].as_f64().unwrap(),
+                    c[1].as_f64().unwrap(),
+                    c[2].as_f64().unwrap(),
+                );
+                horizon_world::level::portal_travel::BorderBounds {
+                    min_x: x - size / 2.0,
+                    min_z: z - size / 2.0,
+                    max_x: x + size / 2.0,
+                    max_z: z + size / 2.0,
+                }
+            }),
             cells,
             air,
             random: LegacyRandom::new(case["seed"].as_i64().unwrap()),
@@ -261,8 +303,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(false),
             events: Vec::new(),
             command_blocks: HashMap::new(),
+            opening_shulker: None,
             lecterns_with_books: lecterns_with_books.clone(),
             removals: removals.clone(),
+            entity_boxes: Vec::new(),
         };
         let mut ticks = Ticks::new(0);
         for x in -3..=3 {
@@ -272,7 +316,30 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut result = format!("case {index}\n");
         let origin = pos_of(&case["pos"]);
+        if let Some(box_) = case.get("entity_box") {
+            let v = |i: usize| box_[i].as_f64().unwrap();
+            level.entity_boxes.push(Aabb::new(
+                Vec3::new(v(0), v(1), v(2)),
+                Vec3::new(v(3), v(4), v(5)),
+            ));
+        }
         match case["mode"].as_str().unwrap() {
+            "shulker_conductor" => {
+                let progress = case["lid_progress"].as_f64().unwrap() as f32;
+                level.opening_shulker = Some((origin, progress));
+                let signals = behaviours.signals(&level, &ticks);
+                let conducts = signals.is_redstone_conductor(level.block_state(origin), origin);
+                writeln!(result, "conductor {conducts}").unwrap();
+            }
+            "piston_event" => {
+                behaviours.client_block_event(
+                    &mut level,
+                    &mut ticks,
+                    origin,
+                    case["event"].as_i64().unwrap() as i32,
+                    case["dir"].as_i64().unwrap() as i32,
+                );
+            }
             "shape" => {
                 let dir = Direction::ALL[case["dir"].as_u64().unwrap() as usize];
                 let neighbour = BlockStateId(case["neighbor"].as_i64().unwrap() as u32);
@@ -315,7 +382,11 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let snap = op.get("snap").and_then(|v| v.as_bool()).unwrap_or(false);
                             for _ in 0..op["n"].as_i64().unwrap() {
                                 level.time += 1;
+                                // The due ticks run inside the level tick's
+                                // `handlingTick` (ServerLevel.java:360, :412).
+                                ticks.begin_handling_tick();
                                 behaviours.tick_scheduled(&mut level, &mut ticks);
+                                ticks.end_handling_tick();
                                 if snap {
                                     let _ = writeln!(result, "tick {}", level.time);
                                     summary(&level, &before, &mut result);
@@ -335,7 +406,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             for z in -3..=3 {
                 let chunk = ChunkPos::new(x, z);
                 if let Some(c) = ticks.blocks.chunk(chunk) {
-                    for t in c.queued() {
+                    for t in c.queued().iter() {
                         let block = horizon_world::level::BlockId(t.kind.0 as u16);
                         rows.push(format!(
                             "bt {} {} {} {}",
@@ -347,9 +418,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if let Some(c) = ticks.fluids.chunk(chunk) {
-                    for t in c.queued() {
-                        let name = ["empty", "flowing_water", "water", "flowing_lava", "lava"]
-                            [t.kind.0 as usize];
+                    for t in c.queued().iter() {
+                        // 26.4's fluid registry: flowing levels tick as their fluid.
+                        let name = ["empty", "water", "water", "lava", "lava"][t.kind.0 as usize];
                         rows.push(format!(
                             "ft {} minecraft:{} {} {}",
                             p(t.pos),
@@ -368,21 +439,28 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for event in &level.events {
             match event {
-                LevelEvent::LevelEvent { id, pos, data } => {
+                LevelEvent::LevelEvent { id, pos, data, .. } => {
                     let _ = writeln!(result, "L {} {} {}", id, p(*pos), data);
                 }
                 LevelEvent::Sound { pos, sound, .. } => {
                     let _ = writeln!(result, "S {} {}", p(*pos), sound);
                 }
                 LevelEvent::DropResources { state, .. } => {
-                    let name = behaviours.table.name(*state);
-                    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-                    // `Blocks.wallVariant` reuses the standing block's loot table.
-                    let short = short.replacen("_wall_", "_", 1);
-                    let short = short.strip_prefix("wall_").unwrap_or(&short);
-                    let short = short.replacen("wall_", "", 1);
-                    let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    // `BlockBehaviour.getDrops` returns an empty list before
+                    // asking the loot-table registry when `drops` is empty
+                    // (`noLootTable()`): no `D` line matches vanilla.
+                    if !behaviours.data(*state).no_loot {
+                        let name = behaviours.table.name(*state);
+                        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                        // `Blocks.wallVariant` reuses the standing block's loot table.
+                        let short = short.replacen("_wall_", "_", 1);
+                        let short = short.strip_prefix("wall_").unwrap_or(&short);
+                        let short = short.replacen("wall_", "", 1);
+                        let _ = writeln!(result, "D minecraft:blocks/{short}");
+                    }
                 }
+                // Block updates place no templates.
+                LevelEvent::ContainerLootTable { .. } => {}
                 LevelEvent::FallingBlock { .. } => {
                     let _ = writeln!(result, "E minecraft:falling_block");
                 }
@@ -399,7 +477,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Dispensing from the fixture's empty block entities, as the
                 // client does: the fail event, plus `block_activate` for a
-                // dispenser; a crafter without a recipe only fails.
+                // dispenser or dropper (26.4 emits it for both on an empty
+                // dispense); a crafter without a recipe only fails.
                 LevelEvent::BlockEvent {
                     kind: "dispense",
                     pos,
@@ -408,7 +487,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "minecraft:crafter" => {
                         let _ = writeln!(result, "L 1050 {} 0", p(*pos));
                     }
-                    "minecraft:dispenser" => {
+                    "minecraft:dispenser" | "minecraft:dropper" => {
                         let _ = writeln!(result, "L 1001 {} 0", p(*pos));
                         let _ = writeln!(result, "G {} minecraft:block_activate", p(*pos));
                     }
@@ -432,7 +511,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // `BrushableBlockEntity.checkReset` has nothing to reset. A
                 // fresh structure block has no structure name, so its trigger
                 // neither saves nor loads. A test block's trigger and reset
-                // live on its block entity: `game/test_blocks.rs` runs them.
+                // live on its block entity: `game/administration/test_blocks.rs` runs them.
                 // `Block.pushEntitiesUp` lifts only the entities in the new
                 // block's box, and these cases have none: nothing moves.
                 LevelEvent::BlockEvent {
@@ -455,6 +534,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LevelEvent::Player { .. } => {
                     let _ = writeln!(result, "X player");
                 }
+                // `Level.sendParticles`: the fixture draws no particles.
+                LevelEvent::TrailParticle { .. } => {}
             }
         }
         for e in &ticks.block_events {

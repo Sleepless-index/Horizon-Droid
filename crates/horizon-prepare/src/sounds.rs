@@ -257,7 +257,7 @@ impl Assets {
         log: Log,
     ) -> Result<Self, String> {
         let lock = Lock::read(root)?;
-        let files = artifacts::game_files(minecraft, &lock.version).with(inputs);
+        let files = artifacts::game_files(minecraft, &lock.version).with(inputs, &lock.version);
         let manifest = artifacts::import_manifest(&lock, &files)?;
         let target = crate::resources_dir(root, &lock.version, output);
         let (store, index, bytes) = launcher_assets(
@@ -315,6 +315,30 @@ impl Assets {
     ) -> Result<PathBuf, String> {
         copy_indexed(self, wanted_asset, label, required, log)
     }
+}
+
+/// The asset store and an index's objects for an assembly, which has no preparation lock or
+/// version manifest: `horizon-prepare assemble` reads the player's index bytes directly.
+/// Each object copied is still checked against its SHA-1.
+pub(crate) fn assets_from_index(
+    store: &Path,
+    target: &Path,
+    index: &[u8],
+) -> Result<Assets, String> {
+    let text = std::str::from_utf8(index).map_err(|e| e.to_string())?;
+    let objects = crate::pyjson::loads(text)?;
+    let objects = objects
+        .get("objects")
+        .and_then(Value::as_object)
+        .ok_or("the asset index has no objects")?
+        .to_vec();
+    fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(Assets {
+        store: store.to_path_buf(),
+        target: target.to_path_buf(),
+        objects,
+        verified: HashSet::new(),
+    })
 }
 
 fn copy_indexed(

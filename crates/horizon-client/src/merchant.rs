@@ -9,8 +9,10 @@ use crate::{
 };
 use horizon_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash};
 use horizon_world::loot::PackOverlay;
+mod offer;
+pub use offer::{ItemCost, MerchantOffer};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 /// `VillagerData.NEXT_LEVEL_XP_THRESHOLDS`.
 pub const LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
@@ -31,23 +33,6 @@ pub fn max_xp(level: i32) -> i32 {
         0
     }
 }
-/// The professions with trades, as in `VillagerProfession`.
-pub const PROFESSIONS: &[&str] = &[
-    "armorer",
-    "butcher",
-    "cartographer",
-    "cleric",
-    "farmer",
-    "fisherman",
-    "fletcher",
-    "leatherworker",
-    "librarian",
-    "mason",
-    "shepherd",
-    "toolsmith",
-    "weaponsmith",
-];
-
 /// A villager's or wandering trader's trading state (`AbstractVillager.offers`
 /// and `Villager.villagerXp`); `None` on the mob until its offers are first asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,10 +53,25 @@ impl Trader {
             o.update_demand();
         }
     }
+    /// `Villager.shouldRestock`'s new-day test, before `lastRestockCheckDay`
+    /// is stamped.
+    pub fn restock_is_new_day(&self, game_time: i64, day: i64) -> bool {
+        game_time > self.last_restock + 12000 || (self.check_day > 0 && day > self.check_day)
+    }
+    /// `Villager.allowedToRestock`.
+    pub fn allowed_to_restock(&self, game_time: i64) -> bool {
+        self.restocks_today == 0 || self.restocks_today < 2 && game_time > self.last_restock + 2400
+    }
+    /// Whether `shouldRestock` asks for the offers (`getOffers`, rolling a
+    /// not-yet-made list): catch-up demand on a new day, or `needsToRestock`
+    /// when restocking is allowed. When neither holds it returns without
+    /// asking, so a never-traded villager's offers stay unrolled.
+    pub fn restock_rolls_offers(&self, game_time: i64, day: i64) -> bool {
+        self.restock_is_new_day(game_time, day) || self.allowed_to_restock(game_time)
+    }
     /// `Villager.shouldRestock`.
     pub fn should_restock(&mut self, game_time: i64, day: i64) -> bool {
-        let mut new_day = game_time > self.last_restock + 12000;
-        new_day |= self.check_day > 0 && day > self.check_day;
+        let new_day = self.restock_is_new_day(game_time, day);
         self.check_day = day;
         if new_day {
             self.last_restock = game_time;
@@ -87,9 +87,7 @@ impl Trader {
             }
             self.restocks_today = 0;
         }
-        let allowed = self.restocks_today == 0
-            || self.restocks_today < 2 && game_time > self.last_restock + 2400;
-        allowed && self.offers.iter().any(|o| o.uses > 0)
+        self.allowed_to_restock(game_time) && self.offers.iter().any(|o| o.uses > 0)
     }
     /// `Villager.restock`.
     pub fn restock(&mut self, game_time: i64) {
@@ -117,102 +115,6 @@ pub fn update_special_prices(offers: &mut [MerchantOffer], reputation: i32, hero
                 (hero_modifier * f64::from(offer.base_cost_a.stack.count)).floor() as i32;
             offer.special_price_diff -= reduction.max(1);
         }
-    }
-}
-/// An `ItemCost`: item and count (component predicates are not used by the
-/// 26.3 trade data except for one exact match, kept as the stack's data).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ItemCost {
-    pub stack: ItemStack,
-}
-impl ItemCost {
-    pub fn test(&self, s: &ItemStack) -> bool {
-        s.item == self.stack.item && (self.stack.extra.is_none() || s.data() == self.stack.data())
-    }
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct MerchantOffer {
-    pub base_cost_a: ItemCost,
-    pub cost_b: Option<ItemCost>,
-    pub result: ItemStack,
-    pub uses: i32,
-    pub max_uses: i32,
-    pub reward_exp: bool,
-    pub special_price_diff: i32,
-    pub demand: i32,
-    pub price_multiplier: f32,
-    pub xp: i32,
-}
-impl MerchantOffer {
-    fn max_stack(items: &Items, s: &ItemStack) -> u32 {
-        items.get(&s.item).map_or(64, |i| i.max_stack)
-    }
-    /// `getModifiedCostCount` for cost A.
-    pub fn cost_a_count(&self, items: &Items) -> u32 {
-        let base = self.base_cost_a.stack.count as i32;
-        // Mth.floor(basePrice * demand * priceMultiplier): an int product, then the float.
-        let demand_diff =
-            ((base.wrapping_mul(self.demand) as f32 * self.price_multiplier).floor() as i32).max(0);
-        (base + demand_diff + self.special_price_diff)
-            .clamp(1, Self::max_stack(items, &self.base_cost_a.stack) as i32) as u32
-    }
-    pub fn cost_a(&self, items: &Items) -> ItemStack {
-        ItemStack {
-            count: self.cost_a_count(items),
-            ..self.base_cost_a.stack.clone()
-        }
-    }
-    pub fn cost_b(&self) -> Option<ItemStack> {
-        self.cost_b.as_ref().map(|c| c.stack.clone())
-    }
-    pub fn out_of_stock(&self) -> bool {
-        self.uses >= self.max_uses
-    }
-    /// `MerchantOffer.updateDemand` (on restock).
-    pub fn update_demand(&mut self) {
-        self.demand = self.demand + self.uses - (self.max_uses - self.uses);
-    }
-    /// `satisfiedBy(buyA, buyB)`.
-    pub fn satisfied_by(
-        &self,
-        items: &Items,
-        a: Option<&ItemStack>,
-        b: Option<&ItemStack>,
-    ) -> bool {
-        let Some(a) = a else { return false };
-        if !self.base_cost_a.test(a) || a.count < self.cost_a_count(items) {
-            return false;
-        }
-        match (&self.cost_b, b) {
-            (None, b) => b.is_none(),
-            (Some(c), Some(b)) => c.test(b) && b.count >= c.stack.count,
-            (Some(_), None) => false,
-        }
-    }
-    /// `MerchantOffer.take`: consume the payment; false when not satisfied.
-    pub fn take(
-        &self,
-        items: &Items,
-        a: &mut Option<ItemStack>,
-        b: &mut Option<ItemStack>,
-    ) -> bool {
-        if !self.satisfied_by(items, a.as_ref(), b.as_ref()) {
-            return false;
-        }
-        let n = self.cost_a_count(items);
-        if let Some(s) = a.as_mut() {
-            s.count -= n;
-            if s.count == 0 {
-                *a = None;
-            }
-        }
-        if let (Some(c), Some(s)) = (&self.cost_b, b.as_mut()) {
-            s.count -= c.stack.count;
-            if s.count == 0 {
-                *b = None;
-            }
-        }
-        true
     }
 }
 /// `MerchantOffers.getRecipeFor`: a hint past the first offer names the only
@@ -273,15 +175,19 @@ pub enum Event {
     Orb(i32),
     /// The villager reached this level (regeneration for 200 ticks).
     LevelUp(i32),
+    /// A level-up recomputed the trading player's special prices.
+    OffersRefreshed,
     /// `notifyTradeUpdated`: the merchant says yes (a result) or no, at
     /// this pitch.
     TradeUpdated(bool, f32),
     /// `MerchantMenu.playTradeSound` (a shift-clicked trade).
     TradeSound,
-    /// A trade of this offer was made (`notifyTrade`).
-    Traded(usize),
+    /// A trade of this offer was made (`notifyTrade`), with the offer as
+    /// it was right after that trade's use (before a level-up's prices).
+    Traded(usize, Box<MerchantOffer>),
 }
 /// What the world lends a trading session for offers made while it is open.
+#[derive(Clone, Copy)]
 pub struct TradeEnv<'a> {
     pub trades: &'a Trades,
     pub enchantments: &'a Enchantments,
@@ -298,6 +204,9 @@ pub struct Session {
     pub level: i32,
     /// A villager (progress bar, restocks, level-ups), not a wandering trader.
     pub villager: bool,
+    /// `Merchant.isClientSide`: a server's merchant on its client
+    /// (`ClientSideMerchant`), which only predicts a trade's use and xp.
+    pub client_side: bool,
     /// `minecraft:` ids of the profession and villager type.
     pub profession: String,
     pub variant: String,
@@ -315,6 +224,8 @@ pub struct Session {
     pub future_xp: i32,
     /// `Mob.ambientSoundTime`.
     pub ambient_sound_time: i32,
+    /// `Mob.getAmbientSoundInterval`.
+    pub ambient_sound_interval: i32,
     /// `Villager.lastTradedPlayer` is set: the TRADE reputation event is due.
     pub last_traded: bool,
     pub events: Vec<Event>,
@@ -326,6 +237,7 @@ impl Session {
             xp: 0,
             level: 1,
             villager,
+            client_side: false,
             profession: String::new(),
             variant: "minecraft:plains".into(),
             random: horizon_core::random::LegacyRandom::new(0),
@@ -337,9 +249,15 @@ impl Session {
             active: None,
             future_xp: 0,
             ambient_sound_time: 0,
+            ambient_sound_interval: 80,
             last_traded: false,
             events: Vec::new(),
         }
+    }
+    /// Copy the trading mob's ambient sound clock and interval into this session.
+    pub fn take_mob_clock(&mut self, mob: &crate::mobs::Mob) {
+        self.ambient_sound_time = mob.ambient_timer;
+        self.ambient_sound_interval = mob.ambient_interval();
     }
     /// `Merchant.showProgressBar` / `canRestock`.
     pub fn show_progress(&self) -> bool {
@@ -348,8 +266,8 @@ impl Session {
     /// The trade sets whose sequences a villager of `profession` at `level`
     /// may draw while trading: those of the levels above it.
     pub fn sequences_needed(trades: &Trades, profession: &str, level: i32) -> Vec<String> {
-        (level + 1..=5)
-            .filter_map(|l| trades.sequence(&Trades::set_for(profession, l)))
+        (level.saturating_add(1)..=5)
+            .filter_map(|l| trades.sequence(&trades.set_for(profession, l)))
             .collect()
     }
     /// `Villager.updateSpecialPrices` for the trading player.
@@ -371,9 +289,16 @@ impl Session {
             return false;
         };
         offer.uses += 1;
+        if self.client_side {
+            // `ClientSideMerchant.notifyTrade`, then `MerchantResultSlot.onTake`'s
+            // `overrideXp`: the server rewards the trade and says so.
+            self.xp += offer.xp;
+            return false;
+        }
         let offer = offer.clone();
-        self.ambient_sound_time = -80;
-        self.events.push(Event::Traded(index));
+        self.ambient_sound_time = self.ambient_sound_interval.wrapping_neg();
+        self.events
+            .push(Event::Traded(index, Box::new(offer.clone())));
         let mut prices = false;
         if self.villager {
             let mut pop = 3 + self.random.next_int_bound(4).unwrap_or(0);
@@ -382,11 +307,12 @@ impl Session {
             if can_level_up(self.level) && self.xp >= max_xp(self.level) {
                 self.level += 1;
                 if let Some(env) = env {
-                    let set = Trades::set_for(&self.profession, self.level);
+                    let set = env.trades.set_for(&self.profession, self.level);
                     if env.trades.sets.contains_key(&set) {
                         let more = self.offers_from_set(env, items, &set);
                         self.offers.extend(more);
                         self.update_special_prices();
+                        self.events.push(Event::OffersRefreshed);
                         prices = true;
                     }
                 }
@@ -425,10 +351,11 @@ impl Session {
         self.sequences.insert(sequence, random);
         out
     }
-    /// `AbstractVillager.notifyTradeUpdated`.
+    /// `AbstractVillager.notifyTradeUpdated` (`ClientSideMerchant`'s says nothing).
     pub fn notify_trade_updated(&mut self, has_result: bool) {
-        if self.ambient_sound_time > -80 + 20 {
-            self.ambient_sound_time = -80;
+        let reset = self.ambient_sound_interval.wrapping_neg();
+        if !self.client_side && self.ambient_sound_time > reset.wrapping_add(20) {
+            self.ambient_sound_time = reset;
             let pitch = self.voice_pitch();
             self.events.push(Event::TradeUpdated(has_result, pitch));
         }
@@ -440,7 +367,9 @@ impl Session {
 }
 
 /// The trade registries.
+#[derive(Clone)]
 pub struct Trades {
+    pub professions: std::sync::Arc<crate::mobs::villager::ResolvedProfessions>,
     pub trades: HashMap<String, Value>,
     /// villager_trade tags, ordered.
     pub tags: HashMap<String, Vec<String>>,
@@ -448,26 +377,15 @@ pub struct Trades {
     /// potion tags, ordered (`set_random_potion` options).
     pub potion_tags: HashMap<String, Vec<String>>,
 }
-fn walk(dir: &Path, base: &Path, out: &mut HashMap<String, Value>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+/// The `.json` files under `dir` as `minecraft:<path>` ids, through `json_folder` (from the
+/// prepared data file when there is one); a file that doesn't parse is left out.
+fn walk(dir: &Path, out: &mut HashMap<String, Value>) {
+    let Ok(folder) = horizon_world::json_folder::read(dir) else {
         return;
     };
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, base, out);
-        } else if p.extension().is_some_and(|x| x == "json")
-            && let Ok(rel) = p.strip_prefix(base)
-            && let Ok(bytes) = fs::read(&p)
-            && let Ok(v) = serde_json::from_slice(&bytes)
-        {
-            out.insert(
-                format!(
-                    "minecraft:{}",
-                    rel.with_extension("").to_string_lossy().replace('\\', "/")
-                ),
-                v,
-            );
+    for file in &folder.files {
+        if let Ok(value) = serde_json::from_slice(file.bytes().unwrap_or_default()) {
+            out.insert(format!("minecraft:{}", file.name), value);
         }
     }
 }
@@ -477,24 +395,12 @@ impl Trades {
     /// (`SimpleJsonResourceReloadListener`, `TagLoader`).
     pub fn load(root: &Path, overlay: &horizon_world::loot::PackOverlay) -> Self {
         let data = root.join("data/minecraft");
-        let (mut trades, mut raw_tags, mut sets) = (HashMap::new(), HashMap::new(), HashMap::new());
-        walk(
-            &data.join("villager_trade"),
-            &data.join("villager_trade"),
-            &mut trades,
-        );
-        walk(
-            &data.join("tags/villager_trade"),
-            &data.join("tags/villager_trade"),
-            &mut raw_tags,
-        );
-        walk(&data.join("trade_set"), &data.join("trade_set"), &mut sets);
-        let mut raw_potions = HashMap::new();
-        walk(
-            &data.join("tags/potion"),
-            &data.join("tags/potion"),
-            &mut raw_potions,
-        );
+        let (mut trades, mut sets) = (HashMap::new(), HashMap::new());
+        walk(&data.join("villager_trade"), &mut trades);
+        walk(&data.join("trade_set"), &mut sets);
+        // A pack's filter hides the game's own files (`FallbackResourceManager`).
+        trades.retain(|id, _| !overlay.hides_id("villager_trade", id));
+        sets.retain(|id, _| !overlay.hides_id("trade_set", id));
         // The packs' trade files: a trade or set's top pack file replaces
         // the game's own (`SimpleJsonResourceReloadListener` sees one
         // resource per id), a tag's entries join in pack order with a
@@ -509,77 +415,25 @@ impl Trades {
                 sets.insert(id.to_owned(), v);
             }
         }
-        let values = |v: Value| -> Vec<String> {
-            v["values"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.as_str().map(str::to_owned))
-                .collect()
-        };
-        let mut raw_potions: HashMap<String, Vec<String>> = raw_potions
-            .into_iter()
-            .map(|(k, v)| (k, values(v)))
-            .collect();
-        let mut raw: HashMap<String, Vec<String>> = raw_tags
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    v["values"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| e.as_str().map(str::to_owned))
-                        .collect(),
-                )
+        let tags =
+            horizon_world::tag_layers::load_with_overlay(root, "villager_trade", overlay, |id| {
+                trades.contains_key(id)
             })
-            .collect();
-        for (registry, raw) in [("villager_trade", &mut raw), ("potion", &mut raw_potions)] {
-            for (id, files) in overlay.tag_kind(registry) {
-                let slot = raw.entry(id).or_default();
-                for bytes in files {
-                    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
-                        continue;
-                    };
-                    if v["replace"].as_bool() == Some(true) {
-                        slot.clear();
-                    }
-                    if let Some(vs) = v["values"].as_array() {
-                        slot.extend(vs.iter().filter_map(|e| e.as_str().map(str::to_owned)));
-                    }
-                }
-            }
-        }
-        fn expand(
-            name: &str,
-            raw: &HashMap<String, Vec<String>>,
-            out: &mut Vec<String>,
-            depth: u32,
-        ) {
-            for v in raw.get(name).into_iter().flatten() {
-                match v.strip_prefix('#') {
-                    Some(t) if depth < 16 => expand(t, raw, out, depth + 1),
-                    Some(_) => {}
-                    None if !out.contains(v) => out.push(v.clone()),
-                    None => {}
-                }
-            }
-        }
-        let expand_all = |raw: &HashMap<String, Vec<String>>| {
-            raw.keys()
-                .map(|k| {
-                    let mut v = Vec::new();
-                    expand(k, raw, &mut v, 0);
-                    (k.clone(), v)
-                })
-                .collect()
-        };
+            .unwrap_or_else(|e| {
+                log::warn!("villager trade tags: {e}");
+                HashMap::new()
+            });
+        let potion_tags =
+            crate::items::load_tag_lists(root, "potion", overlay).unwrap_or_else(|e| {
+                log::warn!("potion tags: {e}");
+                HashMap::new()
+            });
         Self {
             trades,
-            tags: expand_all(&raw),
+            tags,
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             sets,
-            potion_tags: expand_all(&raw_potions),
+            potion_tags,
         }
     }
     /// The random sequence of a trade set (`TradeSet.randomSequence`).
@@ -597,11 +451,11 @@ impl Trades {
         v
     }
     /// `VillagerProfession.getTrades(level)`.
-    pub fn set_for(profession: &str, level: i32) -> String {
-        format!(
-            "minecraft:{}/level_{level}",
-            profession.trim_start_matches("minecraft:")
-        )
+    pub fn set_for(&self, profession: &str, level: i32) -> String {
+        self.professions
+            .trade_key(profession, level)
+            .unwrap_or("")
+            .to_owned()
     }
     fn trade_list(&self, spec: &Value) -> Vec<String> {
         match spec {
@@ -666,6 +520,8 @@ pub struct TradeContext<'a> {
 /// `ExplorationMapFunction`: `ServerLevel.findNearestMapStructure` and the
 /// map it makes, for the world the merchant is in.
 pub trait MapMaker {
+    /// Stage maps and id reservations with a menu edit.
+    fn with_staged(&self, edit: &mut dyn FnMut(&dyn MapMaker) -> bool) -> bool;
     /// The map for the nearest structure in `destination` (a structure tag)
     /// within `radius` chunks of `origin`, or the stack unchanged when none is
     /// found.
@@ -734,13 +590,23 @@ fn instantaneous(effect: &str) -> bool {
         "minecraft:saturation" | "minecraft:instant_health" | "minecraft:instant_damage"
     )
 }
-fn cost(items: &Items, v: &Value, additional: i32) -> ItemCost {
+fn cost<R: RandomSource>(items: &Items, v: &Value, additional: i32, random: &mut R) -> ItemCost {
     let id = v["id"].as_str().unwrap_or("minecraft:air");
     let max = items.get(id).map_or(64, |i| i.max_stack) as i32;
-    let count = (v["count"].as_i64().unwrap_or(1) as i32 + additional).clamp(0, max);
+    // TradeCost.toItemCost evaluates the provider before adding the modifier's
+    // price, including its random draws, then clamps to the item's stack size.
+    let count = v.get("count").map_or(1, |v| int_provider(v, random));
+    let count = count.wrapping_add(additional).clamp(0, max);
     let mut stack = ItemStack::new(id, count as u32);
-    if let Some(potion) = v["components"]["minecraft:potion_contents"]["potion"].as_str() {
-        stack = stack.with_potion(potion);
+    // `TradeCost.toItemCost` builds the payment stack from the trade's exact
+    // component predicate (`DataComponentExactPredicate.asPatch`): potion
+    // contents and stack limits both land on the cost, and the price clamp
+    // reads the stack's own limit.
+    if let Some(components) = v.get("components") {
+        let (damage, extra) =
+            crate::item_data::decode_components(Some(&crate::scoreboard::json_to_tag(components)));
+        stack.damage = damage;
+        stack.extra = extra;
     }
     ItemCost { stack }
 }
@@ -788,11 +654,13 @@ impl Trades {
         {
             additional *= 2;
         }
-        let a = cost(ctx.items, &t["wants"], additional);
+        let a = cost(ctx.items, &t["wants"], additional, random);
         if a.stack.count < 1 {
             return None;
         }
-        let b = t.get("additional_wants").map(|w| cost(ctx.items, w, 0));
+        let b = t
+            .get("additional_wants")
+            .map(|w| cost(ctx.items, w, 0, random));
         if b.as_ref().is_some_and(|b| b.stack.count < 1) {
             return None;
         }
@@ -839,10 +707,39 @@ impl Trades {
             }
         };
         match m["type"].as_str().or(m["function"].as_str()).unwrap_or("") {
+            "minecraft:set_enchantments" => {
+                // SetEnchantmentsFunction.run: transmute books with their
+                // count/components intact, then set (rather than upgrade) levels.
+                let mut out = if &*stack.item == "minecraft:book" {
+                    stack.transmute("minecraft:enchanted_book", stack.count)
+                } else {
+                    stack
+                };
+                let mut levels = out.crafting_enchantments().to_vec();
+                let add = m["add"].as_bool().unwrap_or(false);
+                for (id, provider) in m["enchantments"].as_object().into_iter().flatten() {
+                    let level = int_provider(provider, random);
+                    let previous = if add {
+                        levels
+                            .iter()
+                            .find(|(e, _)| &**e == id)
+                            .map_or(0, |(_, l)| *l as i32)
+                    } else {
+                        0
+                    };
+                    crate::item_data::set_level(
+                        &mut levels,
+                        id,
+                        previous.wrapping_add(level).clamp(0, 255) as u32,
+                    );
+                }
+                out.set_crafting_enchantments(levels);
+                Some((out, 0))
+            }
             "minecraft:enchant_with_levels" => {
                 let levels = int_provider(&m["levels"], random);
                 // EnchantmentHelper.enchantItem on the loot context's random.
-                let chosen = e.select(ctx.items, random, &stack.item, levels, &pool(&m["options"]));
+                let chosen = e.select(ctx.items, random, &stack, levels, &pool(&m["options"]));
                 let mut out = if &*stack.item == "minecraft:book" {
                     ItemStack::new("minecraft:enchanted_book", stack.count)
                 } else {
@@ -1016,6 +913,28 @@ mod tests {
         }
     }
 
+    /// A shift-click trades several times in one session: each `Traded`
+    /// event keeps the offer as it was right after its own trade, which is
+    /// what the mods hear (`TradeWithVillagerEvent` per `onTake`).
+    #[test]
+    fn each_trade_event_keeps_its_own_offer() {
+        let items = items();
+        let mut s = Session::new(vec![offer(4, None), offer(2, None)], false);
+        s.notify_trade(1, None, &items);
+        s.notify_trade(1, None, &items);
+        s.notify_trade(0, None, &items);
+        let seen: Vec<_> = s
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Traded(i, o) => Some((*i, o.uses, o.base_cost_a.stack.count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, [(1, 1, 2), (1, 2, 2), (0, 1, 4)]);
+        assert_eq!((s.offers[0].uses, s.offers[1].uses), (1, 2));
+    }
+
     #[test]
     fn demand_raises_prices() {
         let items = items();
@@ -1028,6 +947,85 @@ mod tests {
         assert_eq!(o.cost_a_count(&items), 13);
         o.special_price_diff = -20;
         assert_eq!(o.cost_a_count(&items), 1);
+    }
+
+    /// `MerchantOffer.getModifiedCostCount` clamps to the payment stack's own
+    /// `getMaxStackSize`, which a saved or networked offer can override.
+    #[test]
+    fn cost_clamps_to_the_payments_own_stack_limit() {
+        let items = items();
+        let mut o = offer(10, None);
+        // 10 + floor(10 * 20 * 0.2) = 50.
+        o.demand = 20;
+        assert_eq!(o.cost_a_count(&items), 50);
+        o.base_cost_a.stack.data_mut().set_other(
+            "minecraft:max_stack_size",
+            Some(horizon_core::nbt::Tag::Int(16)),
+        );
+        assert_eq!(o.cost_a_count(&items), 16);
+        // A removed limit is `getOrDefault(MAX_STACK_SIZE, 1)`: one, not the item's.
+        o.base_cost_a
+            .stack
+            .data_mut()
+            .set_other("minecraft:max_stack_size", None);
+        o.base_cost_a.stack.data_mut().set_other(
+            "!minecraft:max_stack_size",
+            Some(horizon_core::nbt::Tag::compound(Vec::<(
+                &str,
+                horizon_core::nbt::Tag,
+            )>::new())),
+        );
+        assert_eq!(o.cost_a_count(&items), 1);
+    }
+
+    /// `TradeCost.toItemCost` builds the payment with the trade's exact
+    /// component predicate (`DataComponentExactPredicate.asPatch`), so the
+    /// payment must match it and the price clamp reads its stack limit.
+    #[test]
+    fn trade_costs_keep_their_exact_components() {
+        let items = items();
+        let mut random = sequence_random(1, "cost");
+        let t = json!({
+            "id": "minecraft:emerald",
+            "count": 4,
+            "components": {"minecraft:max_stack_size": 16}
+        });
+        let c = cost(&items, &t, 0, &mut random);
+        assert_eq!(c.stack.count, 4);
+        assert_eq!(
+            c.stack
+                .data()
+                .and_then(|d| d.other("minecraft:max_stack_size")),
+            Some(&horizon_core::nbt::Tag::Int(16))
+        );
+        let mut priced = offer(4, None);
+        priced.base_cost_a = c;
+        priced.demand = 20;
+        assert_eq!(priced.cost_a_count(&items), 16);
+        let plain = ItemStack::new("minecraft:emerald", 16);
+        assert!(!priced.base_cost_a.test(&plain));
+        let mut matching = plain.clone();
+        matching.data_mut().set_other(
+            "minecraft:max_stack_size",
+            Some(horizon_core::nbt::Tag::Int(16)),
+        );
+        assert!(priced.base_cost_a.test(&matching));
+        assert_eq!(
+            priced
+                .cost_a(&items)
+                .data()
+                .and_then(|d| d.other("minecraft:max_stack_size")),
+            Some(&horizon_core::nbt::Tag::Int(16))
+        );
+        // The one exact component vanilla's own trade data uses stays modelled.
+        let potion = json!({
+            "id": "minecraft:potion",
+            "components": {"minecraft:potion_contents": {"potion": "minecraft:swiftness"}}
+        });
+        assert_eq!(
+            cost(&items, &potion, 0, &mut random).stack.potion(),
+            Some("minecraft:swiftness")
+        );
     }
 
     #[test]
@@ -1140,6 +1138,67 @@ mod tests {
         assert_eq!(offers[0].special_price_diff, 0);
     }
     #[test]
+    fn trade_and_potion_tags_bind_the_world_stack_in_offer_order() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("command-registries.json"),
+            r#"{"by_registry":{"minecraft:potion":{"ids":["water","awkward","mundane"]}}}"#,
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        for (registry, first, second, third) in [
+            ("villager_trade", "test:a", "test:b", "test:c"),
+            (
+                "potion",
+                "minecraft:water",
+                "minecraft:awkward",
+                "minecraft:mundane",
+            ),
+        ] {
+            let folder = root.path().join(format!("data/minecraft/tags/{registry}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("offers.json"), r##"{"values":["#broken"]}"##).unwrap();
+            let mut add = |name, layers: Vec<Value>| {
+                files.push((
+                    format!("tags/minecraft:{registry}/{name}"),
+                    layers
+                        .into_iter()
+                        .map(|v| v.to_string().into_bytes())
+                        .collect(),
+                ));
+            };
+            add(
+                "offers",
+                vec![
+                    json!({"replace":true, "values":[first, "#nested", second]}),
+                    json!({"values":[third], "remove":[first]}),
+                    json!({"values":[first]}),
+                ],
+            );
+            add(
+                "nested",
+                vec![json!({"values":[{"id":second, "required":false},
+                {"id":"test:missing","required":false}, {"id":"#gone","required":false}]})],
+            );
+            add("invalid", vec![json!({"values":[first, "test:missing"]})]);
+        }
+        for id in ["test:a", "test:b", "test:c"] {
+            files.push((format!("villager_trade/{id}"), vec![b"{}".to_vec()]));
+        }
+        let trades = Trades::load(root.path(), &PackOverlay::new(&files));
+        assert_eq!(
+            trades.tags["minecraft:offers"],
+            ["test:b", "test:c", "test:a"]
+        );
+        assert_eq!(
+            trades.potion_tags["minecraft:offers"],
+            ["minecraft:awkward", "minecraft:mundane", "minecraft:water"]
+        );
+        assert!(!trades.tags.contains_key("minecraft:invalid"));
+        assert!(!trades.potion_tags.contains_key("minecraft:invalid"));
+    }
+
+    #[test]
     fn offers_follow_the_trade_data() {
         let items = items();
         let e = crate::enchant::tests::sample();
@@ -1164,6 +1223,7 @@ mod tests {
         let t = Trades {
             trades,
             tags,
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             sets,
             potion_tags: HashMap::new(),
         };
@@ -1183,5 +1243,155 @@ mod tests {
                 .iter()
                 .all(|o| o.max_uses == 12 && (o.price_multiplier - 0.2).abs() < 1e-6)
         );
+    }
+
+    #[test]
+    fn renamed_water_bottle_pays_but_changed_potion_contents_do_not() {
+        let items = items();
+        let mut o = offer(1, None);
+        o.base_cost_a.stack = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
+        let mut bottle = ItemStack::new("minecraft:potion", 2).with_potion("minecraft:water");
+        bottle
+            .data_mut()
+            .set_loot_name("minecraft:custom_name", &json!("Bottle"));
+        let mut payment = Some(bottle.clone());
+        assert!(o.take(&items, &mut payment, &mut None));
+        assert_eq!(payment.unwrap().count, 1);
+        assert!(
+            !o.base_cost_a
+                .test(&bottle.clone().with_potion("minecraft:awkward"))
+        );
+        bottle
+            .data_mut()
+            .potion_extra
+            .push(("custom_color".into(), horizon_core::nbt::Tag::Int(123)));
+        assert!(!o.base_cost_a.test(&bottle));
+    }
+
+    #[test]
+    fn generated_books_set_and_add_levels_and_evaluate_both_cost_providers() {
+        let items = items();
+        let e = crate::enchant::tests::sample();
+        let t = Trades {
+            trades: HashMap::new(),
+            tags: HashMap::new(),
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
+            sets: HashMap::new(),
+            potion_tags: HashMap::new(),
+        };
+        let ctx = TradeContext {
+            items: &items,
+            enchantments: &e,
+            variant: "minecraft:plains",
+            origin: [0.0; 3],
+            maps: None,
+        };
+        let trade = json!({"gives":{"id":"minecraft:book", "count":2}, "wants":{"id":"minecraft:emerald", "count":{"type":"minecraft:constant", "value":7}}, "additional_wants":{"id":"minecraft:book", "count":{"type":"minecraft:constant", "value":2}}, "given_item_modifier":[{"function":"minecraft:set_enchantments", "enchantments":{"minecraft:sharpness":3}}, {"function":"minecraft:set_enchantments", "enchantments":{"minecraft:sharpness":2}, "add":true}]});
+        let o = t
+            .offer_from(&ctx, &trade, &mut sequence_random(1, "x"))
+            .unwrap();
+        assert_eq!(
+            (&*o.result.item, o.result.count),
+            ("minecraft:enchanted_book", 2)
+        );
+        assert_eq!(
+            o.result.stored_enchantments(),
+            &[(Arc::from("minecraft:sharpness"), 5)]
+        );
+        assert_eq!(o.base_cost_a.stack.count, 7);
+        assert_eq!(o.cost_b.unwrap().stack.count, 2);
+    }
+
+    #[test]
+    fn a_trade_resets_the_mobs_ambient_clock_to_its_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("entity-types.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "bird:trader": {
+                    "template": "minecraft:villager",
+                    "sounds": {"ambient_interval": 200}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let attributes =
+            horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [],
+                "entities": {},
+            }))
+            .unwrap();
+        let types = crate::mobs::MobTypes::load_for_server(dir.path(), &attributes).unwrap();
+        let mob = crate::mobs::Mob::new(
+            1,
+            Arc::new(types.types["bird:trader"].clone()),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        );
+        let mut session = Session::new(vec![offer(1, None)], true);
+        session.take_mob_clock(&mob);
+        assert_eq!(session.ambient_sound_interval, 200);
+        let items = crate::enchant::tests::sample_items();
+        session.notify_trade(0, None, &items);
+        assert_eq!(session.ambient_sound_time, -200);
+
+        session.events.clear();
+        session.ambient_sound_time = -180;
+        session.notify_trade_updated(true);
+        assert!(session.events.is_empty());
+
+        session.ambient_sound_time = -179;
+        session.notify_trade_updated(true);
+        assert_eq!(session.ambient_sound_time, -200);
+        assert!(matches!(
+            session.events.as_slice(),
+            [Event::TradeUpdated(true, _)]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod enchant_select_tests {
+    use super::*;
+    use horizon_core::random::{LegacyRandom, RandomSource};
+    use serde_json::json;
+
+    #[test]
+    fn trade_removed_enchantable_preserves_random() {
+        let items = crate::enchant::tests::sample_items();
+        let e = crate::enchant::tests::sample();
+        let trades = Trades {
+            trades: HashMap::new(),
+            tags: HashMap::new(),
+            sets: HashMap::new(),
+            professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
+            potion_tags: HashMap::new(),
+        };
+        let ctx = TradeContext {
+            items: &items,
+            enchantments: &e,
+            variant: "minecraft:plains",
+            origin: [0.0; 3],
+            maps: None,
+        };
+        let mut random = LegacyRandom::new(11);
+        let mut expected = random.clone();
+        let mut stack = ItemStack::new("minecraft:diamond_sword", 1);
+        stack.data_mut().set_other(
+            "!minecraft:enchantable",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
+        let (stack, _) = trades
+            .apply_modifier(
+                &ctx,
+                &json!({"function":"minecraft:enchant_with_levels","levels":30}),
+                stack,
+                &mut random,
+            )
+            .unwrap();
+        assert!(stack.enchantments().is_empty());
+        assert_eq!(random.next_long(), expected.next_long());
     }
 }

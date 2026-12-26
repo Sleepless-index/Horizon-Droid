@@ -5,19 +5,18 @@
 //! everywhere.
 pub mod check;
 pub mod inputs;
+pub mod kept;
 pub mod manifest;
 pub mod package;
 pub mod reference;
 pub mod stages;
 
 pub use check::{Problem, Report, check};
-pub use inputs::Frame;
+pub use inputs::{Frame, OptionalFrameFields};
 pub use manifest::{
-    API, Api, Blend, LightColor, MANIFEST, Manifest, Material, OptionKind, OptionPage, PackOption,
-    PackTexture, PageItem, SCHEMA, SpriteTag, Stage,
+    API, Blend, Coverage, Fog, Hand, Jitter, LightColor, MANIFEST, Manifest, Material, OptionKind,
+    OptionPage, PackOption, PackTexture, PageItem, Primaries, SCHEMA, SkyClouds, SpriteTag, Stage,
+    TextureSource,
 };
-pub use package::{
-    BUILTIN_SHADERS, EXTENSION, HORIZON_SHADER_STORE_LIBRARY, Pack, all_horizon_shader_packs,
-    build_builtin_hshader_bytes, builtin_shader_pack,
-};
-pub use stages::{Composed, StageKind, compose};
+pub use package::{Declared, EXTENSION, Pack};
+pub use stages::{Composed, StageKind, compose, compose_scene};

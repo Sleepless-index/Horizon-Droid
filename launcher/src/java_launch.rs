@@ -68,12 +68,17 @@ impl Launch<'_> {
 /// `host:port` as the game's arguments before 1.20 take it: `--server host --port port`
 /// (25565 when none is given; an IPv6 address keeps its own colons).
 fn host_and_port(address: &str) -> (&str, u16) {
+    // A bracketed IPv6 with no port keeps its brackets off the game arguments.
+    let bare = address
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(address);
     match address.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') || host.ends_with(']') => match port.parse() {
             Ok(port) => (host.trim_matches(['[', ']']), port),
-            Err(_) => (address, 25565),
+            Err(_) => (bare, 25565),
         },
-        _ => (address, 25565),
+        _ => (bare, 25565),
     }
 }
 
@@ -149,7 +154,7 @@ fn library_key(library: &Value) -> String {
 /// A version with what it `inheritsFrom` (a loader's profile on the game's version) merged in, as
 /// the official launcher reads it: the child's fields over the parent's, its libraries first (a
 /// parent's library it names again is left out), its arguments after the parent's, and the
-/// parent's client jar (`jar`).
+/// parent's client jar (`jar`) unless it names its own (Forge's copy of it).
 pub fn resolve(version: Value, minecraft: &Path) -> Result<Value, String> {
     resolve_from(version, minecraft, &mut Vec::new())
 }
@@ -169,8 +174,9 @@ fn resolve_from(version: Value, minecraft: &Path, seen: &mut Vec<String>) -> Res
         .join(mojang::relative(parent)?)
         .join(format!("{parent}.json"));
     let mut merged = resolve_from(read(&file)?, minecraft, seen)?;
-    let jar = merged["jar"]
+    let jar = version["jar"]
         .as_str()
+        .or(merged["jar"].as_str())
         .or(merged["id"].as_str())
         .unwrap_or(parent)
         .to_string();

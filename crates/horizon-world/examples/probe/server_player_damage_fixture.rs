@@ -7,7 +7,7 @@ use horizon_world::{
     combat_rules::ArmorWorld,
     damage_reduction::Bypass,
     food::FoodData,
-    living_damage::DamageStat,
+    living_damage::{DamageContainer, DamageStat},
     player_health::PlayerFloatIds,
     server_player_damage::{ServerDamageEnvironment, ServerPlayerDamage},
     synced_floats::{FloatValue, Observer, SyncedFloats},
@@ -90,6 +90,9 @@ impl ArmorWorld for Env<'_> {
     }
     fn modify_armor_effectiveness(&mut self, _: (), _: (), v: f32) -> io::Result<f32> {
         Ok(v)
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid armor clamp range")
     }
 }
 impl ServerDamageEnvironment for Env<'_> {
@@ -237,9 +240,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 calls: 0,
                 recorded,
             };
+            let damage = single(&op["damage"]);
             let result =
                 ServerPlayerDamage::new(&mut attributes, &mut data, &mut food, ids, &mut env)?
-                    .apply(single(&op["damage"]));
+                    .apply(&mut DamageContainer::new(damage), damage);
             writeln!(
                 env.out,
                 "result {}",

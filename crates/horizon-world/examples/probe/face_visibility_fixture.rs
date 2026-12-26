@@ -1,16 +1,21 @@
 use horizon_core::geometry::Direction;
-use horizon_world::{
-    block_render::{FaceVisibility, RenderDefinition, SkipRendering},
-    collision::CachedCollisionRegistry,
-    nbt::{self, Limits, Tag},
-    registry::{BlockRegistry, BlockStateId},
-};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
+};
+use {
+    horizon_core::{
+        nbt,
+        nbt::{Limits, Tag},
+    },
+    horizon_world::{
+        block_render::{FaceVisibility, RenderDefinition, SkipRendering},
+        collision::CachedCollisionRegistry,
+        registry::{BlockRegistry, BlockStateId},
+    },
 };
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = crate::args().nth(1).ok_or("private fixture directory")?;
@@ -32,6 +37,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             let skip = match v["rule"].as_str().ok_or("missing rule")? {
                 "never" => SkipRendering::Never,
                 "same_block" => SkipRendering::SameBlock,
+                "ice" => SkipRendering::Ice,
                 "bars" => SkipRendering::Bars,
                 "leaves" => SkipRendering::Leaves,
                 "liquid" => SkipRendering::Liquid,
@@ -44,6 +50,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                     skip,
                     can_occlude: v["can_occlude"].as_bool().ok_or("missing occlusion flag")?,
                     bars_tag: v["bars_tag"].as_bool().ok_or("missing bars tag")?,
+                    face_occluding_ice_tag: v["face_occluding_ice_tag"]
+                        .as_bool()
+                        .ok_or("missing ice tag")?,
                 },
             ))
         })

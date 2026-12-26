@@ -44,7 +44,7 @@ pub enum Source {
 }
 
 /// A pack as the screen shows it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PackInfo {
     pub id: String,
     pub title: Text,
@@ -58,6 +58,9 @@ pub struct PackInfo {
     pub required: bool,
     pub position: Position,
     pub fixed: bool,
+    /// Left out of both lists (a mod's `PackRegistration::hidden`): the selection model still
+    /// holds it, so a selected hidden pack stays selected and loads.
+    pub hidden: bool,
 }
 impl PackInfo {
     pub fn selectable(&self) -> Selectable {
@@ -98,13 +101,14 @@ impl PackInfo {
 /// sampled into its 32x32 square. None when it does not decode, where
 /// `loadPackIcon` falls back to `unknown_pack`.
 pub fn load_icon(png: &[u8]) -> Option<Arc<[u8]>> {
-    let (w, h, rgba) = match crate::hud::decode_bytes(png) {
-        Ok(decoded) => decoded,
-        Err(_) => {
-            let image = image::load_from_memory(png).ok()?.into_rgba8();
-            (image.width(), image.height(), image.into_raw())
-        }
-    };
+    scale_icon(crate::hud::decode_bytes(png).ok()?)
+}
+/// A project icon Modrinth served (PNG, WebP or JPEG,
+/// [`crate::hud::decode_image_bytes`]), scaled as [`load_icon`] scales a pack's.
+pub fn load_fetched_icon(bytes: &[u8]) -> Option<Arc<[u8]>> {
+    scale_icon(crate::hud::decode_image_bytes(bytes).ok()?)
+}
+fn scale_icon((w, h, rgba): (u32, u32, Vec<u8>)) -> Option<Arc<[u8]>> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -119,6 +123,40 @@ pub fn load_icon(png: &[u8]) -> Option<Arc<[u8]>> {
         }
     }
     Some(out.into())
+}
+/// Points the icon blits of `draws` at the atlas's pack icon slots and writes the `icons` they
+/// name into them, one slot per blit (vanilla registers a texture per icon). Icons past the last
+/// slot keep `unknown_pack`.
+pub fn bind_icon_slots(
+    icons: &HashMap<String, Arc<[u8]>>,
+    draws: &mut [Draw],
+    atlas: &HudAtlas,
+    patches: &mut Vec<Patch>,
+) {
+    let mut slots = 0..PACK_ICON_SLOTS;
+    for draw in draws {
+        let Draw::Blit { texture, .. } = draw else {
+            continue;
+        };
+        let Some(icon) = icons.get(texture.as_str()) else {
+            continue;
+        };
+        let Some(slot) = slots.next() else {
+            return;
+        };
+        let sprite = format!("horizon/pack-icon{slot}");
+        let Some(rect) = atlas.sprites.get(&sprite) else {
+            return;
+        };
+        patches.push(Patch {
+            x: (rect.u0 * atlas.width as f32).round() as u32,
+            y: (rect.v0 * atlas.height as f32).round() as u32,
+            width: PACK_ICON_SIZE,
+            height: PACK_ICON_SIZE,
+            rgba: icon.to_vec(),
+        });
+        *texture = sprite;
+    }
 }
 /// `PackSelectionScreen.loadPackIcon`'s texture for a pack with an icon.
 pub fn icon_texture(id: &str) -> String {
@@ -309,10 +347,16 @@ enum Focus {
     Button(usize),
 }
 
-/// The open `ConfirmScreen` for an incompatible pack.
+#[derive(Clone, Debug)]
+enum ConfirmAction {
+    Select(String),
+    Import(Vec<std::path::PathBuf>),
+}
+
+/// The open `ConfirmScreen` for an incompatible pack or dropped files.
 #[derive(Clone, Debug)]
 struct Confirm {
-    id: String,
+    action: ConfirmAction,
     title: Text,
     message: Text,
 }
@@ -321,10 +365,14 @@ struct Confirm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
+    /// The player accepted `pack.dropConfirm`.
+    Import(Vec<std::path::PathBuf>),
     /// The Open Pack Folder button.
     OpenFolder,
     /// The Done button (`onClose`: commit).
     Done,
+    /// Horizon's own: the options button on the card of this pack, which has Polytone options.
+    Options(String),
     /// Horizon's own: a Modrinth hit the player picked, to download into the
     /// packs folder. The screen does not know where that is.
     BrowsePick(usize),
@@ -347,6 +395,8 @@ pub struct PackScreen {
     confirm: Option<Confirm>,
     /// The selection changed since the screen opened.
     pub changed: bool,
+    /// `Minecraft.getLastInputType().isMouse()`: a hovered entry is boxed then.
+    pub mouse_input: bool,
     /// The packs' icons by their [`icon_texture`], and the browser's.
     pub icons: HashMap<String, Arc<[u8]>>,
     /// Horizon's own Add button and its Modrinth list, when the player has
@@ -364,28 +414,76 @@ pub struct PackScreen {
     browser_icons: Vec<String>,
     /// Whether that button is drawn at all.
     pub browsing_allowed: bool,
+    /// The packs with Polytone options (#11486): their cards carry an options button.
+    pub with_options: std::collections::BTreeSet<String>,
     /// The browser's own search box, separate from the one that filters the
     /// player's installed packs.
     browser_search: TextField,
     /// The browser's search box has the keyboard.
     browser_focus: bool,
-    /// The first grid row the browser shows.
-    browser_scroll: f64,
-    /// The pointer's offset in the scroll bar's thumb while it is held.
-    browser_bar_held: Option<f64>,
+    /// Which atlas slot holds which icon, kept from one frame to the next
+    /// ([`PackScreen::bind_icons`]).
+    icon_slots: std::cell::RefCell<IconSlots>,
+}
+
+/// The atlas's pack icon slots and the icon each holds. The atlas keeps what is
+/// written into a slot, so an icon is sent once, when it takes a slot, and not
+/// again every frame it is drawn.
+#[derive(Clone, Debug, Default)]
+struct IconSlots {
+    /// The atlas the pixels went into ([`HudAtlas::revision`]); a new atlas holds none of them.
+    revision: u64,
+    /// Frames bound so far: an icon drawn in this one keeps its slot.
+    frame: u64,
+    /// Least recently drawn first: the icon's texture key, its slot, its pixels, and the
+    /// frame it was last drawn in.
+    held: Vec<(String, usize, Arc<[u8]>, u64)>,
+}
+
+impl IconSlots {
+    /// Starts a frame on `atlas`; an atlas that is not the one the slots were filled in empties them.
+    fn begin(&mut self, atlas: &HudAtlas) {
+        if self.revision != atlas.revision {
+            self.held.clear();
+            self.revision = atlas.revision;
+        }
+        self.frame += 1;
+    }
+
+    /// The slot for the icon drawn under `texture`, and whether its pixels have to be sent. A new
+    /// icon takes a free slot, else the slot of the icon drawn longest ago; none when every slot
+    /// holds an icon drawn in this frame, and that icon keeps `unknown_pack`.
+    fn slot_for(&mut self, texture: &str, icon: &Arc<[u8]>) -> Option<(usize, bool)> {
+        if let Some(at) = self.held.iter().position(|h| h.0 == texture) {
+            let mut kept = self.held.remove(at);
+            let same = Arc::ptr_eq(&kept.2, icon);
+            kept.2 = icon.clone();
+            kept.3 = self.frame;
+            let slot = kept.1;
+            self.held.push(kept);
+            return Some((slot, !same));
+        }
+        let slot = match (0..PACK_ICON_SLOTS).find(|i| !self.held.iter().any(|h| h.1 == *i)) {
+            Some(free) => free,
+            None if self.held.first().is_some_and(|h| h.3 < self.frame) => self.held.remove(0).1,
+            None => return None,
+        };
+        self.held
+            .push((texture.to_owned(), slot, icon.clone(), self.frame));
+        Some((slot, true))
+    }
 }
 
 fn tr(key: &str) -> Text {
     Text::translate(key, &[])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Footer {
-    Folder,
-    Catalog,
-    Done,
-}
-
+/// The Add button is square. The button sprite is a nine-slice built for a
+/// height of 20; drawn shorter, neither it nor its label sits right, so the
+/// button keeps that height and is centred on the shorter search box.
+const ADD_SIZE: i32 = 20;
+/// The options button on a pack's card.
+const OPTIONS_SIZE: i32 = 16;
 /// A card in the grid: its icon beside its name, author and description.
 const ROW_H: i32 = 74;
 /// The air around a card's contents.
@@ -411,11 +509,6 @@ const ICON: i32 = 34;
 /// The browser's search box and the button beside it.
 const BROWSER_SEARCH_W: i32 = 200;
 const SEARCH_BTN_W: i32 = 56;
-const SEARCH_Y: i32 = 32;
-/// The grid's scroll bar, and the row of page buttons below it.
-const BAR_W: i32 = 6;
-const PAGER_H: i32 = 26;
-const PAGER_BTN_W: i32 = 30;
 /// The Back and Install buttons.
 const BACK_W: i32 = 60;
 const BACK_H: i32 = 20;
@@ -457,10 +550,9 @@ impl PackScreen {
             confirm: None,
             browser: None,
             browsing_allowed: false,
+            with_options: Default::default(),
             backdrop: Backdrop::None,
             browser_icons: Vec::new(),
-            browser_scroll: 0.0,
-            browser_bar_held: None,
             browser_search: {
                 let mut field = TextField::new(0, 0, BROWSER_SEARCH_W, 18);
                 field.hint = Some(tr("horizon.pack.searchHint").with_style(&Style {
@@ -471,7 +563,9 @@ impl PackScreen {
                 field
             },
             browser_focus: false,
+            icon_slots: Default::default(),
             changed: false,
+            mouse_input: false,
         };
         s.reposition(m);
         s.populate(None);
@@ -480,6 +574,10 @@ impl PackScreen {
     }
     fn info(&self, id: &str) -> Option<&PackInfo> {
         self.packs.iter().find(|p| p.id == id)
+    }
+    /// Whether the lists leave `id` out ([`PackInfo::hidden`]).
+    fn hidden(&self, id: &str) -> bool {
+        self.info(id).is_some_and(|p| p.hidden)
     }
     /// The header layout: title, drop info and search box, centred.
     fn header(&self, m: &Measure) -> [(i32, i32); 3] {
@@ -533,6 +631,7 @@ impl PackScreen {
             &self.model.unselected
         };
         list.iter()
+            .filter(|p| !self.hidden(&p.id))
             .filter(|p| {
                 blank
                     || p.id.to_lowercase().contains(&value)
@@ -573,8 +672,13 @@ impl PackScreen {
                 .map(|p| p.id.clone())
                 .collect()
         };
-        self.update_list(1, all(&self.model, true), transferred);
-        self.update_list(0, all(&self.model, false), transferred);
+        let visible = |ids: Vec<String>| -> Vec<String> {
+            ids.into_iter().filter(|id| !self.hidden(id)).collect()
+        };
+        let (selected, available) = (all(&self.model, true), all(&self.model, false));
+        let (selected, available) = (visible(selected), visible(available));
+        self.update_list(1, selected, transferred);
+        self.update_list(0, available, transferred);
         self.filter(transferred);
     }
     /// `updateFilteredEntries`.
@@ -612,19 +716,12 @@ impl PackScreen {
     /// Pack entries and the search field do not play widget click sounds.
     pub fn button_at(&self, m: &Measure, x: f64, y: f64) -> bool {
         let buttons = if let Some(c) = &self.confirm {
-            self.confirm_layout(m, c)
-                .2
-                .into_iter()
-                .map(|(bx, by)| (bx, by, 150))
-                .collect::<Vec<_>>()
+            self.confirm_layout(m, c).2
         } else {
-            self.footer_buttons()
-                .into_iter()
-                .map(|(bx, by, bw, _)| (bx, by, bw))
-                .collect()
+            self.footer()
         };
-        buttons.into_iter().any(|(bx, by, bw)| {
-            x >= bx as f64 && y >= by as f64 && x < (bx + bw) as f64 && y < (by + 20) as f64
+        buttons.into_iter().any(|(bx, by)| {
+            x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64
         })
     }
     /// A left click (`Screen.mouseClicked`).
@@ -636,7 +733,7 @@ impl PackScreen {
             return action;
         }
         if self.search.contains(x, y) {
-            self.search.click(m, x, false);
+            self.search.click(m, x, false, false);
             self.set_focus(Focus::Search);
             return Action::None;
         }
@@ -658,6 +755,12 @@ impl PackScreen {
             }
             let l = &self.lists[side];
             let hit = l.entry_at(x as i32, y as i32);
+            if let Some(i) = hit
+                && let Some((id, bx, by)) = self.options_button(side, i)
+                && d::inside((x as i32, y as i32), bx, by, OPTIONS_SIZE, OPTIONS_SIZE)
+            {
+                return Action::Options(id);
+            }
             let mut took = false;
             if let Some(i) = hit {
                 took = true;
@@ -688,16 +791,13 @@ impl PackScreen {
             }
             return Action::None;
         }
-        for (i, (bx, by, bw, kind)) in self.footer_buttons().into_iter().enumerate() {
-            if x >= bx as f64 && y >= by as f64 && x < (bx + bw) as f64 && y < (by + 20) as f64 {
+        for (i, (bx, by)) in self.footer().into_iter().enumerate() {
+            if x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64 {
                 self.set_focus(Focus::Button(i));
-                return match kind {
-                    Footer::Folder => Action::OpenFolder,
-                    Footer::Catalog => {
-                        self.open_browser(m);
-                        Action::None
-                    }
-                    Footer::Done => Action::Done,
+                return if i == 0 {
+                    Action::OpenFolder
+                } else {
+                    Action::Done
                 };
             }
         }
@@ -759,9 +859,43 @@ impl PackScreen {
             l.focused = false;
         }
         self.confirm = Some(Confirm {
-            id: id.to_owned(),
+            action: ConfirmAction::Select(id.to_owned()),
             title: tr("pack.incompatible.confirm.title"),
             message: tr(&format!("pack.incompatible.confirm.{}", compat.key())),
+        });
+    }
+    /// Winit delivers one event per path; collect a multi-file drop in one confirmation.
+    pub fn drop_file(&mut self, path: std::path::PathBuf) {
+        if matches!(
+            self.confirm.as_ref().map(|c| &c.action),
+            Some(ConfirmAction::Select(_))
+        ) {
+            return;
+        }
+        let mut paths = match self.confirm.take() {
+            Some(Confirm {
+                action: ConfirmAction::Import(paths),
+                ..
+            }) => paths,
+            _ => Vec::new(),
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+        let names = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.set_focus(Focus::None);
+        for list in &mut self.lists {
+            list.focused = false;
+        }
+        self.confirm = Some(Confirm {
+            action: ConfirmAction::Import(paths),
+            title: tr("pack.dropConfirm"),
+            message: Text::literal(names),
         });
     }
     /// The ConfirmScreen's layout: title, message lines and the two buttons.
@@ -798,12 +932,17 @@ impl PackScreen {
                 // The callback: back to the pack screen (repositioned), then select.
                 self.confirm = None;
                 self.reposition(m);
-                if i == 0
-                    && let Some(index) = self.model_index(0, &c.id)
-                {
-                    self.model.activate(false, index, true);
-                    self.changed = true;
-                    self.populate(Some(&c.id));
+                if i == 0 {
+                    match c.action {
+                        ConfirmAction::Import(paths) => return Action::Import(paths),
+                        ConfirmAction::Select(id) => {
+                            if let Some(index) = self.model_index(0, &id) {
+                                self.model.activate(false, index, true);
+                                self.changed = true;
+                                self.populate(Some(&id));
+                            }
+                        }
+                    }
                 }
                 return Action::None;
             }
@@ -841,31 +980,17 @@ impl PackScreen {
     /// The mouse wheel (`AbstractScrollArea.mouseScrolled`).
     /// The pointer moved with the button held: a held scrollbar follows it.
     pub fn drag(&mut self, y: f64) {
-        if let Some(grab) = self.browser_bar_held {
-            let (track, thumb) = self.browser_bar();
-            let travel = f64::from(track.3 - thumb.3).max(1.0);
-            let top = y - grab - f64::from(track.1);
-            self.set_browser_scroll(top / travel * self.browser_max_scroll());
-            return;
-        }
         for l in &mut self.lists {
             l.drag(y);
         }
     }
     /// `onRelease`.
     pub fn release(&mut self) {
-        self.browser_bar_held = None;
         for l in &mut self.lists {
             l.held = None;
         }
     }
     pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
-        if self.browser.is_some() {
-            if amount != 0.0 {
-                self.set_browser_scroll(self.browser_scroll - amount * 8.0);
-            }
-            return;
-        }
         if self.confirm.is_some() || self.search.contains(x, y) {
             return;
         }
@@ -914,12 +1039,6 @@ impl PackScreen {
             self.filter(None);
         }
     }
-    #[cfg(target_os = "android")]
-    pub fn android_edit_value(&mut self, measure: &Measure) -> String {
-        self.search
-            .move_cursor_to(measure, self.search.value.chars().count(), false);
-        self.search.value.clone()
-    }
     /// Keeps a browser icon, remembering it so [`Self::release_browser_icons`]
     /// can free it again. The installed packs' own icons are not touched.
     pub fn keep_browser_icon(&mut self, key: String, icon: Arc<[u8]>) {
@@ -941,10 +1060,8 @@ impl PackScreen {
         let query = self.browser_search.value.clone();
         if let Some(browser) = &mut self.browser {
             browser.query = query;
-            browser.page = 0;
             browser.search();
         }
-        self.browser_scroll = 0.0;
     }
     /// Whether the browser's own search box has the keyboard, so the game
     /// sends it typing rather than treating it as a hotkey.
@@ -969,10 +1086,13 @@ impl PackScreen {
         self.model.commit()
     }
     /// Points the icon blits of `draws` at the atlas's pack icon slots and
-    /// writes the icons into them, one slot per icon drawn (vanilla registers a
-    /// texture per pack). Icons past the last slot keep `unknown_pack`.
+    /// writes the icons into them (vanilla registers a texture per pack). An
+    /// icon keeps its slot from one frame to the next and is sent when it takes
+    /// the slot, not every frame; the slot of the icon drawn longest ago is
+    /// taken first. Icons past the last slot in one frame keep `unknown_pack`.
     pub fn bind_icons(&self, draws: &mut [Draw], atlas: &HudAtlas, patches: &mut Vec<Patch>) {
-        let mut slots = 0..PACK_ICON_SLOTS;
+        let mut slots = self.icon_slots.borrow_mut();
+        slots.begin(atlas);
         for draw in draws {
             let Draw::Blit { texture, .. } = draw else {
                 continue;
@@ -980,27 +1100,30 @@ impl PackScreen {
             let Some(icon) = self.icons.get(texture.as_str()) else {
                 continue;
             };
-            let Some(slot) = slots.next() else {
-                return;
+            let Some((slot, send)) = slots.slot_for(texture, icon) else {
+                continue;
             };
             let sprite = format!("horizon/pack-icon{slot}");
             let Some(rect) = atlas.sprites.get(&sprite) else {
+                slots.held.pop();
                 return;
             };
-            patches.push(Patch {
-                x: (rect.u0 * atlas.width as f32).round() as u32,
-                y: (rect.v0 * atlas.height as f32).round() as u32,
-                width: PACK_ICON_SIZE,
-                height: PACK_ICON_SIZE,
-                rgba: icon.to_vec(),
-            });
+            if send {
+                patches.push(Patch {
+                    x: (rect.u0 * atlas.width as f32).round() as u32,
+                    y: (rect.v0 * atlas.height as f32).round() as u32,
+                    width: PACK_ICON_SIZE,
+                    height: PACK_ICON_SIZE,
+                    rgba: icon.to_vec(),
+                });
+            }
             *texture = sprite;
         }
     }
 
     /// The shown screen's calls (`Screen.extractRenderState`); `blink_ms`
     /// is the time since the search box took the focus.
-    pub fn draw(&self, m: &Measure, mouse: (i32, i32), blink_ms: u64) -> Vec<Draw> {
+    pub fn draw(&self, m: &Measure, mouse: (i32, i32), blink_ms: u64, now_ms: i64) -> Vec<Draw> {
         let mut out = Vec::new();
         // PackSelectionScreen, or the ConfirmScreen over it (its title and
         // its message).
@@ -1018,7 +1141,7 @@ impl PackScreen {
             for ((bx, by), key) in buttons.into_iter().zip(["gui.yes", "gui.no"]) {
                 let hover = d::inside(mouse, bx, by, 150, 20);
                 crate::widgets::widget_cursor(hover, true);
-                d::button(&mut out, m, &tr(key), bx, by, 150, 20, true, hover);
+                d::button(&mut out, m, &tr(key), bx, by, 150, 20, true, hover, now_ms);
             }
             return out;
         }
@@ -1032,43 +1155,23 @@ impl PackScreen {
             dy,
             0,
         );
-        self.search.draw(&mut out, m, blink_ms, None);
+        // AbstractWidget.isHovered: only while the mouse was used last.
+        let hovered = self.mouse_input
+            && self.browser.is_none()
+            && self.search.contains(f64::from(mouse.0), f64::from(mouse.1));
+        self.search
+            .draw_hovered(&mut out, m, blink_ms, None, hovered);
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
-        for (i, (bx, by, bw, kind)) in self.footer_buttons().into_iter().enumerate() {
-            let hover = d::inside(mouse, bx, by, bw, 20);
-            let label = tr(match kind {
-                Footer::Folder => "pack.openFolder",
-                Footer::Catalog => "horizon.pack.catalog",
-                Footer::Done => "gui.done",
-            });
-            // The cursor follows the mouse; the highlight also keyboard focus.
-            crate::widgets::widget_cursor(hover, true);
-            d::button(
-                &mut out,
-                m,
-                &label,
-                bx,
-                by,
-                bw,
-                20,
-                true,
-                hover || self.focus == Focus::Button(i),
-            );
-            if kind == Footer::Catalog && hover {
-                d::tooltip(&mut out, m, &tr("horizon.pack.addInfo"), mouse);
-            }
-            if kind == Footer::Folder {
-                crate::widgets::last_narratable(|n| {
-                    n.hint = Some(tr("pack.folderInfo").plain());
-                });
-            }
-            if kind == Footer::Folder && hover {
-                d::tooltip(&mut out, m, &tr("pack.folderInfo"), mouse);
-            }
-        }
-        self.draw_browser(&mut out, m, mouse);
+        self.draw_footer(
+            &mut out,
+            m,
+            mouse,
+            now_ms,
+            [&tr("pack.openFolder"), &tr("gui.done")],
+        );
+        self.draw_browser(&mut out, m, mouse, now_ms);
         out
     }
     /// The Add button and the screen it opens. `None` leaves the click to
@@ -1092,7 +1195,7 @@ impl PackScreen {
             if d::inside(point, qx, qy, BROWSER_SEARCH_W, 18) {
                 self.browser_search.x = qx;
                 self.browser_search.y = qy;
-                self.browser_search.click(m, x, false);
+                self.browser_search.click(m, x, false, false);
                 self.browser_focus = true;
                 return Some(Action::None);
             }
@@ -1111,90 +1214,42 @@ impl PackScreen {
                         }
                         // A filter is only meaningful once it is searched on.
                         browser.query = query;
-                        browser.page = 0;
                         browser.search();
                     }
-                    self.browser_scroll = 0.0;
                     return Some(Action::None);
                 }
             }
-            let (px, py, pw, ph) = self.browser_area();
-            let (track, thumb) = self.browser_bar();
-            if self.browser_max_scroll() > 0.0
-                && d::inside(point, track.0 - 8, track.1, BAR_W + 12, track.3)
-            {
-                let grab = if d::inside(point, thumb.0 - 8, thumb.1, BAR_W + 12, thumb.3) {
-                    y - f64::from(thumb.1)
-                } else {
-                    f64::from(thumb.3) / 2.0
-                };
-                self.browser_bar_held = Some(grab);
-                self.drag(y);
-                return Some(Action::None);
-            }
-            let (prev, next, _) = self.pager();
-            let (page, last, busy) = self
-                .browser
-                .as_ref()
-                .map_or((0, 0, true), |b| (b.page, b.last_page(), b.busy));
-            if d::inside(point, prev.0, prev.1, PAGER_BTN_W, BACK_H) && page > 0 && !busy {
-                self.turn_page(-1);
-                return Some(Action::None);
-            }
-            if d::inside(point, next.0, next.1, PAGER_BTN_W, BACK_H) && page < last && !busy {
-                self.turn_page(1);
-                return Some(Action::None);
-            }
-            let hits = self.browser_hits();
-            if d::inside(point, px, py, pw, ph) {
-                for i in 0..hits {
-                    let (ix, iy) = self.install_button(i);
-                    if d::inside(point, ix, iy, INSTALL_W, BACK_H) {
-                        if busy {
-                            return Some(Action::None);
-                        }
-                        return Some(Action::BrowsePick(i as usize));
+            let fits = self.browser_row_count();
+            let busy = self.browser.as_ref().is_some_and(|b| b.busy);
+            let hits = self.browser.as_ref().map_or(0, |b| b.hits.len() as i32);
+            for i in 0..hits.min(fits) {
+                let (ix, iy) = self.install_button(i);
+                if d::inside(point, ix, iy, INSTALL_W, BACK_H) {
+                    if busy {
+                        return Some(Action::None);
                     }
+                    return Some(Action::BrowsePick(i as usize));
                 }
             }
             // The screen is modal: nothing beneath it takes the click.
             return Some(Action::None);
         }
+        let (bx, by) = self.add_button(m);
+        if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
+            let mut browser = crate::pack_browser::Browser::new();
+            // Opens on the text already in the search box, so a player who
+            // searched their own packs first keeps the term; it is then the
+            // browser's box that carries it.
+            browser.query = self.search.value.clone();
+            browser.search();
+            self.browser_search.set_value(m, &self.search.value);
+            self.browser_focus = true;
+            self.browser = Some(browser);
+            // Horizon's own screen, so it may ask for the menu panorama.
+            self.backdrop = Backdrop::Panorama;
+            return Some(Action::None);
+        }
         None
-    }
-    /// The footer's buttons: vanilla's two, or three with the Catalog between
-    /// them when the browser is on.
-    fn footer_buttons(&self) -> Vec<(i32, i32, i32, Footer)> {
-        let [(fx, fy), (dx, _)] = self.footer();
-        if !self.browsing_allowed {
-            return vec![(fx, fy, 150, Footer::Folder), (dx, fy, 150, Footer::Done)];
-        }
-        let x = fx;
-        vec![
-            (x, fy, 100, Footer::Folder),
-            (x + 104, fy, 100, Footer::Catalog),
-            (x + 208, fy, 100, Footer::Done),
-        ]
-    }
-    fn turn_page(&mut self, delta: i32) {
-        if let Some(browser) = &mut self.browser {
-            browser.turn(delta);
-        }
-        self.browser_scroll = 0.0;
-    }
-    fn open_browser(&mut self, m: &Measure) {
-        let mut browser = crate::pack_browser::Browser::new();
-        // Opens on the text already in the search box, so a player who
-        // searched their own packs first keeps the term; it is then the
-        // browser's box that carries it.
-        browser.query = self.search.value.clone();
-        browser.search();
-        self.browser_search.set_value(m, &self.search.value);
-        self.browser_focus = true;
-        self.browser_scroll = 0.0;
-        self.browser = Some(browser);
-        // Horizon's own screen, so it may ask for the menu panorama.
-        self.backdrop = Backdrop::Panorama;
     }
     /// The Back button, top left of the browser.
     fn back_button(&self) -> (i32, i32) {
@@ -1218,13 +1273,13 @@ impl PackScreen {
         let (cx, cy, cw, _) = self.card_box(i);
         (cx + cw - INSTALL_W - CARD_PAD, cy + CARD_PAD)
     }
-    /// The browser's content column: the grid, with a gutter for its scroll
-    /// bar on the right and the page row below.
+    /// The browser's content column: centred, and never wider than it reads
+    /// comfortably.
     fn browser_area(&self) -> (i32, i32, i32, i32) {
         let x = SIDEBAR_W + 6;
         let top = TOPBAR_H + 6;
-        let w = (self.width - x - 6 - BAR_W - 4).max(120);
-        let h = (self.height - top - PAGER_H - 6).max(ROW_H);
+        let w = (self.width - x - 6).max(120);
+        let h = (self.height - top - 6).max(ROW_H);
         (x, top, w, h)
     }
     /// Two columns where there is room for them, otherwise one.
@@ -1232,66 +1287,48 @@ impl PackScreen {
         let (_, _, w, _) = self.browser_area();
         if w >= 360 { 2 } else { 1 }
     }
-    /// The card for hit `i`: its box in the grid, scrolled.
+    /// The card at `i`: its box in the grid.
     fn card_box(&self, i: i32) -> (i32, i32, i32, i32) {
         let (px, py, pw, _) = self.browser_area();
         let cols = self.browser_columns();
         let cw = (pw - 6 * (cols - 1)) / cols;
         let (cx, cy) = (i % cols, i / cols);
-        (
-            px + cx * (cw + 6),
-            py + cy * (ROW_H + 6) - self.browser_scroll as i32,
-            cw,
-            ROW_H,
-        )
+        (px + cx * (cw + 6), py + cy * (ROW_H + 6), cw, ROW_H)
     }
     /// The filter row `i` in the sidebar.
     fn filter_box(&self, i: i32) -> (i32, i32, i32, i32) {
         (6, TOPBAR_H + 18 + i * FILTER_H, SIDEBAR_W - 12, FILTER_H)
     }
-    fn browser_hits(&self) -> i32 {
-        self.browser.as_ref().map_or(0, |b| b.hits.len() as i32)
-    }
-    /// How far the grid can scroll, in pixels.
-    fn browser_max_scroll(&self) -> f64 {
-        let rows = (self.browser_hits() + self.browser_columns() - 1) / self.browser_columns();
-        let content = (rows * (ROW_H + 6) - 6).max(0);
+    /// How many rows fit the column.
+    fn browser_row_count(&self) -> i32 {
         let (_, _, _, ph) = self.browser_area();
-        f64::from((content - ph).max(0))
-    }
-    fn set_browser_scroll(&mut self, to: f64) {
-        self.browser_scroll = to.clamp(0.0, self.browser_max_scroll());
-    }
-    /// The grid's scroll bar: the track beside it, and the thumb in it.
-    fn browser_bar(&self) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
-        let (px, py, pw, ph) = self.browser_area();
-        let track = (px + pw + 4, py, BAR_W, ph);
-        let max = self.browser_max_scroll();
-        let content = ph as f64 + max;
-        let thumb_h = ((f64::from(ph) * f64::from(ph) / content) as i32).clamp(18, ph);
-        let travel = f64::from(ph - thumb_h);
-        let thumb_y = if max > 0.0 {
-            py + (travel * self.browser_scroll / max) as i32
-        } else {
-            py
-        };
-        (track, (track.0, thumb_y, BAR_W, thumb_h))
-    }
-    /// The page row's buttons: previous, next, and the label's centre.
-    fn pager(&self) -> ((i32, i32), (i32, i32), i32) {
-        let (px, _, pw, _) = self.browser_area();
-        let y = self.height - PAGER_H + 2;
-        let mid = px + pw / 2;
-        ((mid - 90, y), (mid + 60, y), mid)
+        (((ph + 6) / (ROW_H + 6)) * self.browser_columns()).max(0)
     }
     /// Horizon's Add button, and the screen it opens. Nothing is drawn
     /// unless the player turned `packBrowser` on, so the screen's vanilla
     /// parity is untouched by default.
-    fn draw_browser(&self, out: &mut Vec<Draw>, m: &Measure, mouse: (i32, i32)) {
+    fn draw_browser(&self, out: &mut Vec<Draw>, m: &Measure, mouse: (i32, i32), now_ms: i64) {
         if !self.browsing_allowed {
             return;
         }
         let Some(browser) = &self.browser else {
+            let (bx, by) = self.add_button(m);
+            let hover = d::inside(mouse, bx, by, ADD_SIZE, ADD_SIZE);
+            d::button(
+                out,
+                m,
+                &tr("horizon.pack.add"),
+                bx,
+                by,
+                ADD_SIZE,
+                ADD_SIZE,
+                true,
+                hover,
+                now_ms,
+            );
+            if hover {
+                d::tooltip(out, m, &tr("horizon.pack.addInfo"), mouse);
+            }
             return;
         };
         // Modal and opaque: vanilla's own menu background tiled over the
@@ -1303,6 +1340,11 @@ impl PackScreen {
         d::fill(out, 0, 0, self.width, TOPBAR_H, SIDEBAR_BG);
         let (bx, by) = self.back_button();
         let back_hover = d::inside(mouse, bx, by, BACK_W, BACK_H);
+        crate::widgets::declare_action(
+            crate::widgets::Action::Back,
+            [bx as f32, by as f32, BACK_W as f32, BACK_H as f32],
+            true,
+        );
         d::button(
             out,
             m,
@@ -1313,13 +1355,15 @@ impl PackScreen {
             BACK_H,
             true,
             back_hover,
+            now_ms,
         );
         // The search row: its box and the button that runs it.
         let (qx, qy) = self.browser_search_box();
         let mut field = self.browser_search.clone();
         field.x = qx;
         field.y = qy;
-        field.draw(out, m, 0, None);
+        let hovered = field.contains(f64::from(mouse.0), f64::from(mouse.1));
+        field.draw_hovered(out, m, 0, None, hovered);
         let (sbx, sby) = self.browser_search_button();
         d::button(
             out,
@@ -1331,6 +1375,7 @@ impl PackScreen {
             18,
             !browser.busy,
             d::inside(mouse, sbx, sby, SEARCH_BTN_W, 18),
+            now_ms,
         );
         // The sidebar's heading and its filters.
         let heading = tr("horizon.pack.filters").with_style(&Style {
@@ -1355,61 +1400,13 @@ impl PackScreen {
             d::string_widget(out, m, &label, fx + 11, fy - 1, 0);
         }
         let (px, py, pw, ph) = self.browser_area();
-        let (prev, next, mid) = self.pager();
-        let enabled = |on: bool| on && !browser.busy;
-        for (at, label, on) in [
-            (prev, "<", enabled(browser.page > 0)),
-            (next, ">", enabled(browser.page < browser.last_page())),
-        ] {
-            d::button(
-                out,
-                m,
-                &Text::literal(label),
-                at.0,
-                at.1,
-                PAGER_BTN_W,
-                BACK_H,
-                on,
-                on && d::inside(mouse, at.0, at.1, PAGER_BTN_W, BACK_H),
-            );
-        }
-        let page = Text::literal(format!(
-            "Page {} of {}",
-            browser.page + 1,
-            browser.last_page() + 1
-        ))
-        .with_color(d::GRAY);
-        let pw_text = m.width(&page);
-        d::string_widget(out, m, &page, mid - pw_text / 2 + 5, prev.1 + 6, 0);
-        if self.browser_max_scroll() > 0.0 {
-            let (track, thumb) = self.browser_bar();
-            d::fill(
-                out,
-                track.0,
-                track.1,
-                track.0 + track.2,
-                track.1 + track.3,
-                SIDEBAR_BG,
-            );
-            let lit = self.browser_bar_held.is_some()
-                || d::inside(mouse, track.0 - 4, track.1, BAR_W + 8, track.3);
-            d::fill(
-                out,
-                thumb.0,
-                thumb.1,
-                thumb.0 + thumb.2,
-                thumb.1 + thumb.3,
-                if lit {
-                    0xFF_8A_93_B0u32 as i32
-                } else {
-                    0xFF_5A_62_7Cu32 as i32
-                },
-            );
-        }
         let message = if browser.busy && browser.installing.is_none() {
             Some(tr("horizon.pack.addWorking"))
         } else if let Some(status) = &browser.status {
-            Some(Text::literal(status.clone()))
+            Some(Text::translate(
+                "horizon.pack.addFailed",
+                &[Text::literal(status.clone())],
+            ))
         } else if browser.hits.is_empty() {
             Some(tr("horizon.pack.addNone"))
         } else {
@@ -1426,19 +1423,17 @@ impl PackScreen {
             d::label(out, &lines, px + 4, py + 20, pw - 8, true);
             return;
         }
-        out.push(Draw::Scissor {
-            x0: px,
-            y0: py,
-            x1: px + pw,
-            y1: py + ph,
-        });
-        for (index, hit) in browser.hits.iter().enumerate() {
-            let i = index as i32;
-            let (cx, cy, cw, ch) = self.card_box(i);
-            if cy + ch <= py || cy >= py + ph {
-                continue;
+        let fits = self.browser_row_count();
+        for (i, hit) in browser.hits.iter().enumerate() {
+            let i = i as i32;
+            if i >= fits {
+                break;
             }
-            let over = d::inside(mouse, cx, cy, cw, ch) && d::inside(mouse, px, py, pw, ph);
+            let (cx, cy, cw, ch) = self.card_box(i);
+            if cy + ch > py + ph {
+                break;
+            }
+            let over = d::inside(mouse, cx, cy, cw, ch);
             d::fill(
                 out,
                 cx,
@@ -1508,8 +1503,8 @@ impl PackScreen {
                 false,
             );
             let (ix, iy) = self.install_button(i);
-            let done = browser.known.contains(&hit.id) || browser.installed.contains(&index);
-            let running = browser.installing == Some(index);
+            let done = browser.installed.contains(&(i as usize));
+            let running = browser.installing == Some(i as usize);
             let label = if done {
                 tr("horizon.pack.installed")
             } else if running {
@@ -1546,7 +1541,94 @@ impl PackScreen {
                 0,
             );
         }
-        out.push(Draw::NoScissor);
+    }
+    /// The options button on the card of row `i` of list `side`, when its pack has
+    /// Polytone options: the pack and the button's corner, at the card's right edge.
+    fn options_button(&self, side: usize, i: usize) -> Option<(String, i32, i32)> {
+        let l = &self.lists[side];
+        let e = l.entries.get(i)?;
+        let Row::Pack(id) = &e.row else { return None };
+        if !self.with_options.contains(id) {
+            return None;
+        }
+        let x = l.row_left() + l.entry_width() - OPTIONS_SIZE - 2;
+        let y = e.y + (e.height - OPTIONS_SIZE) / 2;
+        Some((id.clone(), x, y))
+    }
+    /// The options button of a card: a small button with a sliders glyph.
+    fn draw_options_button(out: &mut Vec<Draw>, x: i32, y: i32, hover: bool) {
+        crate::widgets::narratable(|| {
+            crate::widgets::Narratable::button(
+                tr("horizon.pack.options").plain(),
+                [x as f32, y as f32, OPTIONS_SIZE as f32, OPTIONS_SIZE as f32],
+                true,
+            )
+        });
+        let sprite = if hover {
+            "widget/button_highlighted"
+        } else {
+            "widget/button"
+        };
+        d::sprite(out, sprite, x, y, OPTIONS_SIZE, OPTIONS_SIZE);
+        let (line, knob) = if hover {
+            (0xFF_C6_C6_C6u32 as i32, -1)
+        } else {
+            (0xFF_A0_A0_A0u32 as i32, 0xFF_E0_E0_E0u32 as i32)
+        };
+        // Three sliders, their knobs at different places.
+        for (row, at) in [(4, 8), (8, 4), (12, 9)] {
+            d::fill(out, x + 3, y + row, x + 13, y + row + 1, line);
+            d::fill(out, x + at, y + row - 1, x + at + 2, y + row + 2, knob);
+        }
+    }
+    /// The Add button, just right of the search box.
+    fn add_button(&self, m: &Measure) -> (i32, i32) {
+        let (sx, sy) = self.header(m)[2];
+        // The search box is 15 tall: centre the taller button on it.
+        (sx + 204, sy - (ADD_SIZE - 15) / 2)
+    }
+    /// The footer's two buttons, "Open Pack Folder" and "Done", over their
+    /// labels; a label wider than its button scrolls with the clock.
+    fn draw_footer(
+        &self,
+        out: &mut Vec<Draw>,
+        m: &Measure,
+        mouse: (i32, i32),
+        now_ms: i64,
+        labels: [&Text; 2],
+    ) {
+        for (i, ((bx, by), label)) in self.footer().into_iter().zip(labels).enumerate() {
+            let hover = d::inside(mouse, bx, by, 150, 20);
+            // The cursor follows the mouse; the highlight also keyboard focus.
+            crate::widgets::widget_cursor(hover, true);
+            if i == 1 && self.browser.is_none() {
+                crate::widgets::declare_action(
+                    crate::widgets::Action::Done,
+                    [bx as f32, by as f32, 150.0, 20.0],
+                    true,
+                );
+            }
+            d::button(
+                out,
+                m,
+                label,
+                bx,
+                by,
+                150,
+                20,
+                true,
+                hover || self.focus == Focus::Button(i),
+                now_ms,
+            );
+            if i == 0 {
+                crate::widgets::last_narratable(|n| {
+                    n.hint = Some(tr("pack.folderInfo").plain());
+                });
+            }
+            if i == 0 && hover {
+                d::tooltip(out, m, &tr("pack.folderInfo"), mouse);
+            }
+        }
     }
     fn draw_list(&self, out: &mut Vec<Draw>, m: &Measure, side: usize, mouse: (i32, i32)) {
         let l = &self.lists[side];
@@ -1607,12 +1689,16 @@ impl PackScreen {
         });
         let (left, w) = (l.row_left(), l.entry_width());
         let narrow = if l.scrollable() { 6 } else { 0 };
+        let mut tooltip = None;
         for (i, e) in l.entries.iter().enumerate() {
             if e.y + e.height < l.y || e.y > l.bottom() {
                 continue;
             }
-            if l.selected == Some(i) {
-                let color = if l.focused { -1 } else { -8355712 };
+            // AbstractSelectionList.extractItem: the selected entry's box, else the
+            // hovered one's while the mouse was used last.
+            let selected = l.selected == Some(i);
+            if selected || (self.mouse_input && hovered == Some(i)) {
+                let color = if selected && l.focused { -1 } else { -8355712 };
                 d::fill(out, left, e.y, left + w, e.y + e.height, color);
                 d::fill(
                     out,
@@ -1697,7 +1783,22 @@ impl PackScreen {
                             }
                         }
                     }
-                    let max = 157 - narrow;
+                    let mut max = 157 - narrow;
+                    if let Some((_, bx, by)) = self.options_button(side, i) {
+                        let hover = hovered == Some(i)
+                            && d::inside(mouse, bx, by, OPTIONS_SIZE, OPTIONS_SIZE);
+                        Self::draw_options_button(out, bx, by, hover);
+                        // A control for a pad's crosshair to glide onto and its D-pad to hop to,
+                        // while the list shows it whole.
+                        let mark = crate::widgets::targets_mark();
+                        let size = OPTIONS_SIZE as f32;
+                        crate::widgets::target([bx as f32, by as f32, size, size]);
+                        crate::widgets::clip_targets(mark, l.y as f32, l.bottom() as f32);
+                        if hover {
+                            tooltip = Some(tr("horizon.pack.optionsInfo"));
+                        }
+                        max -= OPTIONS_SIZE + 2;
+                    }
                     d::string_widget(out, m, &name, cx + 34, cy + 1, max);
                     let lines = d::label_lines(m, &desc, max, 2, &desc_style);
                     d::label(out, &lines, cx + 34, cy + 12, max, false);
@@ -1705,6 +1806,9 @@ impl PackScreen {
             }
         }
         out.push(Draw::NoScissor);
+        if let Some(t) = tooltip {
+            d::tooltip(out, m, &t, mouse);
+        }
         d::blit(
             out,
             &format!("textures/gui/{prefix}header_separator.png"),
@@ -1726,6 +1830,19 @@ impl PackScreen {
             [32, 2],
         );
         if l.scrollable() {
+            // AbstractScrollArea.extractScrollbar: over the bar, the pointer
+            // points, or resizes while the bar is held.
+            let over_bar = mouse.0 >= l.scroll_bar_x()
+                && mouse.0 < l.scroll_bar_x() + 6
+                && mouse.1 >= l.y
+                && mouse.1 < l.bottom();
+            if over_bar {
+                crate::widgets::request_cursor(if l.held.is_some() {
+                    crate::widgets::Cursor::ResizeNs
+                } else {
+                    crate::widgets::Cursor::PointingHand
+                });
+            }
             let sh = l.scroller_thumb();
             let sy = (l.scroll as i32 * (l.height - sh) / l.max_scroll() + l.y).max(l.y);
             d::sprite(
@@ -1742,8 +1859,66 @@ impl PackScreen {
 }
 
 #[cfg(test)]
+fn test_atlas() -> HudAtlas {
+    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
+        "/nonexistent/horizon-test-assets".into(),
+    ))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod icon_tests {
     use super::*;
+
+    #[test]
+    fn dropped_files_require_yes_and_keep_the_pending_selection() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let mut screen = PackScreen::new(
+            &m,
+            tr("resourcePack.title"),
+            480,
+            270,
+            false,
+            vec![pack("file/Keep", None)],
+            &[],
+        );
+        screen.model.activate(false, 0, true);
+        screen.changed = true;
+        let before = screen.commit();
+        assert_eq!(before, ["file/Keep"]);
+        screen.drop_file("One.zip".into());
+        screen.drop_file("Two".into());
+        screen.drop_file("One.zip".into());
+        let no = screen
+            .confirm_layout(&m, screen.confirm.as_ref().unwrap())
+            .2[1];
+        assert_eq!(
+            screen.click(&m, f64::from(no.0 + 1), f64::from(no.1 + 1)),
+            Action::None
+        );
+        assert!(!screen.confirming());
+        assert_eq!(screen.commit(), before);
+        screen.drop_file("One.zip".into());
+        screen.drop_file("Two".into());
+        screen.drop_file("One.zip".into());
+        let yes = screen
+            .confirm_layout(&m, screen.confirm.as_ref().unwrap())
+            .2[0];
+        assert_eq!(
+            screen.click(&m, f64::from(yes.0 + 1), f64::from(yes.1 + 1)),
+            Action::Import(vec!["One.zip".into(), "Two".into()])
+        );
+        assert_eq!(screen.commit(), before);
+        screen.drop_file("Cancelled.zip".into());
+        assert!(screen.cancel_confirm(&m));
+        assert!(!screen.confirming());
+        let mut options = crate::options_ui::OptionsUi::default();
+        options.pack_screen = Some(screen);
+        options.update_pack_infos(vec![pack("file/Keep", None), pack("file/Imported", None)]);
+        assert_eq!(options.pack_selection, ["file/Keep"]);
+        assert!(options.pack_screen.is_none());
+    }
 
     fn png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1769,6 +1944,7 @@ mod icon_tests {
             required: false,
             position: Position::Top,
             fixed: false,
+            hidden: false,
         }
     }
 
@@ -1789,13 +1965,92 @@ mod icon_tests {
         assert!(load_icon(b"not a png").is_none());
     }
 
+    /// A mod's hidden pack is in neither list, but the selection keeps it: a required hidden pack
+    /// stays selected when the player commits.
+    #[test]
+    fn hidden_packs_stay_selected_but_out_of_both_lists() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let mut compat = pack("mod/example:compat", None);
+        compat.hidden = true;
+        compat.required = true;
+        let mut optional = pack("mod/example:optional", None);
+        optional.hidden = true;
+        let packs = vec![compat, optional, pack("file/Plain", None)];
+        let selected = ["mod/example:compat".to_owned()];
+        let screen = PackScreen::new(
+            &m,
+            tr("resourcePack.title"),
+            480,
+            320,
+            false,
+            packs,
+            &selected,
+        );
+        let listed: Vec<&Row> = screen
+            .lists
+            .iter()
+            .flat_map(|l| &l.entries)
+            .map(|e| &e.row)
+            .collect();
+        assert!(
+            listed.contains(&&Row::Pack("file/Plain".into())),
+            "{listed:?}"
+        );
+        for id in ["mod/example:compat", "mod/example:optional"] {
+            assert!(!listed.contains(&&Row::Pack(id.into())), "{id} listed");
+        }
+        assert!(screen.commit().contains(&"mod/example:compat".to_owned()));
+        assert!(!screen.commit().contains(&"mod/example:optional".to_owned()));
+    }
+
+    /// A pack with Polytone options carries an options button on its card, which opens
+    /// that pack's options and nothing else; a pack without options has none.
+    #[test]
+    fn a_card_with_options_opens_its_own_pack_options() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let packs = vec![pack("file/Configurable", None), pack("file/Plain", None)];
+        let mut screen = PackScreen::new(&m, tr("resourcePack.title"), 480, 320, false, packs, &[]);
+        screen.with_options.insert("file/Configurable".into());
+        let row = |screen: &PackScreen, id: &str| {
+            screen.lists[0]
+                .entries
+                .iter()
+                .position(|e| e.row == Row::Pack(id.into()))
+                .unwrap()
+        };
+        assert!(
+            screen
+                .options_button(0, row(&screen, "file/Plain"))
+                .is_none()
+        );
+        let (id, bx, by) = screen
+            .options_button(0, row(&screen, "file/Configurable"))
+            .unwrap();
+        assert_eq!(id, "file/Configurable");
+        let (cx, cy) = (bx + OPTIONS_SIZE / 2, by + OPTIONS_SIZE / 2);
+        // Hovered, it explains itself; a pad's crosshair reaches it as a control.
+        let draws = screen.draw(&m, (cx, cy), 0, 0);
+        assert!(draws.iter().any(|d| matches!(d, Draw::Tooltip { .. })));
+        crate::widgets::end_frame(crate::widgets::generation() + 1);
+        let size = OPTIONS_SIZE as f32;
+        let button = [bx as f32, by as f32, size, size];
+        let targets = crate::widgets::last_targets();
+        assert!(targets.iter().any(|t| t.rect == button), "{targets:?}");
+        assert_eq!(
+            screen.click(&m, cx as f64, cy as f64),
+            Action::Options("file/Configurable".into())
+        );
+        // The press opened the options, it did not move the pack.
+        assert!(screen.commit().is_empty());
+    }
+
     /// Programmer Art and High Contrast draw their own `pack.png`; a pack
     /// without one keeps `unknown_pack`.
     #[test]
     fn drawn_icons_take_atlas_slots() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let dirt = load_icon(&png(1, 1, &[134, 96, 67, 255])).unwrap();
         let contrast = load_icon(&png(1, 1, &[0, 0, 0, 255])).unwrap();
@@ -1805,7 +2060,7 @@ mod icon_tests {
             pack("file/Iconless", None),
         ];
         let screen = PackScreen::new(&m, tr("resourcePack.title"), 480, 320, false, packs, &[]);
-        let mut draws = screen.draw(&m, (0, 0), 0);
+        let mut draws = screen.draw(&m, (0, 0), 0, 0);
         let mut patches = Vec::new();
         screen.bind_icons(&mut draws, &atlas, &mut patches);
         let icons: Vec<&str> = draws
@@ -1847,9 +2102,7 @@ mod click_sound_tests {
 
     #[test]
     fn a_cards_parts_do_not_overlap_each_other() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         // Both a wide window (two columns) and a narrow one (one column).
         for (w, h) in [(480, 320), (260, 320)] {
@@ -1887,10 +2140,9 @@ mod click_sound_tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn the_browsers_search_button_submits_what_was_typed() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let mut screen = PackScreen::new(
             &m,
@@ -1902,13 +2154,10 @@ mod click_sound_tests {
             &[],
         );
         screen.browsing_allowed = true;
-        // The Catalog button opens the browser.
-        let (ax, ay, _, _) = screen.footer_buttons()[1];
+        // The Add button opens the browser.
+        let (ax, ay) = screen.add_button(&m);
         screen.click(&m, f64::from(ax) + 2.0, f64::from(ay) + 2.0);
-        assert!(
-            screen.browser.is_some(),
-            "the Catalog button opens the browser"
-        );
+        assert!(screen.browser.is_some(), "the Add button opens the browser");
         // Typing reaches the browser's own box, not the pack filter.
         screen.type_text(&m, "blue");
         assert_eq!(screen.browser_search.value, "blue");
@@ -1928,143 +2177,8 @@ mod click_sound_tests {
     }
 
     #[test]
-    fn the_catalog_sits_between_open_folder_and_done_and_the_browser_scrolls_by_row() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
-        let m = Measure(&atlas.font);
-        let mut screen = PackScreen::new(
-            &m,
-            tr("resourcePack.title"),
-            480,
-            320,
-            false,
-            Vec::new(),
-            &[],
-        );
-        assert_eq!(screen.footer_buttons().len(), 2);
-        screen.browsing_allowed = true;
-        let kinds: Vec<Footer> = screen.footer_buttons().iter().map(|b| b.3).collect();
-        assert_eq!(kinds, [Footer::Folder, Footer::Catalog, Footer::Done]);
-        let buttons = screen.footer_buttons();
-        for pair in buttons.windows(2) {
-            assert!(pair[0].0 + pair[0].2 <= pair[1].0, "footer buttons overlap");
-        }
-        screen.open_browser(&m);
-        let hit = |i: usize| crate::pack_browser::Hit {
-            id: format!("p{i}"),
-            title: format!("Pack {i}"),
-            author: String::new(),
-            description: String::new(),
-            downloads: 0,
-            icon_url: String::new(),
-        };
-        {
-            let b = screen.browser.as_mut().unwrap();
-            b.hits = (0..20).map(hit).collect();
-            b.total = 90;
-            b.busy = false;
-        }
-        let max = screen.browser_max_scroll();
-        assert!(max > 0.0, "twenty cards do not fit one screen");
-        let before = screen.lists[0].scroll;
-        screen.scroll(240.0, 160.0, -1.0);
-        assert!(screen.browser_scroll > 0.0 && screen.browser_scroll < f64::from(ROW_H));
-        assert_eq!(
-            screen.lists[0].scroll, before,
-            "the pack lists behind must not scroll"
-        );
-        for _ in 0..500 {
-            screen.scroll(240.0, 160.0, -1.0);
-        }
-        assert_eq!(screen.browser_scroll, max, "the last card can be reached");
-        let (last_card, _, _, _) = screen.card_box(19);
-        let (_, py, _, ph) = screen.browser_area();
-        assert!(last_card >= 0 && screen.card_box(19).1 + ROW_H <= py + ph + 1);
-        for _ in 0..1000 {
-            screen.scroll(240.0, 160.0, 1.0);
-        }
-        assert_eq!(screen.browser_scroll, 0.0);
-    }
-
-    #[test]
-    fn the_scroll_bar_can_be_dragged_and_the_page_buttons_turn_pages() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
-        let m = Measure(&atlas.font);
-        let mut screen = PackScreen::new(
-            &m,
-            tr("resourcePack.title"),
-            480,
-            320,
-            false,
-            Vec::new(),
-            &[],
-        );
-        screen.browsing_allowed = true;
-        screen.open_browser(&m);
-        {
-            let b = screen.browser.as_mut().unwrap();
-            b.hits = (0..20)
-                .map(|i| crate::pack_browser::Hit {
-                    id: format!("p{i}"),
-                    title: String::new(),
-                    author: String::new(),
-                    description: String::new(),
-                    downloads: 0,
-                    icon_url: String::new(),
-                })
-                .collect();
-            b.total = 90;
-            b.busy = false;
-        }
-        let (track, thumb) = screen.browser_bar();
-        let x = f64::from(track.0 + 2);
-        screen.click(&m, x, f64::from(thumb.1 + 2));
-        assert!(screen.browser_bar_held.is_some());
-        screen.drag(f64::from(track.1 + track.3));
-        assert_eq!(
-            screen.browser_scroll,
-            screen.browser_max_scroll(),
-            "dragged to the end"
-        );
-        screen.release();
-        assert!(screen.browser_bar_held.is_none());
-        screen.click(&m, x, f64::from(track.1 + 1));
-        screen.release();
-        assert!(
-            screen.browser_scroll < screen.browser_max_scroll(),
-            "a click on the track jumps"
-        );
-
-        let (_, next, _) = screen.pager();
-        screen.click(&m, f64::from(next.0 + 2), f64::from(next.1 + 2));
-        assert_eq!(screen.browser.as_ref().unwrap().page, 1);
-        assert_eq!(screen.browser_scroll, 0.0, "a new page starts at the top");
-        let (prev, _, _) = screen.pager();
-        screen.browser.as_mut().unwrap().busy = false;
-        screen.click(&m, f64::from(prev.0 + 2), f64::from(prev.1 + 2));
-        assert_eq!(screen.browser.as_ref().unwrap().page, 0);
-    }
-
-    #[test]
-    fn a_jpeg_icon_is_decoded_like_a_png_one() {
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
-            .encode(&[200u8; 8 * 8 * 3], 8, 8, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        let icon = load_icon(&jpeg).expect("a JPEG icon loads");
-        assert_eq!(icon.len(), (PACK_ICON_SIZE * PACK_ICON_SIZE * 4) as usize);
-        assert!(icon[0].abs_diff(200) < 6 && icon[3] == 255);
-        assert!(load_icon(b"not an image").is_none());
-    }
-
-    #[test]
     fn only_footer_and_confirmation_buttons_request_a_click_sound() {
-        let atlas =
-            crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets"))
-                .unwrap();
+        let atlas = test_atlas();
         let m = Measure(&atlas.font);
         let title = tr("resourcePack.title");
         let mut screen = PackScreen::new(&m, title, 480, 320, false, Vec::new(), &[]);
@@ -2088,7 +2202,7 @@ mod click_sound_tests {
             );
         }
         screen.confirm = Some(Confirm {
-            id: "incompatible".into(),
+            action: ConfirmAction::Select("incompatible".into()),
             title: Text::literal("Confirm"),
             message: Text::literal("Use this pack?"),
         });
@@ -2109,5 +2223,350 @@ mod click_sound_tests {
             Action::None
         );
         assert!(!screen.confirming());
+    }
+}
+
+#[cfg(test)]
+mod footer_label_tests {
+    use super::*;
+    use crate::lang::{self, Language};
+
+    /// The footer drawn with these labels (no global language involved) and
+    /// the footer buttons' positions.
+    fn footer(
+        atlas: &HudAtlas,
+        open_folder: &Text,
+        done: &Text,
+        now_ms: i64,
+    ) -> (Vec<Draw>, [(i32, i32); 2]) {
+        let m = Measure(&atlas.font);
+        let screen = PackScreen::new(&m, Text::literal("Packs"), 480, 320, false, Vec::new(), &[]);
+        let mut out = Vec::new();
+        screen.draw_footer(&mut out, &m, (0, 0), now_ms, [open_folder, done]);
+        (out, screen.footer())
+    }
+    /// Every label drawn in `[bx + 2, bx + 148] x [by, by + 20]` of its button:
+    /// the scissor of a scrolling one is that box, and the text sits between
+    /// the scissor's calls.
+    fn assert_labels_stay_in_their_buttons(draws: &[Draw], buttons: &[(i32, i32)]) -> usize {
+        let mut scissors = 0;
+        let mut open = None;
+        let mut button = 0;
+        for d in draws {
+            match d {
+                Draw::Sprite { x, y, .. } => {
+                    button = buttons.iter().position(|b| *b == (*x, *y)).unwrap();
+                }
+                Draw::Scissor { x0, y0, x1, y1 } => {
+                    let (bx, by) = buttons[button];
+                    assert_eq!([*x0, *y0, *x1, *y1], [bx + 2, by, bx + 148, by + 20]);
+                    assert!(open.replace(()).is_none());
+                    scissors += 1;
+                }
+                Draw::NoScissor => assert!(open.take().is_some()),
+                _ => {}
+            }
+        }
+        assert!(open.is_none());
+        scissors
+    }
+
+    /// The Resource Packs footer with a label wider than its 150 px button
+    /// does not panic and scrolls; the short "Done" keeps its centre.
+    #[test]
+    fn a_footer_label_wider_than_its_button_scrolls() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let wide = Text::literal("Otvori papku s paketami resursov, i jos nesto");
+        assert!(m.width(&wide) > 146);
+        let (draws, buttons) = footer(&atlas, &wide, &Text::literal("Done"), 0);
+        assert_eq!(assert_labels_stay_in_their_buttons(&draws, &buttons), 1);
+        // The clock moves it.
+        let x = |draws: &[Draw]| {
+            draws
+                .iter()
+                .find_map(|d| match d {
+                    Draw::Text { x, .. } => Some(*x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (later, _) = footer(&atlas, &wide, &Text::literal("Done"), 2000);
+        assert_ne!(x(&draws), x(&later));
+        // Both too wide: both scroll.
+        let (draws, buttons) = footer(&atlas, &wide, &wide, 0);
+        assert_eq!(assert_labels_stay_in_their_buttons(&draws, &buttons), 2);
+    }
+
+    /// The real language files: the Resource Packs footer in each of the 143
+    /// languages draws without a panic, and in the ones whose "Open Pack
+    /// Folder" is wider than the button (Afrikaans and Macedonian among them,
+    /// the crash of #6129) it scrolls. A local `Language` per file: the global
+    /// language stays as it was.
+    #[test]
+    #[ignore = "daily"]
+    fn the_footer_draws_in_every_language_file() {
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client/26.4.1")
+            });
+        let atlas = crate::hud::HudAtlas::build(
+            &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
+        )
+        .unwrap();
+        let m = Measure(&atlas.font);
+        let before = lang::code();
+        let mut codes: Vec<String> = std::fs::read_dir(root.join("assets/minecraft/lang"))
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().into_string().ok()?;
+                name.strip_suffix(".json").map(str::to_owned)
+            })
+            .collect();
+        codes.sort();
+        assert!(codes.len() >= 143, "{}", codes.len());
+        let mut scrolling = Vec::new();
+        for code in &codes {
+            let language = Language::load(&[&root], code);
+            let label = |key| Text::literal(language.get(key).unwrap_or(key));
+            let (open_folder, done) = (label("pack.openFolder"), label("gui.done"));
+            for now_ms in [0, 700, 1300, 5000] {
+                let (draws, buttons) = footer(&atlas, &open_folder, &done, now_ms);
+                let n = assert_labels_stay_in_their_buttons(&draws, &buttons);
+                assert_eq!(
+                    n,
+                    [&open_folder, &done]
+                        .iter()
+                        .filter(|t| m.width(t) > 146)
+                        .count(),
+                    "{code}"
+                );
+                if now_ms == 0 && n > 0 {
+                    scrolling.push(code.as_str());
+                }
+            }
+        }
+        for code in ["af_za", "mk_mk"] {
+            assert!(scrolling.contains(&code), "{code} not in {scrolling:?}");
+        }
+        assert_eq!(lang::code(), before, "the global language was left alone");
+    }
+}
+
+#[cfg(test)]
+mod icon_slot_tests {
+    use super::*;
+
+    /// `count` packs with an icon each, the pixels of icon `i` all `i`.
+    fn packs(count: usize) -> Vec<PackInfo> {
+        let side = PACK_ICON_SIZE as usize;
+        (0..count)
+            .map(|i| PackInfo {
+                id: format!("file/pack{i:03}"),
+                title: Text::literal(format!("pack{i:03}")),
+                description: Text::literal(""),
+                description_style: Style::default(),
+                source: Source::BuiltIn,
+                compat: Compat::Compatible,
+                icon: Some(vec![i as u8; side * side * 4].into()),
+                required: false,
+                position: Position::Top,
+                fixed: false,
+                hidden: false,
+            })
+            .collect()
+    }
+
+    /// One frame as `options_ui` draws it: the calls, then the icons bound. The icons drawn
+    /// (their texture keys before binding), the textures after, and the patches sent.
+    fn frame(screen: &PackScreen, atlas: &HudAtlas) -> (Vec<String>, Vec<String>, Vec<Patch>) {
+        let m = Measure(&atlas.font);
+        let mut draws = screen.draw(&m, (0, 0), 0, 0);
+        let drawn: Vec<String> = draws
+            .iter()
+            .filter_map(|d| match d {
+                Draw::Blit { texture, .. } if screen.icons.contains_key(texture) => {
+                    Some(texture.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut patches = Vec::new();
+        screen.bind_icons(&mut draws, atlas, &mut patches);
+        let bound = draws
+            .iter()
+            .filter_map(|d| match d {
+                Draw::Blit { texture, .. } if texture.contains("pack-icon") => {
+                    Some(texture.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        (drawn, bound, patches)
+    }
+
+    /// Only the available list has packs: one row of 36 for each of `count` icons fits in a
+    /// window `height` high.
+    /// `AbstractScrollArea.extractScrollbar`: over a held pack list's bar the
+    /// pointer asks to resize vertically, at rest it points.
+    #[test]
+    fn the_pack_scrollbar_asks_for_its_cursor() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let mut screen = screen(&m, 30, 200);
+        let l = &screen.lists[0];
+        assert!(l.scrollable());
+        let at = (l.scroll_bar_x() + 2, l.y + 8);
+        let _ = crate::widgets::take_cursor();
+        screen.draw(&m, at, 0, 0);
+        assert_eq!(
+            crate::widgets::take_cursor(),
+            crate::widgets::Cursor::PointingHand
+        );
+        screen.lists[0].held = Some(f64::from(at.1));
+        screen.draw(&m, at, 0, 0);
+        assert_eq!(
+            crate::widgets::take_cursor(),
+            crate::widgets::Cursor::ResizeNs
+        );
+    }
+    fn screen(m: &Measure, count: usize, height: i32) -> PackScreen {
+        PackScreen::new(
+            m,
+            tr("resourcePack.title"),
+            480,
+            height,
+            false,
+            packs(count),
+            &[],
+        )
+    }
+
+    /// A 120 px window leaves a 38 px pack list, under the 32 px scroller
+    /// minimum plus the 8 px margin: the Java clamp keeps the last 8 px of the
+    /// list, and neither drawing nor dragging the bar panics on crossed bounds.
+    #[test]
+    fn a_short_pack_list_keeps_a_whole_scroller() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let mut screen = screen(&m, 30, 120);
+        assert_eq!(screen.lists[0].height, 38);
+        assert_eq!(screen.lists[0].scroller_thumb(), 30);
+        assert!(screen.lists[0].scrollable());
+        let max = screen.lists[0].max_scroll() as f64;
+        // The bar is drawn: this used to panic with min 32 and max 30.
+        assert!(!screen.draw(&m, (0, 0), 0, 0).is_empty());
+        // Dragging one pixel moves the list by max_scroll / 8: the 38 px list
+        // minus the 8 px margin, not the 6 px the 32 px minimum would leave.
+        let l = &mut screen.lists[0];
+        l.held = Some(f64::from(l.y + 1));
+        l.drag(f64::from(l.y + 2));
+        assert_eq!(l.scroll, max / 8.0);
+    }
+
+    /// Every frame sent every drawn icon again (a 128 by 128 RGBA copy each) into the same
+    /// atlas, which keeps what it is given: an icon is sent when it takes a slot, once.
+    #[test]
+    fn an_icon_is_sent_once_and_not_every_frame() {
+        let atlas = test_atlas();
+        let screen = screen(&Measure(&atlas.font), 5, 400);
+        let (drawn, bound, patches) = frame(&screen, &atlas);
+        assert_eq!((drawn.len(), bound.len(), patches.len()), (5, 5, 5));
+        for again in 0..3 {
+            let (_, rebound, resent) = frame(&screen, &atlas);
+            assert_eq!(rebound, bound, "frame {again}");
+            assert_eq!(resent.len(), 0, "frame {again}");
+        }
+    }
+
+    /// More icons drawn in one frame than there are slots: the first 64 get one, the rest keep
+    /// `unknown_pack`, and the next frame does not move them or send anything.
+    #[test]
+    fn past_the_slots_in_one_frame_the_rest_keep_unknown_pack() {
+        let atlas = test_atlas();
+        let screen = screen(&Measure(&atlas.font), PACK_ICON_SLOTS + 6, 4000);
+        let (drawn, bound, patches) = frame(&screen, &atlas);
+        assert_eq!(
+            drawn.len(),
+            PACK_ICON_SLOTS + 6,
+            "the window shows every row"
+        );
+        assert_eq!(
+            (bound.len(), patches.len()),
+            (PACK_ICON_SLOTS, PACK_ICON_SLOTS)
+        );
+        let (_, rebound, resent) = frame(&screen, &atlas);
+        assert_eq!((rebound, resent.len()), (bound, 0));
+    }
+
+    /// Scrolling through more packs than slots: every icon drawn gets a slot, each one is sent
+    /// once on the way down, and a frame that draws what the last one drew sends nothing.
+    #[test]
+    fn scrolling_sends_only_the_icons_that_come_into_view() {
+        let atlas = test_atlas();
+        let m = Measure(&atlas.font);
+        let mut screen = screen(&m, 70, 330);
+        let mut seen = std::collections::HashSet::new();
+        let mut sent = 0;
+        // 150 wheel steps of 18 are more than the 2520 high list.
+        for step in 0..150 {
+            let (drawn, bound, patches) = frame(&screen, &atlas);
+            assert_eq!(bound.len(), drawn.len(), "step {step}: none falls back");
+            let new = drawn.iter().filter(|t| seen.insert((*t).clone())).count();
+            assert_eq!(patches.len(), new, "step {step}");
+            sent += patches.len();
+            assert_eq!(frame(&screen, &atlas).2.len(), 0, "step {step}: same view");
+            screen.scroll(100.0, 200.0, -1.0);
+        }
+        assert_eq!((seen.len(), sent), (70, 70));
+    }
+
+    /// The slot of the icon drawn longest ago is the one taken, and the icon that left it is
+    /// sent again when it comes back.
+    #[test]
+    fn the_icon_drawn_longest_ago_gives_up_its_slot() {
+        let icons: Vec<Arc<[u8]>> = packs(PACK_ICON_SLOTS + 1)
+            .into_iter()
+            .map(|p| p.icon.unwrap())
+            .collect();
+        let mut slots = IconSlots::default();
+        let key = |i: usize| format!("k{i}");
+        slots.begin(&test_atlas());
+        for i in 0..PACK_ICON_SLOTS {
+            assert_eq!(slots.slot_for(&key(i), &icons[i]), Some((i, true)));
+        }
+        // The next frame draws icon 0 first, then a new one: slot 1, the oldest left, is taken.
+        slots.frame += 1;
+        assert_eq!(slots.slot_for(&key(0), &icons[0]), Some((0, false)));
+        assert_eq!(
+            slots.slot_for("new", &icons[PACK_ICON_SLOTS]),
+            Some((1, true))
+        );
+        // Icon 1 comes back: it is sent again, into the slot of the next oldest.
+        assert_eq!(slots.slot_for(&key(1), &icons[1]), Some((2, true)));
+    }
+
+    /// New pixels under the same key take the same slot and are sent; a new atlas holds none
+    /// of the icons, so all are sent again.
+    #[test]
+    fn changed_pixels_and_a_new_atlas_send_again() {
+        let atlas = test_atlas();
+        let mut screen = screen(&Measure(&atlas.font), 3, 400);
+        let (_, bound, patches) = frame(&screen, &atlas);
+        assert_eq!(patches.len(), 3);
+        let key = icon_texture("file/pack001");
+        screen
+            .icons
+            .insert(key, vec![200; patches[1].rgba.len()].into());
+        let (_, rebound, resent) = frame(&screen, &atlas);
+        assert_eq!(rebound, bound);
+        assert_eq!(resent.len(), 1);
+        assert_eq!((resent[0].x, resent[0].y), (patches[1].x, patches[1].y));
+        assert_eq!(resent[0].rgba[0], 200);
+        let other = test_atlas();
+        assert_ne!(other.revision, atlas.revision);
+        assert_eq!(frame(&screen, &other).2.len(), 3);
     }
 }

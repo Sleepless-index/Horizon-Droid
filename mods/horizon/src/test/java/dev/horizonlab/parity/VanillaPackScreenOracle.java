@@ -1,7 +1,7 @@
 package dev.horizonlab.parity;
 
 import com.google.gson.*;
-import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import net.minecraft.client.gui.GuiPipeline;
 import com.mojang.serialization.JsonOps;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -24,8 +24,10 @@ import net.minecraft.client.gui.screens.packs.PackSelectionScreen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.sounds.SoundManager;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
+import net.minecraft.network.chat.FormattedText;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.PackLocationInfo;
 import net.minecraft.server.packs.PackSelectionConfig;
@@ -49,7 +51,10 @@ import org.joml.Matrix3x2fStack;
  * as Gui.setScreen does: the old screen loses focus, the new one is
  * initialised or repositioned). The screen shown at the end is drawn
  * (Screen.extractRenderState: its widgets, then the tooltip) and every
- * GuiGraphicsExtractor call is recorded.
+ * GuiGraphicsExtractor call is recorded. The case's language ("lang", over
+ * en_us, from the prepared assets) and clock ("now", Util.getMillis) are set
+ * first: a button label wider than its button scrolls with the clock
+ * (ActiveTextCollector.defaultScrollingHelper), drawn with a scissor of its own.
  *
  * Input lines: case JSON. Output lines: {screen, draws} or {error}.
  */
@@ -57,6 +62,8 @@ public final class VanillaPackScreenOracle {
     static Object unsafe;
     static Method allocate;
     static Font font;
+    static Path assets;
+    static final Map<String, Language> LANGUAGES = new HashMap<>();
 
     @SuppressWarnings("unchecked")
     static <T> T alloc(Class<T> type) throws Exception {
@@ -112,9 +119,12 @@ public final class VanillaPackScreenOracle {
         JsonArray draws;
         Matrix3x2fStack stack;
         int width, height;
+        int mouseX, mouseY;
         private Capture() { super(null, null, 0, 0); }
         @Override public int guiWidth() { return width; }
         @Override public int guiHeight() { return height; }
+        @Override public int mouseX() { return mouseX; }
+        @Override public int mouseY() { return mouseY; }
         @Override public Matrix3x2fStack pose() { return stack; }
         @Override public void nextStratum() { add("stratum"); }
         @Override public void requestCursor(com.mojang.blaze3d.platform.cursor.CursorType type) { }
@@ -135,7 +145,7 @@ public final class VanillaPackScreenOracle {
             o.addProperty("x0", x0); o.addProperty("y0", y0); o.addProperty("x1", x1); o.addProperty("y1", y1);
         }
         @Override public void disableScissor() { add("noscissor"); }
-        @Override public void fill(RenderPipeline p, int x0, int y0, int x1, int y1, int color) {
+        @Override public void fill(GuiPipeline p, int x0, int y0, int x1, int y1, int color) {
             var o = add("fill");
             o.addProperty("x0", Math.min(x0, x1)); o.addProperty("y0", Math.min(y0, y1));
             o.addProperty("x1", Math.max(x0, x1)); o.addProperty("y1", Math.max(y0, y1));
@@ -145,13 +155,13 @@ public final class VanillaPackScreenOracle {
             var o = add("highlight");
             o.addProperty("x0", x0); o.addProperty("y0", y0); o.addProperty("x1", x1); o.addProperty("y1", y1);
         }
-        @Override public void blitSprite(RenderPipeline p, Identifier id, int x, int y, int w, int h, int color) {
+        @Override public void blitSprite(GuiPipeline p, Identifier id, int x, int y, int w, int h, int color) {
             var o = add("sprite");
             o.addProperty("sprite", id.getPath());
             o.addProperty("x", x); o.addProperty("y", y); o.addProperty("w", w); o.addProperty("h", h);
             o.addProperty("color", color);
         }
-        @Override public void blit(RenderPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int srcW, int srcH, int texW, int texH, int color) {
+        @Override public void blit(GuiPipeline p, Identifier texture, int x, int y, float u, float v, int w, int h, int srcW, int srcH, int texW, int texH, int color) {
             var o = add("blit");
             o.addProperty("texture", texture.getPath());
             o.addProperty("x", x); o.addProperty("y", y); o.addProperty("w", w); o.addProperty("h", h);
@@ -175,7 +185,12 @@ public final class VanillaPackScreenOracle {
                 @Override public void defaultParameters(Parameters p) { parameters = p; }
                 @Override public void accept(TextAlignment alignment, int anchorX, int y, Parameters p, FormattedCharSequence text) {
                     int left = alignment.calculateLeft(anchorX, font, text);
+                    // A scrolling label's own scissor (defaultScrollingHelper's withScissor),
+                    // recorded around it as Horizon draws it.
+                    var scissor = p.scissor();
+                    if (scissor != null) self.enableScissor(scissor.left(), scissor.top(), scissor.right(), scissor.bottom());
                     if (net.minecraft.util.ARGB.as8BitChannel(p.opacity()) != 0) self.text(text, left, y, net.minecraft.util.ARGB.white(p.opacity()), true);
+                    if (scissor != null) self.disableScissor();
                 }
                 @Override public void acceptScrolling(Component m, int cx, int l, int r, int t, int b, Parameters p) {
                     defaultScrollingHelper(m, cx, l, r, t, b, font.width(m), 9, p);
@@ -187,6 +202,10 @@ public final class VanillaPackScreenOracle {
         }
         @Override public ActiveTextCollector textRenderer(GuiGraphicsExtractor.HoveredTextEffects effects, java.util.function.Consumer<net.minecraft.network.chat.Style> consumer) {
             return collector(1.0F);
+        }
+        @Override public void setTooltipForNextFrame(Font font, List<FormattedCharSequence> lines, Optional<TooltipComponent> image,
+                                                     ClientTooltipPositioner positioner, int x, int y, boolean replace, Identifier style, int extraSpace) {
+            setTooltipForNextFrame(font, lines, image, positioner, x, y, replace, style);
         }
         @Override public void setTooltipForNextFrame(Font font, List<FormattedCharSequence> lines, Optional<TooltipComponent> image,
                                                      ClientTooltipPositioner positioner, int x, int y, boolean replace, Identifier style) {
@@ -225,6 +244,17 @@ public final class VanillaPackScreenOracle {
     public static final class NoKeyboard extends net.minecraft.client.KeyboardHandler {
         private NoKeyboard() { super(null); }
         @Override public void resubmitLastPreeditEvent(net.minecraft.client.gui.components.events.GuiEventListener e) { }
+    }
+
+    /**
+     * The pointer at the case's mouse position: since 26.4 a list's hovered entry is not found while
+     * drawing but by AbstractSelectionList.update (every frame, before the draw), which reads it here.
+     */
+    public static final class FixedMouse extends net.minecraft.client.MouseHandler {
+        double x, y;
+        private FixedMouse() { super(null); }
+        @Override public double getScaledXPos(com.mojang.blaze3d.platform.Window window) { return x; }
+        @Override public double getScaledYPos(com.mojang.blaze3d.platform.Window window) { return y; }
     }
 
     /** Gui.setScreen without the window: the screen shown, focus cleared on the old one. */
@@ -292,8 +322,32 @@ public final class VanillaPackScreenOracle {
         return new Pack(location, null, metadata, config);
     }
 
+    /** ClientLanguage.loadFrom of en_us and then `code`, from the prepared assets. */
+    static Language language(String code) {
+        if (code.equals(Language.DEFAULT)) return Language.DEFAULT_INSTANCE;
+        return LANGUAGES.computeIfAbsent(code, k -> {
+            Map<String, String> map = new HashMap<>();
+            for (String c : List.of(Language.DEFAULT, k)) {
+                try (var in = Files.newInputStream(assets.resolve("minecraft/lang/" + c + ".json"))) {
+                    Language.loadFromJson(in, map::put);
+                } catch (java.io.IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }
+            return new Language() {
+                @Override public String getOrDefault(String id, String fallback) { return map.getOrDefault(id, fallback); }
+                @Override public boolean has(String id) { return map.containsKey(id); }
+                @Override public boolean isDefaultRightToLeft() { return false; }
+                @Override public FormattedCharSequence getVisualOrder(FormattedText text) { return Language.DEFAULT_INSTANCE.getVisualOrder(text); }
+            };
+        });
+    }
+
     static JsonObject run(JsonObject c, Minecraft mc, StubGui gui) throws Exception {
         int width = c.get("width").getAsInt(), height = c.get("height").getAsInt();
+        Language.inject(language(c.has("lang") ? c.get("lang").getAsString() : Language.DEFAULT));
+        long now = c.has("now") ? c.get("now").getAsLong() : 0L;
+        Util.setTimeSource(() -> now * 1_000_000L);
         gui.width = width;
         gui.height = height;
         gui.current = null;
@@ -313,13 +367,17 @@ public final class VanillaPackScreenOracle {
         gui.setScreen(screen);
         // PackSelectionScreen.loadPackIcon: a pack with a pack.png gets its own texture.
         @SuppressWarnings("unchecked")
-        var iconMap = (Map<String, Identifier>) field(PackSelectionScreen.class, "packIcons").get(screen);
+        var iconMap = (Map<String, Object>) field(PackSelectionScreen.class, "packIcons").get(screen);
         iconMap.clear();
+        var iconClass = Class.forName("net.minecraft.client.gui.screens.packs.PackSelectionScreen$PackIcon");
+        var iconCtor = iconClass.getDeclaredConstructor(Class.forName("net.minecraft.client.renderer.texture.TextureResources"), Identifier.class);
+        iconCtor.setAccessible(true);
         for (var e : icons.entrySet()) {
             String id = e.getKey();
-            iconMap.put(id, e.getValue()
+            var location = e.getValue()
                 ? Identifier.withDefaultNamespace("pack/" + Util.sanitizeName(id, Identifier::validPathChar) + "/" + com.google.common.hash.Hashing.sha1().hashUnencodedChars(id) + "/icon")
-                : Identifier.withDefaultNamespace("textures/misc/unknown_pack.png"));
+                : Identifier.withDefaultNamespace("textures/misc/unknown_pack.png");
+            iconMap.put(id, iconCtor.newInstance(null, location));
         }
         var search = (EditBox) field(PackSelectionScreen.class, "search").get(screen);
         var info = new MouseButtonInfo(1, 0);
@@ -327,6 +385,11 @@ public final class VanillaPackScreenOracle {
             var o = a.getAsJsonObject();
             Screen s = gui.current;
             switch (o.get("type").getAsString()) {
+                case "drop" -> {
+                    var paths = new ArrayList<Path>();
+                    for (var path : o.getAsJsonArray("paths")) paths.add(Path.of(path.getAsString()));
+                    screen.onFilesDrop(paths);
+                }
                 case "click" -> {
                     var event = new MouseButtonEvent(o.get("x").getAsDouble(), o.get("y").getAsDouble(), info);
                     // Never press Open Pack Folder: it opens a file manager.
@@ -357,7 +420,14 @@ public final class VanillaPackScreenOracle {
         g.stack = new Matrix3x2fStack(16);
         g.width = width;
         g.height = height;
-        shown.extractRenderState(g, c.getAsJsonArray("mouse").get(0).getAsInt(), c.getAsJsonArray("mouse").get(1).getAsInt(), 1.0F);
+        g.mouseX = c.getAsJsonArray("mouse").get(0).getAsInt();
+        g.mouseY = c.getAsJsonArray("mouse").get(1).getAsInt();
+        // The frame's update pass (Screen.update), which finds the entry under the pointer.
+        var pointer = (FixedMouse) field(Minecraft.class, "mouseHandler").get(mc);
+        pointer.x = g.mouseX;
+        pointer.y = g.mouseY;
+        shown.update(net.minecraft.client.DeltaTracker.ZERO);
+        shown.extractRenderState(g);
         var result = new JsonObject();
         result.addProperty("screen", shown == screen ? "packs" : shown instanceof ConfirmScreen ? "confirm" : shown.getClass().getSimpleName());
         result.add("draws", g.draws);
@@ -370,13 +440,15 @@ public final class VanillaPackScreenOracle {
         unsafeField.setAccessible(true);
         unsafe = unsafeField.get(null);
         allocate = unsafe.getClass().getMethod("allocateInstance", Class.class);
-        font = ParityFont.createDefault(ParityFont.resources(Path.of(args[2])));
+        assets = Path.of(args[2]);
+        font = ParityFont.createDefault(ParityFont.resources(assets));
         Minecraft mc = alloc(Minecraft.class);
         put(mc, Minecraft.class, "font", font);
         put(mc, Minecraft.class, "lastInputType", InputType.MOUSE);
         put(mc, Minecraft.class, "textInputManager", new NoTextInput());
         put(mc, Minecraft.class, "soundManager", alloc(NoSound.class));
         put(mc, Minecraft.class, "keyboardHandler", alloc(NoKeyboard.class));
+        put(mc, Minecraft.class, "mouseHandler", alloc(FixedMouse.class));
         var gui = alloc(StubGui.class);
         put(mc, Minecraft.class, "gui", gui);
         field(Minecraft.class, "instance").set(null, mc);

@@ -10,7 +10,7 @@ public final class VanillaClimbingOracle {
     static String text(BlockPos p){return p.getX()+" "+p.getY()+" "+p.getZ();}
     static final class Data {JsonObject op;PrintWriter out;int calls;BlockPos position;Actor actor;
         void query(String s){out.println(s);int n=calls++;if(n==op.get("fail").getAsInt())throw new Stop();if(n==op.get("mutate_at").getAsInt()){position=new BlockPos(31,32,33);try{last.set(actor,Optional.of(new BlockPos(-8,-9,-10)));}catch(ReflectiveOperationException e){throw new AssertionError(e);}}}}
-    static final class Level extends net.minecraft.server.level.ServerLevel {Data d;Level(){super(null,null,null,null,null,null,false,0L,List.of(),false);}@Override public BlockState getBlockState(BlockPos p){d.query("below "+text(p));return Block.stateById(d.op.get("below").getAsInt());}}
+    static final class Level extends net.minecraft.server.level.ServerLevel {Data d;Level(){super(null,null,null,null,null,null,List.of(),false);}@Override public BlockState getBlockState(BlockPos p){d.query("below "+text(p));return Block.stateById(d.op.get("below").getAsInt());}}
     static final class Actor extends net.minecraft.world.entity.decoration.ArmorStand {Data d;Actor(){super(null,null);}void configure(Level l){setLevel(l);}
         @Override public boolean isSpectator(){d.query("spectator");return d.op.get("spectator").getAsBoolean();}
         @Override public BlockPos blockPosition(){d.query("position");return d.position;}
@@ -20,7 +20,7 @@ public final class VanillaClimbingOracle {
         var states=new ListTag();var defaults=new CompoundTag();var trapdoors=new JsonArray();var trapdoorStates=new JsonArray();var ladderStates=new JsonArray();var names=new JsonObject();
         for(var block:BuiltInRegistries.BLOCK){String name=BuiltInRegistries.BLOCK.getKey(block).toString();defaults.putInt(name,Block.getId(block.defaultBlockState()));names.addProperty(name,Block.getId(block.defaultBlockState()));if(block instanceof TrapDoorBlock)trapdoors.add(name);}
         for(var state:Block.BLOCK_STATE_REGISTRY){states.add(BlockState.FULL_CODEC.encodeStart(NbtOps.INSTANCE,state).getOrThrow());if(state.getBlock() instanceof TrapDoorBlock)trapdoorStates.add(Block.getId(state));if(state.is(Blocks.LADDER))ladderStates.add(Block.getId(state));}
-        var data=new CompoundTag();data.putInt("DataVersion",net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version());data.put("states",states);data.put("defaults",defaults);try(var out=new DataOutputStream(Files.newOutputStream(dir.resolve("block-registry.nbt")))){NbtIo.write(data,out);}
+        var data=new CompoundTag();data.putInt("DataVersion",net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version());data.put("states",states);data.put("defaults",defaults);try(var out=new DataOutputStream(new java.io.BufferedOutputStream(Files.newOutputStream(dir.resolve("block-registry.nbt"))))){NbtIo.write(data,out);}
         var info=new JsonObject();info.addProperty("states",states.size());info.add("defaults",names);info.add("trapdoors",trapdoors);info.add("trapdoor_states",trapdoorStates);info.add("ladder_states",ladderStates);info.add("climbable",climb);info.add("glide_through",glide);Files.writeString(dir.resolve("info.json"),info.toString());
     }
     public static void main(String[] args)throws Exception{

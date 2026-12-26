@@ -1,12 +1,19 @@
-//! A disposable, versioned snapshot of resolved behaviour tables.
+//! Disposable, versioned snapshots of resolved data: the behaviour tables
+//! and the block-state registry.
 //!
 //! The source resources remain authoritative. Failed reads, unsupported
 //! versions, corrupt payloads and write failures always use the normal loader.
-//! The snapshot lives in the game's own cache folder ([`set_dir`]), never in the
+//! Snapshots live in the game's own cache folder ([`set_dir`]), never in the
 //! resource folder: that one is shared by worktrees and copied between installed
-//! versions by the launcher. Its key includes the running executable, so a build
-//! that resolves the tables differently never reads another build's snapshot.
+//! versions by the launcher. A snapshot's key is its format version plus
+//! digests of exactly the resource files and registry it is resolved from —
+//! never a build or lockfile hash — so unrelated code or dependency edits keep
+//! the snapshots, while changed resources miss. Loader or layout changes must
+//! therefore bump the format version (`VERSION`, `REGISTRY_VERSION`, and the
+//! caller versions of the `shared`/`keyed` snapshots): no build hash catches
+//! them any more, and a forgotten bump would silently reuse a stale snapshot.
 use super::*;
+use crate::registry::snapshot as registry_snapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,21 +21,25 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
-const MAGIC: &[u8; 8] = b"HZBEHAV3";
-const VERSION: u32 = 3;
-const FILE_NAME: &str = "behaviours-v3.bin";
+const MAGIC: &[u8; 8] = b"HZBEHAV\0";
+const VERSION: u32 = 8;
+const FILE_NAME: &str = "behaviours-v8.bin";
+const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
+const REGISTRY_VERSION: u32 = 3;
+const REGISTRY_FILE_NAME: &str = "registry-v3.bin";
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keep snapshots in `dir` (the client passes `<game folder>/.horizon-cache`).
-/// Without it (tests, tools, servers), `Behaviours::load` always uses the source loader.
+/// Without it (tests, tools, servers), `Behaviours::load` and `load_registry`
+/// always use the source loaders.
 pub(in crate::level) fn set_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
@@ -40,8 +51,10 @@ struct Snapshot {
     shapes: Vec<Shape>,
     shape_info: Vec<[u8; 3]>,
     fluid_tags: [u8; 6],
+    fluid_definitions: HashMap<String, crate::fluid_definitions::FluidDefinition>,
     blocks: Vec<Block>,
     items: HashMap<String, Item>,
+    item_tags: HashMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,7 +75,7 @@ struct Fact {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Shape {
+pub(crate) struct Shape {
     coords: [Vec<f64>; 3],
     occupied: Vec<bool>,
     cube: bool,
@@ -117,13 +130,18 @@ struct Block {
     feature: Option<String>,
     grow_probability: f64,
     growth_direction: u8,
+    growing_plant_head: Option<u16>,
+    growing_plant_body: Option<u16>,
+    growing_plant_kelp: bool,
     schedule_fluid_ticks: bool,
+    declared_waterlogged: bool,
     weather: u8,
     ignite_odds: i32,
     burn_odds: i32,
     sounds: SoundsSnapshot,
     item: String,
     dynamic_shape: bool,
+    no_loot: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,26 +154,22 @@ struct Item {
 }
 
 fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
+    keyed_fingerprint(b"horizon resolved behaviours 2", VERSION, registry, root)
+}
+
+/// A snapshot key over `label`, the snapshot format `version`, the block-table
+/// sources ([`sources_digest`]) and `registry`. Nothing about the build — no
+/// source, manifest, profile or lockfile hash — so only a format-version bump
+/// or a change to the resources or registry moves a key.
+fn keyed_fingerprint(
+    label: &[u8],
+    version: u32,
+    registry: &BlockRegistry,
+    root: &Path,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"horizon resolved behaviours 3");
-    // Class ordinals are serialized. Android's current_exe is app_process,
-    // so its timestamp cannot invalidate them when our native library changes.
-    // Include variant names and order; loader/schema changes still bump VERSION.
-    hasher.update((Class::ALL.len() as u32).to_le_bytes());
-    for class in Class::ALL {
-        hash_str(&mut hasher, class.as_str());
-    }
-    // The build that resolved the tables: the version constant alone misses
-    // loader changes that keep the snapshot layout.
-    let exe = std::env::current_exe()?;
-    let built = fs::metadata(&exe)?;
-    hash_str(&mut hasher, &exe.to_string_lossy());
-    hasher.update(built.len().to_le_bytes());
-    let modified = built
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| invalid(e.to_string()))?;
-    hasher.update(modified.as_nanos().to_le_bytes());
+    hasher.update(label);
+    hasher.update(version.to_le_bytes());
     hasher.update(sources_digest(root)?);
     // The registry argument may be modified independently of facts.json.
     hasher.update((registry.len() as u64).to_le_bytes());
@@ -182,9 +196,13 @@ fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// The source files the snapshot is resolved from, as their lengths and
-/// modification times, and the hash of their contents.
-type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
+/// The source files a snapshot is resolved from, as their paths, lengths and
+/// modification times: cheap to take (metadata only, no hashing), so a caller
+/// that loads its tables from those sources can stamp them first and a
+/// background store can skip its write if they changed while it loaded.
+pub type SourceStamps = Vec<(PathBuf, u64, Option<SystemTime>)>;
+/// Source stamps and the hash of their contents.
+type Sources = (SourceStamps, [u8; 32]);
 /// Source hashes already computed by this process: the client's tables and
 /// the world generator's are loaded from the same folder, and hashing its
 /// 70 MB again took a third of a second on a 4-thread laptop. A file whose
@@ -192,6 +210,12 @@ type Sources = (Vec<(PathBuf, u64, Option<SystemTime>)>, [u8; 32]);
 static SOURCES: Mutex<Vec<Sources>> = Mutex::new(Vec::new());
 
 fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
+    paths_digest(root, &source_paths(root)?)
+}
+
+/// The files [`sources_digest`] hashes: the block-table sources under `root`
+/// and every fluid tag beside them.
+pub(super) fn source_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = [
         "facts.json",
         "block-behaviours.json",
@@ -202,25 +226,54 @@ fn sources_digest(root: &Path) -> io::Result<[u8; 32]> {
     .iter()
     .map(|relative| root.join(relative))
     .collect();
-    let mut fluids: Vec<PathBuf> = fs::read_dir(root.join("data/minecraft/tags/fluid"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
-    fluids.sort();
-    paths.extend(fluids);
-    let stamps = paths
+    paths.extend(crate::tag_layers::paths(root, "fluid")?);
+    // The item tags the loader resolves (nested tag files included), like
+    // the fluid ones. A root without them resolves none, so a missing
+    // folder contributes no files instead of failing the digest.
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut items = Vec::new();
+        let mut pending = vec![item_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    items.push(path);
+                }
+            }
+        }
+        items.sort();
+        paths.extend(items);
+    }
+    Ok(paths)
+}
+
+/// `paths` as their lengths and modification times.
+fn path_stamps(paths: &[PathBuf]) -> io::Result<SourceStamps> {
+    paths
         .iter()
         .map(|path| {
             let meta = fs::metadata(path)?;
             Ok((path.clone(), meta.len(), meta.modified().ok()))
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect()
+}
+
+/// `paths` as the hash of their names (relative to `root`), lengths and
+/// contents. Digests already computed by this process are kept by the files'
+/// lengths and modification times in [`SOURCES`]: a file that changed is read
+/// again.
+fn paths_digest(root: &Path, paths: &[PathBuf]) -> io::Result<[u8; 32]> {
+    let stamps = path_stamps(paths)?;
     let known = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, digest)) = known.iter().find(|(s, _)| *s == stamps) {
         return Ok(*digest);
     }
     drop(known);
     let mut hasher = Sha256::new();
-    for path in &paths {
+    for path in paths {
         hash_file(&mut hasher, root, path)?;
     }
     let digest: [u8; 32] = hasher.finalize().into();
@@ -240,11 +293,63 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
     let relative = path
         .strip_prefix(root)
         .map_err(|e| invalid(e.to_string()))?;
-    hash_str(hasher, &relative.to_string_lossy());
+    hash_str(
+        hasher,
+        &relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    );
     let bytes = fs::read(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+    hasher.update(hash_contents(&bytes));
     Ok(())
+}
+
+/// A content hash's piece: files bigger than this hash piece by piece across
+/// the idle cores — one SHA-256 stream over tens of megabytes is the
+/// fingerprint's cost.
+const HASH_PIECE: usize = 4 << 20;
+
+/// `bytes`' digest: one SHA-256 up to [`HASH_PIECE`]; bigger, the SHA-256 of
+/// the per-piece digests in order. The scheme is a function of the bytes
+/// alone, so every machine keys the same file to the same fingerprint.
+fn hash_contents(bytes: &[u8]) -> [u8; 32] {
+    let pieces: Vec<&[u8]> = bytes.chunks(HASH_PIECE).collect();
+    if pieces.len() <= 1 {
+        return Sha256::digest(bytes).into();
+    }
+    let workers = pieces
+        .len()
+        .min(horizon_threads::available_parallelism().map_or(1, |n| n.get()));
+    if workers <= 1 {
+        let mut hasher = Sha256::new();
+        for piece in pieces {
+            hasher.update(Sha256::digest(piece));
+        }
+        return hasher.finalize().into();
+    }
+    let span = pieces.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        // The last span hashes here while the workers run.
+        let (rest, last) = pieces.split_at(pieces.len() - span);
+        let tasks: Vec<_> = rest
+            .chunks(span)
+            .map(|run| scope.spawn(move || run.iter().map(Sha256::digest).collect::<Vec<_>>()))
+            .collect();
+        let last: Vec<_> = last.iter().map(Sha256::digest).collect();
+        let mut hasher = Sha256::new();
+        for task in tasks {
+            for digest in task.join().unwrap() {
+                hasher.update(digest);
+            }
+        }
+        for digest in last {
+            hasher.update(digest);
+        }
+        hasher.finalize().into()
+    })
 }
 
 fn direction(index: u8) -> io::Result<Direction> {
@@ -368,6 +473,66 @@ impl From<SoundsSnapshot> for Sounds {
     }
 }
 
+/// A shape as a snapshot keeps it: its grid, bounds and singleton identity.
+pub(crate) fn shape_wire(shape: &VoxelShape) -> Shape {
+    let sizes = shape.sizes();
+    let mut occupied = Vec::with_capacity(sizes.iter().product());
+    for x in 0..sizes[0] {
+        for y in 0..sizes[1] {
+            for z in 0..sizes[2] {
+                occupied.push(shape.is_full(x as i32, y as i32, z as i32));
+            }
+        }
+    }
+    let (min, max) = shape.discrete_bounds();
+    Shape {
+        coords: std::array::from_fn(|axis| {
+            shape
+                .coordinates(
+                    [
+                        horizon_core::geometry::Axis::X,
+                        horizon_core::geometry::Axis::Y,
+                        horizon_core::geometry::Axis::Z,
+                    ][axis],
+                )
+                .to_vec()
+        }),
+        occupied,
+        cube: shape.is_cube(),
+        coordinate_cubes: shape.cube_coordinate_axes(),
+        min,
+        max,
+        singleton: if shape.same_identity(&VoxelShape::block()) {
+            1
+        } else if shape.same_identity(&VoxelShape::empty()) {
+            2
+        } else {
+            0
+        },
+    }
+}
+
+/// The shape [`shape_wire`] kept.
+pub(crate) fn shape_from_wire(wire: Shape) -> io::Result<VoxelShape> {
+    let shape = match wire.singleton {
+        1 => VoxelShape::block(),
+        2 => VoxelShape::empty(),
+        0 => {
+            if wire.cube {
+                let sizes = std::array::from_fn(|axis| wire.coords[axis].len().saturating_sub(1));
+                VoxelShape::from_cube(sizes, &wire.occupied).map_err(|e| invalid(e.to_string()))?
+            } else {
+                VoxelShape::from_mixed_grid(wire.coords, &wire.occupied, wire.coordinate_cubes)
+                    .map_err(|e| invalid(e.to_string()))?
+            }
+        }
+        _ => return Err(invalid("invalid cached shape identity")),
+    };
+    shape
+        .with_discrete_bounds(wire.min, wire.max)
+        .map_err(|e| invalid(e.to_string()))
+}
+
 impl Snapshot {
     fn capture(behaviours: &Behaviours) -> Self {
         let tags = behaviours
@@ -383,7 +548,8 @@ impl Snapshot {
                 sturdy: fact.sturdy,
                 weak: fact.weak,
                 strong: fact.strong,
-                fluid_kind: fact.fluid.kind() as u8,
+                // A mod fluid's kind is rebuilt from its block's name on load.
+                fluid_kind: fact.fluid.kind().vanilla_index().unwrap_or(0),
                 fluid_amount: fact.fluid.amount(),
                 fluid_falling: fact.fluid.falling(),
                 emission: fact.emission,
@@ -394,47 +560,7 @@ impl Snapshot {
                 shape: fact.shape,
             })
             .collect();
-        let shapes = behaviours
-            .shapes
-            .iter()
-            .map(|shape| {
-                let sizes = shape.sizes();
-                let mut occupied = Vec::with_capacity(sizes.iter().product());
-                for x in 0..sizes[0] {
-                    for y in 0..sizes[1] {
-                        for z in 0..sizes[2] {
-                            occupied.push(shape.is_full(x as i32, y as i32, z as i32));
-                        }
-                    }
-                }
-                let (min, max) = shape.discrete_bounds();
-                Shape {
-                    coords: std::array::from_fn(|axis| {
-                        shape
-                            .coordinates(
-                                [
-                                    horizon_core::geometry::Axis::X,
-                                    horizon_core::geometry::Axis::Y,
-                                    horizon_core::geometry::Axis::Z,
-                                ][axis],
-                            )
-                            .to_vec()
-                    }),
-                    occupied,
-                    cube: shape.is_cube(),
-                    coordinate_cubes: shape.cube_coordinate_axes(),
-                    min,
-                    max,
-                    singleton: if shape.same_identity(&VoxelShape::block()) {
-                        1
-                    } else if shape.same_identity(&VoxelShape::empty()) {
-                        2
-                    } else {
-                        0
-                    },
-                }
-            })
-            .collect();
+        let shapes = behaviours.shapes.iter().map(shape_wire).collect();
         let shape_info = behaviours
             .shape_info
             .iter()
@@ -472,13 +598,18 @@ impl Snapshot {
                 feature: block.feature.as_ref().map(|v| v.to_string()),
                 grow_probability: block.grow_probability,
                 growth_direction: direction_index(block.growth_direction),
+                growing_plant_head: block.growing_plant_head.map(|v| v.0),
+                growing_plant_body: block.growing_plant_body.map(|v| v.0),
+                growing_plant_kelp: block.growing_plant_kelp,
                 schedule_fluid_ticks: block.schedule_fluid_ticks,
+                declared_waterlogged: block.declared_waterlogged,
                 weather: block.weather,
                 ignite_odds: block.ignite_odds,
                 burn_odds: block.burn_odds,
                 sounds: SoundsSnapshot::from(block.sounds.as_ref()),
                 item: block.item.to_string(),
                 dynamic_shape: block.dynamic_shape,
+                no_loot: block.no_loot,
             })
             .collect();
         let items = behaviours
@@ -497,14 +628,26 @@ impl Snapshot {
                 )
             })
             .collect();
+        let item_tags = behaviours
+            .item_tags
+            .iter()
+            .map(|(name, members)| {
+                (
+                    name.clone(),
+                    members.iter().cloned().collect::<Vec<String>>(),
+                )
+            })
+            .collect();
         Self {
             tags,
             facts,
             shapes,
             shape_info,
             fluid_tags,
+            fluid_definitions: behaviours.fluid_definitions.clone(),
             blocks,
             items,
+            item_tags,
         }
     }
 
@@ -528,32 +671,7 @@ impl Snapshot {
         let shapes = self
             .shapes
             .into_iter()
-            .map(|wire| {
-                let shape = match wire.singleton {
-                    1 => VoxelShape::block(),
-                    2 => VoxelShape::empty(),
-                    0 => {
-                        if wire.cube {
-                            let sizes = std::array::from_fn(|axis| {
-                                wire.coords[axis].len().saturating_sub(1)
-                            });
-                            VoxelShape::from_cube(sizes, &wire.occupied)
-                                .map_err(|e| invalid(e.to_string()))?
-                        } else {
-                            VoxelShape::from_mixed_grid(
-                                wire.coords,
-                                &wire.occupied,
-                                wire.coordinate_cubes,
-                            )
-                            .map_err(|e| invalid(e.to_string()))?
-                        }
-                    }
-                    _ => return Err(invalid("invalid cached shape identity")),
-                };
-                shape
-                    .with_discrete_bounds(wire.min, wire.max)
-                    .map_err(|e| invalid(e.to_string()))
-            })
+            .map(shape_from_wire)
             .collect::<io::Result<Vec<_>>>()?;
         let shape_info = self
             .shape_info
@@ -567,20 +685,27 @@ impl Snapshot {
         let facts = self
             .facts
             .into_iter()
-            .map(|wire| {
+            .enumerate()
+            .map(|(id, wire)| {
                 if wire.shape < -1 || wire.shape >= shapes.len() as i32 {
                     return Err(invalid("cached shape index out of range"));
                 }
-                let fluid_kind = FluidKind::ALL
-                    .get(wire.fluid_kind as usize)
-                    .copied()
+                let fluid_kind = FluidKind::from_tick_id(wire.fluid_kind.into())
                     .ok_or_else(|| invalid("cached fluid kind out of range"))?;
+                let fluid = registry
+                    .state(BlockStateId(id as u32))
+                    .map(crate::fluid::mod_fluid_of_block)
+                    .transpose()?
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        FluidState::new(fluid_kind, wire.fluid_amount, wire.fluid_falling)
+                    });
                 Ok(StateFacts {
                     flags: wire.flags,
                     sturdy: wire.sturdy,
                     weak: wire.weak,
                     strong: wire.strong,
-                    fluid: FluidState::new(fluid_kind, wire.fluid_amount, wire.fluid_falling),
+                    fluid,
                     emission: wire.emission,
                     dampening: wire.dampening,
                     hardness: wire.hardness,
@@ -589,7 +714,11 @@ impl Snapshot {
                     shape: wire.shape,
                 })
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<InternedTable<StateFacts>>>()?;
+        let resolved_push = facts
+            .iter()
+            .map(|fact| super::super::piston_reactions::CachedReaction::new(fact.push))
+            .collect();
         let f = self.fluid_tags;
         let fluid_tags = FluidTags {
             water: f[0],
@@ -637,13 +766,18 @@ impl Snapshot {
                     feature: wire.feature.map(Arc::from),
                     grow_probability: wire.grow_probability,
                     growth_direction: direction(wire.growth_direction)?,
+                    growing_plant_head: wire.growing_plant_head.map(BlockId),
+                    growing_plant_body: wire.growing_plant_body.map(BlockId),
+                    growing_plant_kelp: wire.growing_plant_kelp,
                     schedule_fluid_ticks: wire.schedule_fluid_ticks,
+                    declared_waterlogged: wire.declared_waterlogged,
                     weather: wire.weather,
                     ignite_odds: wire.ignite_odds,
                     burn_odds: wire.burn_odds,
                     sounds: Arc::new(Sounds::from(wire.sounds)),
                     item: Arc::from(wire.item),
                     dynamic_shape: wire.dynamic_shape,
+                    no_loot: wire.no_loot,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -675,9 +809,8 @@ impl Snapshot {
         for (id, fact) in facts.iter().enumerate() {
             if fact.shape < 0 {
                 let state = BlockStateId(id as u32);
-                if let Some(support) = crate::dynamic_support::DynamicSupport::from_state(
-                    registry.state(state).unwrap(),
-                )? {
+                if let Some(support) = crate::dynamic_support::DynamicSupport::of(registry, state)?
+                {
                     dynamic.insert(state, support);
                 }
             }
@@ -691,34 +824,44 @@ impl Snapshot {
             all_tags,
             hot_tags,
             facts,
+            resolved_push,
             shapes,
             shape_info,
             fluid_tags,
+            fluid_definitions: self.fluid_definitions,
             blocks,
             items,
+            item_tags: self
+                .item_tags
+                .into_iter()
+                .map(|(name, members)| (name, members.into_iter().collect()))
+                .collect(),
             potted_by_content,
             liquid_blocks,
             dynamic,
             occlusion_cache: Default::default(),
             growth: Default::default(),
+            block_maps: Default::default(),
         })
     }
 }
 
-pub(super) fn load(registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
-    load_from(DIR.get()?, registry, root)
-}
-
-fn load_from(dir: &Path, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
-    let bytes = fs::read(dir.join(FILE_NAME)).ok()?;
-    let fingerprint = fingerprint(registry, root).ok()?;
+/// `bytes`' decompressed payload when it is a `magic`/`version` snapshot made
+/// for `fingerprint`; anything else — short, another key, a corrupt body —
+/// is no snapshot.
+fn decode_snapshot(
+    bytes: &[u8],
+    magic: &[u8; 8],
+    version: u32,
+    fingerprint: &[u8; 32],
+) -> Option<Vec<u8>> {
     // Validate bounds before decoding untrusted cache contents.
     if bytes.len() < 8 + 4 + 32 + 32 || bytes.len() > MAX_FILE_BYTES {
         return None;
     }
-    if &bytes[..8] != MAGIC
-        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != VERSION
-        || bytes[12..44] != fingerprint
+    if &bytes[..8] != magic
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != version
+        || bytes[12..44] != fingerprint[..]
     {
         return None;
     }
@@ -730,7 +873,128 @@ fn load_from(dir: &Path, registry: &BlockRegistry, root: &Path) -> Option<Behavi
     if expanded_len > MAX_DECODED_BYTES {
         return None;
     }
-    let expanded = lz4_flex::decompress_size_prepended(body).ok()?;
+    lz4_flex::decompress_size_prepended(body).ok()
+}
+
+fn write_snapshot(
+    dir: &Path,
+    file_name: &str,
+    magic: &[u8; 8],
+    version: u32,
+    fingerprint: &[u8; 32],
+    serialized: &[u8],
+) -> io::Result<()> {
+    let body = lz4_flex::compress_prepend_size(serialized);
+    if body.len() + 76 > MAX_FILE_BYTES {
+        return Err(invalid("snapshot cache too large"));
+    }
+    let mut bytes = Vec::with_capacity(76 + body.len());
+    bytes.extend_from_slice(magic);
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(fingerprint);
+    bytes.extend_from_slice(&Sha256::digest(&body));
+    bytes.extend_from_slice(&body);
+    fs::create_dir_all(dir)?;
+    let path = dir.join(file_name);
+    let tmp = dir.join(format!(
+        "{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Snapshots of other tables this crate resolves from the prepared resources
+/// (the world generator's block tables, `worldgen::generator_blocks`): the
+/// same folder ([`set_dir`]), format and checks as the behaviour snapshot,
+/// keyed the same way (format version plus resource and registry digests).
+/// Every miss or error is `None` or a skipped write.
+pub(crate) mod keyed {
+    use super::*;
+    pub(crate) use super::{Shape, shape_from_wire, shape_wire};
+
+    /// What tells two shapes' grids apart (coordinates, cells, bounds), not
+    /// their identity.
+    pub(crate) fn grid_key(shape: &VoxelShape) -> Vec<u8> {
+        let wire = Shape {
+            singleton: 0,
+            ..shape_wire(shape)
+        };
+        postcard::to_allocvec(&wire).unwrap_or_default()
+    }
+
+    /// The cache folder, if the game set one.
+    pub(crate) fn dir() -> Option<&'static Path> {
+        DIR.get().map(PathBuf::as_path)
+    }
+
+    /// The key of a snapshot resolved from `registry` and the `files` under
+    /// `root` (the resource root): `label` (the table and its layout), the
+    /// snapshot format `version`, the behaviour key ([`fingerprint`]: the
+    /// behaviour format version, the block sources and every registry state),
+    /// and the files' contents.
+    pub(crate) fn key(
+        label: &str,
+        version: u32,
+        registry: &BlockRegistry,
+        root: &Path,
+        files: &[PathBuf],
+    ) -> io::Result<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hash_str(&mut hasher, label);
+        hasher.update(version.to_le_bytes());
+        hasher.update(fingerprint(registry, root)?);
+        hasher.update(paths_digest(root, files)?);
+        Ok(hasher.finalize().into())
+    }
+
+    /// The payload of `dir/file_name` when it is a `magic`/`version`
+    /// snapshot made for the key `key` returns, computed only when the file
+    /// exists.
+    pub(crate) fn read(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        key: impl FnOnce() -> io::Result<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        let bytes = fs::read(dir.join(file_name)).ok()?;
+        decode_snapshot(&bytes, magic, version, &key().ok()?)
+    }
+
+    /// Replace `dir/file_name`, atomically, with a snapshot of `serialized`.
+    pub(crate) fn write(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        key: &[u8; 32],
+        serialized: &[u8],
+    ) -> io::Result<()> {
+        write_snapshot(dir, file_name, magic, version, key, serialized)
+    }
+}
+
+pub(super) fn load(registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
+    load_from(DIR.get()?, registry, root)
+}
+
+fn load_from(dir: &Path, registry: &BlockRegistry, root: &Path) -> Option<Behaviours> {
+    let bytes = fs::read(dir.join(FILE_NAME)).ok()?;
+    let fingerprint = fingerprint(registry, root).ok()?;
+    let expanded = decode_snapshot(&bytes, MAGIC, VERSION, &fingerprint)?;
     let snapshot: Snapshot = postcard::from_bytes(&expanded).ok()?;
     snapshot.restore(registry).ok()
 }
@@ -750,256 +1014,127 @@ fn write(
     let fingerprint = fingerprint(registry, root)?;
     let snapshot = Snapshot::capture(behaviours);
     let serialized = postcard::to_allocvec(&snapshot).map_err(|e| invalid(e.to_string()))?;
-    let body = lz4_flex::compress_prepend_size(&serialized);
-    if body.len() + 76 > MAX_FILE_BYTES {
-        return Err(invalid("behaviour cache too large"));
+    write_snapshot(dir, FILE_NAME, MAGIC, VERSION, &fingerprint, &serialized)
+}
+
+/// `facts.json` is the registry's only source: the key is the registry
+/// format version plus that file's digest.
+fn registry_fingerprint(root: &Path) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"horizon block registry 2");
+    hasher.update(REGISTRY_VERSION.to_le_bytes());
+    hasher.update(paths_digest(root, &[root.join("facts.json")])?);
+    Ok(hasher.finalize().into())
+}
+
+/// The registry and each state's `(air, fluid)` facts.json columns.
+type RegistryLoad = (BlockRegistry, Vec<(bool, bool)>);
+
+pub(super) fn load_registry(root: &Path) -> Option<RegistryLoad> {
+    load_registry_from(DIR.get()?, root)
+}
+
+fn load_registry_from(dir: &Path, root: &Path) -> Option<RegistryLoad> {
+    let bytes = fs::read(dir.join(REGISTRY_FILE_NAME)).ok()?;
+    let fingerprint = registry_fingerprint(root).ok()?;
+    let expanded = decode_snapshot(&bytes, REGISTRY_MAGIC, REGISTRY_VERSION, &fingerprint)?;
+    let snapshot: registry_snapshot::Snapshot = postcard::from_bytes(&expanded).ok()?;
+    registry_snapshot::restore(snapshot).ok()
+}
+
+pub(super) fn store_registry(root: &Path, registry: &BlockRegistry, flags: &[(bool, bool)]) {
+    if let Some(dir) = DIR.get() {
+        let _ = write_registry(dir, root, registry, flags);
     }
-    let mut bytes = Vec::with_capacity(76 + body.len());
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    bytes.extend_from_slice(&fingerprint);
-    bytes.extend_from_slice(&Sha256::digest(&body));
-    bytes.extend_from_slice(&body);
-    fs::create_dir_all(dir)?;
-    let path = dir.join(FILE_NAME);
-    let tmp = dir.join(format!(
-        "{FILE_NAME}.tmp-{}-{}",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+}
+
+fn write_registry(
+    dir: &Path,
+    root: &Path,
+    registry: &BlockRegistry,
+    flags: &[(bool, bool)],
+) -> io::Result<()> {
+    if flags.len() != registry.len() {
+        return Err(invalid("registry flags do not match its states"));
     }
-    result
+    let fingerprint = registry_fingerprint(root)?;
+    let snapshot = registry_snapshot::capture(registry, flags);
+    let serialized = postcard::to_allocvec(&snapshot).map_err(|e| invalid(e.to_string()))?;
+    write_snapshot(
+        dir,
+        REGISTRY_FILE_NAME,
+        REGISTRY_MAGIC,
+        REGISTRY_VERSION,
+        &fingerprint,
+        &serialized,
+    )
+}
+
+/// Snapshots that crates above this one keep of their own tables resolved
+/// from the same block sources (`horizon-items`' block facts), in the same
+/// folder, with the same format, key and checks as the behaviour snapshot.
+/// Every miss, mismatch or error is `None` (or a skipped write): the caller
+/// then uses its source loader.
+pub mod shared {
+    pub use super::SourceStamps;
+    use super::*;
+
+    /// The cache folder ([`super::set_dir`]), if one was set. Without it the
+    /// caller uses its source loader and stores nothing.
+    pub fn dir() -> Option<&'static Path> {
+        DIR.get().map(PathBuf::as_path)
+    }
+
+    /// The key of a snapshot resolved from `registry` and the block sources
+    /// under `root`: `label` names the table and its layout, and `version` is
+    /// the snapshot's format version, which the caller must bump whenever its
+    /// loader or layout changes.
+    pub fn fingerprint(
+        label: &str,
+        version: u32,
+        registry: &BlockRegistry,
+        root: &Path,
+    ) -> io::Result<[u8; 32]> {
+        keyed_fingerprint(label.as_bytes(), version, registry, root)
+    }
+
+    /// The block sources under `root` as their paths, lengths and
+    /// modification times ([`SourceStamps`]): the same files
+    /// [`fingerprint`] hashes, without hashing them. Take them before
+    /// loading tables from `root`; a store that recomputes them (cheaply,
+    /// on its own thread) and finds them changed must not write, or its
+    /// key would describe sources other than the ones its facts came from.
+    pub fn source_stamps(root: &Path) -> io::Result<SourceStamps> {
+        path_stamps(&source_paths(root)?)
+    }
+
+    /// The decompressed payload of `dir/file_name` when it is a
+    /// `magic`/`version` snapshot made for the key `fingerprint` returns.
+    /// The key is only computed when the file exists.
+    pub fn read(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: impl FnOnce() -> io::Result<[u8; 32]>,
+    ) -> Option<Vec<u8>> {
+        let bytes = fs::read(dir.join(file_name)).ok()?;
+        decode_snapshot(&bytes, magic, version, &fingerprint().ok()?)
+    }
+
+    /// Replace `dir/file_name`, atomically, with a snapshot of `serialized`.
+    pub fn write(
+        dir: &Path,
+        file_name: &str,
+        magic: &[u8; 8],
+        version: u32,
+        fingerprint: &[u8; 32],
+        serialized: &[u8],
+    ) -> io::Result<()> {
+        write_snapshot(dir, file_name, magic, version, fingerprint, serialized)
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
-    struct FixtureDir(PathBuf);
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture() -> Option<FixtureDir> {
-        let source = std::env::var_os("HORIZON_RESOURCES")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3")
-            });
-        if !source.join("block-behaviours.json").exists() {
-            eprintln!("skipping behaviour cache tests: no client resources");
-            return None;
-        }
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-behaviour-cache-test-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir_all(dir.join("data/minecraft/tags/fluid")).unwrap();
-        for file in [
-            "facts.json",
-            "block-behaviours.json",
-            "gameplay-facts.json",
-            "block-tags.json",
-            "cached-collision.nbt",
-        ] {
-            fs::copy(source.join(file), dir.join(file)).unwrap();
-        }
-        for entry in fs::read_dir(source.join("data/minecraft/tags/fluid")).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                fs::copy(
-                    entry.path(),
-                    dir.join("data/minecraft/tags/fluid")
-                        .join(entry.file_name()),
-                )
-                .unwrap();
-            }
-        }
-        Some(FixtureDir(dir))
-    }
-
-    #[test]
-    fn resolved_snapshot_roundtrips_all_fields() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let registry = super::super::load_registry(&root.0).unwrap();
-        let original = super::super::load_uncached(&registry, &root.0).unwrap();
-        let captured = Snapshot::capture(&original);
-        let restored = captured.restore(&registry).unwrap();
-        assert_eq!(
-            serde_json::to_value(Snapshot::capture(&original)).unwrap(),
-            serde_json::to_value(Snapshot::capture(&restored)).unwrap(),
-            "all resolved fields, shape grids and identities should roundtrip",
-        );
-    }
-
-    #[test]
-    fn resolved_hot_tag_predicates_match_named_queries_on_fresh_and_cached_loads() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let registry = super::super::load_registry(&root.0).unwrap();
-        let dir = root.0.join("game/.horizon-cache");
-        let bindings = [
-            ("minecraft:fire", "minecraft:fire"),
-            ("minecraft:blocks_lava_fire_spread", "minecraft:stone"),
-            ("minecraft:all_hanging_signs", "minecraft:redstone_torch"),
-            (
-                "minecraft:wall_hanging_signs",
-                "minecraft:redstone_wall_torch",
-            ),
-            ("minecraft:speleothems", "minecraft:pointed_dripstone"),
-            ("minecraft:nether_portal_frame", "minecraft:obsidian"),
-        ];
-        let stone = registry.default_state("minecraft:stone").unwrap();
-        for present in [true, false] {
-            let mut definitions = serde_json::Map::new();
-            let mut define = |name: &str, member: &str| {
-                let tag = serde_json::json!({ "values": [member] }).to_string();
-                definitions.insert(name.into(), tag.into());
-            };
-            define("test:arbitrary", "minecraft:stone");
-            if present {
-                for (tag, member) in bindings {
-                    define(tag, member);
-                }
-            }
-            fs::write(
-                root.0.join("block-tags.json"),
-                serde_json::to_vec(&definitions).unwrap(),
-            )
-            .unwrap();
-
-            assert!(load_from(&dir, &registry, &root.0).is_none());
-            let fresh = super::super::load_uncached(&registry, &root.0).unwrap();
-            write(&dir, &registry, &root.0, &fresh).unwrap();
-            let cached = load_from(&dir, &registry, &root.0).expect("cache hit");
-
-            for b in [&fresh, &cached] {
-                let hot = &b.hot_tags;
-                let handles = [
-                    hot.fire.as_deref(),
-                    hot.lava_fire_spread.as_deref(),
-                    hot.all_hanging_signs.as_deref(),
-                    hot.wall_hanging_signs.as_deref(),
-                    hot.speleothems.as_deref(),
-                    hot.nether_portal_frame.as_deref(),
-                ];
-                let predicate =
-                    |state, tag: Option<&BlockSet>| tag.is_some_and(|set| b.in_set(state, set));
-                for ((name, member), handle) in bindings.into_iter().zip(handles) {
-                    let state = registry.default_state(member).unwrap();
-                    for tag in [handle, b.tag(name)] {
-                        assert_eq!(tag.is_some(), present, "{name}");
-                        assert_eq!(predicate(state, tag), present, "{name} member");
-                        assert!(!predicate(b.air(), tag), "{name} nonmember");
-                    }
-                }
-                assert!(predicate(stone, b.tag("test:arbitrary")));
-            }
-        }
-    }
-
-    /// A folder's sources are hashed once while they stay as they are; a
-    /// file rewritten at the same length is hashed again.
-    #[test]
-    fn sources_are_hashed_once_until_a_file_changes() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        let entries = || {
-            SOURCES
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(stamps, _)| stamps[0].0.starts_with(&root.0))
-                .count()
-        };
-        let first = sources_digest(&root.0).unwrap();
-        assert_eq!(sources_digest(&root.0).unwrap(), first);
-        assert_eq!(entries(), 1);
-        let tags = root.0.join("block-tags.json");
-        let mut bytes = fs::read(&tags).unwrap();
-        bytes[0] ^= 1;
-        fs::write(&tags, bytes).unwrap();
-        assert_ne!(sources_digest(&root.0).unwrap(), first);
-        assert_eq!(entries(), 2);
-    }
-
-    #[test]
-    fn cache_invalidates_sources_and_recovers_from_corruption() {
-        let Some(root) = fixture() else {
-            return;
-        };
-        // The game's cache folder, apart from the resources.
-        let dir = root.0.join("game/.horizon-cache");
-        let registry = super::super::load_registry(&root.0).unwrap();
-        // What `data::load` does once `set_dir` gave it a folder.
-        let load_or_build = || {
-            load_from(&dir, &registry, &root.0).unwrap_or_else(|| {
-                let built = super::super::load_uncached(&registry, &root.0).unwrap();
-                write(&dir, &registry, &root.0, &built).unwrap();
-                built
-            })
-        };
-        assert!(load_from(&dir, &registry, &root.0).is_none());
-        let initial = load_or_build();
-        assert!(dir.join(FILE_NAME).is_file());
-        assert!(
-            !root.0.join(FILE_NAME).exists(),
-            "the resource folder stays untouched"
-        );
-        let hit = load_from(&dir, &registry, &root.0).expect("cache hit");
-        assert_eq!(initial.table.state_count(), hit.table.state_count());
-        let tags = root.0.join("block-tags.json");
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&tags)
-            .unwrap()
-            .write_all(b"\n")
-            .unwrap();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_none(),
-            "changed resource must invalidate"
-        );
-        load_or_build();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_some(),
-            "fallback should replace cache"
-        );
-        let cache_file = dir.join(FILE_NAME);
-        let mut bytes = fs::read(&cache_file).unwrap();
-        bytes[80] ^= 0x80;
-        fs::write(&cache_file, bytes).unwrap();
-        assert!(
-            load_from(&dir, &registry, &root.0).is_none(),
-            "checksum failure must invalidate"
-        );
-        load_or_build();
-        assert!(load_from(&dir, &registry, &root.0).is_some());
-        // A snapshot written under another key (another build of the game,
-        // other resources) is never trusted.
-        let mut other = fs::read(&cache_file).unwrap();
-        other[12] ^= 1;
-        fs::write(&cache_file, other).unwrap();
-        assert!(load_from(&dir, &registry, &root.0).is_none());
-    }
-}
+#[path = "cache/tests.rs"]
+mod tests;

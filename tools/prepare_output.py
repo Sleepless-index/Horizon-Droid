@@ -18,7 +18,9 @@ It only grows: the last line is the current version, and a change to the output 
 The digest covers every file of the preparation, canonicalised where the preparer is not deterministic between
 runs (verified across the CI runners): JSON is compared as data (key order, the order of each `tags` list of
 creative-inventory.json, and the addresses in `$$Lambda/0x...` class names don't count); logs, compiled classes,
-the sounds (copied from the player's launcher by another step), the stamp naming the OUTPUT_VERSION
+the sounds, the languages but the JAR's and the asset index (copied from the player's launcher by another step; CI
+clones the languages into a preparation after the fact), the game's run-time caches (horizon-sprites.cache,
+horizon-data.bin), the stamp naming the OUTPUT_VERSION
 (horizon-prepare.json), the lock file (.horizon-prepare.lock) and the manifest's file hashes (raw bytes) don't count. The manifest's own scalar fields (schema, data version, jar hashes, file count) do.
 """
 
@@ -41,6 +43,12 @@ MANIFEST = 'horizon-resources.json'
 STAMP = 'horizon-prepare.json'
 # The empty file a preparation locks while it writes (crates/horizon-prepare/src/lib.rs, LOCK).
 LOCK = '.horizon-prepare.lock'
+# Written into a preparation by something other than the preparer's export: the sounds and languages step
+# (crates/horizon-prepare/src/sounds.rs) and, at run time, the game's caches (horizon-client-render's sprite_cache.rs,
+# horizon-core's prepared_files.rs). Whether a harness ran the game before the check must not change the digest.
+DATA_FILE = 'horizon-data.bin'
+LAUNCHER_FILES = ('assets/minecraft/sounds.json', 'assets/pack.mcmeta', 'asset-index.json')
+FROM_ELSEWHERE = ('horizon-sprites.cache', DATA_FILE, STAMP, LOCK)
 LAMBDA = re.compile(r'\$\$Lambda/0x[0-9a-fA-F]+')
 CONSTANT = re.compile(r'^pub const OUTPUT_VERSION: u32 = (\d+);', re.M)
 
@@ -60,7 +68,10 @@ def canonical_json(value, key=''):
 
 def canonical(rel: str, data: bytes) -> bytes:
     if rel == MANIFEST:
-        manifest = json.loads(data)
+        try:
+            manifest = json.loads(data)
+        except ValueError as e:
+            raise SystemExit(f'{rel}: corrupt manifest: {e}')
         scalars = {k: v for k, v in manifest.items() if not isinstance(v, (dict, list))}
         return json.dumps(scalars, sort_keys=True).encode()
     if rel.endswith('.json'):
@@ -72,10 +83,17 @@ def canonical(rel: str, data: bytes) -> bytes:
     return data
 
 
-def skipped(rel: str) -> bool:
+def launcher_extra(rel: str) -> bool:
+    """Supplemental launcher assets, not files owned by this checkout's export."""
     parts = rel.split('/')
-    return rel.endswith(('.log', '.class')) or parts[:3] == ['assets', 'minecraft', 'sounds'] \
-        or rel in ('assets/minecraft/sounds.json', STAMP, LOCK)
+    languages = parts[:3] == ['assets', 'minecraft', 'lang'] and parts[3:] not in (['en_us.json'], ['deprecated.json'])
+    return rel in LAUNCHER_FILES or parts[:3] == ['assets', 'minecraft', 'sounds'] or languages
+
+
+def skipped(rel: str) -> bool:
+    # CI seeds only launcher_extra files; stale exports and runtime caches must not be imported.
+    return rel.endswith(('.log', '.class')) or launcher_extra(rel) \
+        or rel in FROM_ELSEWHERE or rel.startswith(f'{DATA_FILE}.')
 
 
 def digest(resources: Path) -> tuple[str, int]:
@@ -150,13 +168,26 @@ def main() -> int:
     versions = parse_versions((ROOT / VERSIONS).read_text())
     match = CONSTANT.search((ROOT / LIB).read_text())
     found = problems(versions, int(match.group(1)) if match else None)
-    if args.base:
-        shown = subprocess.run(['git', 'show', f'{args.base}:{VERSIONS}'], cwd=ROOT, capture_output=True, text=True)
-        if shown.returncode == 0:
-            before = parse_versions(shown.stdout)
-            if versions[:len(before)] != before:
-                found.append(f'{VERSIONS} changed lines it already had (since {args.base[:12]}): '
-                             'a new output gets a new version, appended')
+    if args.base is not None:
+        base = subprocess.run(['git', 'rev-parse', '--verify', '--end-of-options', f'{args.base}^{{commit}}'],
+                              cwd=ROOT, capture_output=True, text=True)
+        if base.returncode:
+            found.append(f'cannot resolve base commit {args.base!r} for the output-version history check')
+        else:
+            commit = base.stdout.strip()
+            # A base from before the ledger lists nothing; any other failure to read it is a problem.
+            shown = subprocess.run(['git', 'ls-tree', '--name-only', commit, '--', VERSIONS],
+                                   cwd=ROOT, capture_output=True, text=True)
+            if shown.returncode == 0 and shown.stdout:
+                shown = subprocess.run(['git', 'show', f'{commit}:{VERSIONS}'],
+                                       cwd=ROOT, capture_output=True, text=True)
+                if shown.returncode == 0:
+                    before = parse_versions(shown.stdout)
+                    if versions[:len(before)] != before:
+                        found.append(f'{VERSIONS} changed lines it already had (since {args.base[:12]}): '
+                                     'a new output gets a new version, appended')
+            if shown.returncode:
+                found.append(f'cannot read {VERSIONS} at {args.base[:12]}: {shown.stderr.strip()}')
     current = versions[-1] if versions else (0, '')
     if value != current[1]:
         known = [n for n, d in versions if d == value]

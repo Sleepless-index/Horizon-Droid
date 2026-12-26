@@ -16,8 +16,9 @@ pub struct Issue {
 /// Labels every website report gets.
 pub const LABELS: [&str; 2] = ["bug", "from-website"];
 
-/// Text people wrote, safe in an issue: no HTML, no `@` mentions, no `#12` or issue-URL cross-references,
-/// no closing keywords, no code spans to break out of. The same rules as Kira's `neutralise`.
+/// Text people wrote, safe in an issue: no HTML, no `@` mentions, no `#12`, `GH-12` or issue-URL
+/// cross-references, no closing keywords, no code spans to break out of. The same rules as Kira's
+/// `neutralise`.
 pub fn neutralise(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -30,10 +31,26 @@ pub fn neutralise(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '`' => out.push('\''),
+            // `&#64;name` is `@name` once GitHub reads it: a zero-width space keeps every entity
+            // as typed, but for the two this function writes itself.
+            '&' if next.is_some_and(|n| n == '#' || n.is_alphanumeric())
+                && !chars[i..].starts_with(&['&', 'l', 't', ';'])
+                && !chars[i..].starts_with(&['&', 'g', 't', ';']) =>
+            {
+                out.push(c);
+                out.push('\u{200b}');
+            }
             // A zero-width space after `@` or `#` keeps the text and drops the mention or the link.
             '@' | '#' if next.is_some_and(|n| n.is_alphanumeric()) => {
                 out.push(c);
                 out.push('\u{200b}');
+            }
+            // GitHub also links `GH-12` (either case) to issue 12: a zero-width space after `GH`.
+            'g' | 'G' if word_start && gh_reference(&chars[i..]) => {
+                out.push(c);
+                out.push(chars[i + 1]);
+                out.push('\u{200b}');
+                i += 1;
             }
             _ if word_start && closing_keyword(&chars[i..]) => {
                 out.push(c);
@@ -44,7 +61,31 @@ pub fn neutralise(text: &str) -> String {
         i += 1;
     }
     // github.com/owner/repo/issues/12 links cross-reference the issue: shown, not linked.
-    out.replace("github.com/", "github.com\u{200b}/")
+    let out = out.replace("github.com/", "github.com\u{200b}/");
+    break_links(&out)
+}
+
+/// Markdown links and images (`[t](url)`, `![t](url)`, `[t][ref]` with `[ref]: url`, `[t]` with `[t]: url`) all
+/// need `](`, `][` or `]:` right after the label. A zero-width space there keeps the text readable but makes it
+/// plain text, so an anonymous report can't carry a link with a hidden target or an image that loads when a
+/// maintainer opens the issue. (GitHub proxies images, so it would not leak the maintainer's IP; the point is
+/// the content.) Bare URLs stay: they are shown as written and a server address is a normal thing to report.
+/// Idempotent, as the title is neutralised twice.
+fn break_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == ']' && matches!(chars.peek(), Some('(' | '[' | ':')) {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
+/// Whether `rest` starts with `GH-` and a digit, as GitHub's issue autolink reads it.
+fn gh_reference(rest: &[char]) -> bool {
+    matches!(rest, [_, 'h' | 'H', '-', d, ..] if d.is_ascii_digit())
 }
 
 fn closing_keyword(rest: &[char]) -> bool {
@@ -89,7 +130,8 @@ pub fn issue(fields: &Map<String, Value>) -> Issue {
     let by = fields
         .get("name")
         .and_then(Value::as_str)
-        .map(|n| neutralise(n).replace(['*', '_', '~', '|', '[', ']'], ""))
+        // Formatting goes first: taken out afterwards, it could put a mention back together.
+        .map(|n| neutralise(&n.replace(['*', '_', '~', '|', '[', ']'], "")))
         .filter(|n| !n.is_empty())
         .map(|n| format!(" by **{n}**"))
         .unwrap_or_default();
@@ -125,4 +167,62 @@ pub fn github(repo: String, token: String) -> Box<Filer> {
             Err(ureq::Error::Transport(e)) => Err(format!("could not reach GitHub: {}", e.kind())),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_and_images_are_not_live_markdown() {
+        for text in [
+            "[click](https://evil.example/login)",
+            "![x](https://evil.example/p.png)",
+            "[a][b]\n\n[b]: https://evil.example",
+            "![a][b]\n\n[b]: https://evil.example",
+            "[a]\n\n[a]: https://evil.example",
+        ] {
+            let out = neutralise(text);
+            assert!(
+                !out.contains("](") && !out.contains("][") && !out.contains("]:"),
+                "{out:?}"
+            );
+            assert_eq!(neutralise(&out), out, "idempotent");
+            assert_eq!(out.replace('\u{200b}', ""), text, "text stays readable");
+        }
+    }
+
+    #[test]
+    fn formatting_in_a_name_cannot_hide_a_mention() {
+        let fields = serde_json::json!({ "name": "@*someone #_12" });
+        let body = issue(fields.as_object().unwrap()).body;
+        assert!(
+            !body.contains("@someone") && !body.contains("#12"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_character_reference_cannot_spell_a_mention() {
+        for text in ["&#64;someone", "&#x23;12", "&commat;someone", "&num;12"] {
+            let out = neutralise(text);
+            assert!(out.starts_with("&\u{200b}"), "{out:?}");
+            assert_eq!(neutralise(&out), out);
+        }
+        assert_eq!(neutralise(&neutralise("<b> & c")), "&lt;b&gt; & c");
+    }
+
+    #[test]
+    fn issue_body_has_no_live_link_and_keeps_bare_urls() {
+        let mut fields = Map::new();
+        fields.insert(
+            "did".into(),
+            json!("![x](https://evil.example/p.png) join play.example.org:25565"),
+        );
+        fields.insert("title".into(), json!("[t](https://evil.example)"));
+        let issue = issue(&fields);
+        assert!(!issue.body.contains("]("), "{}", issue.body);
+        assert!(!issue.title.contains("]("), "{}", issue.title);
+        assert!(issue.body.contains("play.example.org:25565"));
+    }
 }

@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
 """Profile the validation and typed-deserialization passes in separate processes.
 
-Build `cargo build --release -p horizon-client --example gameplay_decode_profile`
+Build `cargo build --release -p horizon-client-lib --example gameplay_decode_profile`
 then run this tool with the matching prepared resources. These passes are
 both currently required for exact JSON error classification/precedence.
 """
 import argparse
 import hashlib
 import json
-import os
 import statistics
+import sys
 from pathlib import Path
-from profile_shared_json import percentile, run
+
+try:
+    from . import lab
+except ImportError:  # run as a script: its folder holds lab.py
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import lab
+from profile_shared_json import load_average, percentile, run
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path,
                         default=Path("target/release/examples/gameplay_decode_profile"))
-    parser.add_argument("--resources", type=Path, default=Path(".local/horizon-client/26.3"))
+    parser.add_argument("--resources", type=Path, default=lab.RESOURCES)
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -29,11 +35,11 @@ def main():
         parser.error("release example or resources missing")
     modes = ("validate", "typed")
     samples = {mode: [] for mode in modes}
-    loads = [os.getloadavg()]
+    loads = [load_average()]
     for i in range(args.repeats):
         for mode in (modes if i % 2 == 0 else reversed(modes)):
             samples[mode].append(run(binary, resources, mode))
-    loads.append(os.getloadavg())
+    loads.append(load_average())
     result = {
         "scope": "Isolated gameplay-facts.json validation/typed decoding; includes JSON file read",
         "resources": str(resources),

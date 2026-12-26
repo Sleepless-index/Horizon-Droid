@@ -3,8 +3,9 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Jdk {
@@ -22,9 +23,18 @@ const TIMEOUT: Duration = Duration::from_secs(3600);
 /// 1.25 GB instead of 2 GB.
 pub(crate) const BATCH_OPTIONS: [&str; 2] = ["-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"];
 
-/// Exporters and JDK probes write to pipes or log files: on Windows they open no terminal.
+/// The variables a JVM reads extra options from. A collector chosen there, such as a player's
+/// global `-XX:+UseZGC`, stops a JVM started with [`BATCH_OPTIONS`]: "Multiple garbage collectors
+/// selected" (#10067).
+const JVM_OPTION_VARS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+
+/// Exporters and JDK probes write to pipes or log files: on Windows they open no terminal. They
+/// run with [`BATCH_OPTIONS`] alone, whatever options the player's environment sets for Java.
 pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
-    let command = Command::new(program);
+    let mut command = Command::new(program);
+    for var in JVM_OPTION_VARS {
+        command.env_remove(var);
+    }
     #[cfg(windows)]
     let command = {
         use std::os::windows::process::CommandExt;
@@ -33,6 +43,13 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
         command
     };
+    command
+}
+
+/// `command` with stdin as a pipe for the parent to drop: the child reads
+/// EOF at once, and the spawn never touches the null device (#20719).
+fn dropped_pipe(mut command: Command) -> Command {
+    command.stdin(Stdio::piped());
     command
 }
 
@@ -84,12 +101,19 @@ fn path_homes(path: &OsStr, tool: &str) -> Vec<PathBuf> {
 }
 
 /// The major version `javac -version` or `java -version` reports, including Java 8's `1.8`.
-fn tool_major(program: &Path, name: &str) -> Result<u32, String> {
-    let output = command(program)
-        .arg("-version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+/// The probe's stdin is a dropped pipe, not the null device: on Windows
+/// installs whose null driver is stopped, opening NUL for the child fails
+/// the spawn outright (`failed to open NUL device for child stdin`), so a
+/// working Java read as missing (#20719). A pipe the parent drops reads
+/// as EOF, like NUL.
+fn tool_major(
+    program: &Path,
+    name: &str,
+    probe: &dyn Fn(Command) -> std::io::Result<Output>,
+) -> Result<u32, String> {
+    let mut cmd = command(program);
+    cmd.arg("-version");
+    let output = probe(dropped_pipe(cmd)).map_err(|e| format!("{}: {e}", program.display()))?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
     // macOS ships /usr/bin/java and /usr/bin/javac as placeholders.
@@ -211,16 +235,21 @@ pub fn minecraft_runtimes(runtime: &Path) -> Vec<PathBuf> {
     let mut homes = Vec::new();
     for component in children(runtime) {
         for platform in children(&component) {
-            let home = platform.join(component.file_name().unwrap_or_default());
-            for home in [home.join("jre.bundle/Contents/Home"), home] {
-                if executable(&home.join("bin"), "java").is_file() {
-                    homes.push(home);
-                    break;
-                }
-            }
+            homes.extend(runtime_home(
+                &platform.join(component.file_name().unwrap_or_default()),
+            ));
         }
     }
     homes
+}
+
+/// The Java home of one runtime the official launcher laid out at `dir`
+/// (`<component>/<platform>/<component>/`): a macOS one keeps it in `jre.bundle/Contents/Home`.
+/// None when neither has `bin/java`.
+pub fn runtime_home(dir: &Path) -> Option<PathBuf> {
+    [dir.join("jre.bundle/Contents/Home"), dir.to_path_buf()]
+        .into_iter()
+        .find(|home| executable(&home.join("bin"), "java").is_file())
 }
 
 /// Finds a JDK whose compiler and runtime are both at least `major`, the version
@@ -228,15 +257,22 @@ pub fn minecraft_runtimes(runtime: &Path) -> Vec<PathBuf> {
 /// `/usr/libexec/java_home -v <major>` reports, else the homes in `more` (the launcher's pick,
 /// Minecraft's own runtimes), else the folders installers use (`jdk_parents`).
 pub fn find(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_tools(major, more, true)
+    find_with_probe(major, more, true, &|mut cmd| cmd.output())
 }
 
 /// Finds a compatible runtime; precompiled exporters do not need javac.
 pub fn find_runtime(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_tools(major, more, false)
+    find_with_probe(major, more, false, &|mut cmd| cmd.output())
 }
 
-fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, String> {
+/// As [`find`] (or [`find_runtime`] when `compiler` is false), with the caller
+/// supervising the version probes and macOS's Java home lookup.
+pub fn find_with_probe(
+    major: i64,
+    more: &[PathBuf],
+    compiler: bool,
+    probe: &dyn Fn(Command) -> std::io::Result<Output>,
+) -> Result<Jdk, String> {
     let tool = if compiler { "javac" } else { "java" };
     let need = format!(
         "Java {major} is needed ({tool}, e.g. Eclipse Temurin {major}). \
@@ -258,11 +294,9 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
         }
     }
     if cfg!(target_os = "macos") {
-        if let Ok(out) = command("/usr/libexec/java_home")
-            .args(["-v", &major.to_string()])
-            .stderr(Stdio::null())
-            .output()
-        {
+        let mut cmd = command("/usr/libexec/java_home");
+        cmd.args(["-v", &major.to_string()]).stderr(Stdio::null());
+        if let Ok(out) = probe(cmd) {
             let home = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.status.success() && !home.is_empty() {
                 let bin = Path::new(&home).join("bin");
@@ -303,7 +337,7 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
             .into_iter()
             .filter(|(_, name)| compiler || *name == "java")
             .try_for_each(|(program, name)| {
-                let found = tool_major(program, name)?;
+                let found = tool_major(program, name, probe)?;
                 if i64::from(found) >= major {
                     Ok(())
                 } else {
@@ -327,6 +361,37 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
     } else {
         Err(format!("{need} Found: {}.", problems.join("; ")))
     }
+}
+
+/// Add a repair hint only for a failure the exporter actually reported.
+pub(crate) fn export_failure(error: String, java: &Path, log: &Path) -> String {
+    // An incomplete JDK can still pass `java -version`. Diagnose its actual failure,
+    // rather than requiring one vendor's runtime layout from every Java installation.
+    let mut bytes = Vec::new();
+    let read = fs::File::open(log).and_then(|file| file.take(64 * 1024).read_to_end(&mut bytes));
+    if read.is_ok()
+        && String::from_utf8_lossy(&bytes).lines().any(|line| {
+            let missing = [
+                "java.io.FileNotFoundException: ",
+                "java.nio.file.NoSuchFileException: ",
+            ]
+            .into_iter()
+            .find_map(|exception| line.split_once(exception).map(|(_, path)| path));
+            missing.is_some_and(|path| {
+                ["/lib/tzdb.dat", r"\lib\tzdb.dat"]
+                    .into_iter()
+                    .filter_map(|name| path.split_once(name).map(|(_, rest)| rest))
+                    .any(|rest| rest.is_empty() || rest.starts_with(" ("))
+            })
+        })
+    {
+        return format!(
+            "{error}\nJava at {} cannot load its timezone data (lib/tzdb.dat). \
+             Repair that Java installation or select another compatible Java runtime.",
+            java.display()
+        );
+    }
+    error
 }
 
 /// A classpath with the platform's separator.
@@ -370,7 +435,7 @@ impl Jdk {
     }
 }
 
-fn run(mut command: Command, log: &fs::File) -> Result<(), String> {
+fn run(command: Command, log: &fs::File) -> Result<(), String> {
     let out = log.try_clone().map_err(|e| e.to_string())?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
     let program = Path::new(command.get_program())
@@ -378,12 +443,14 @@ fn run(mut command: Command, log: &fs::File) -> Result<(), String> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut child = command
-        .stdin(Stdio::null())
+    // A dropped pipe, not the null device, for the same reason as
+    // `tool_major`'s probe (#20719).
+    let mut child = dropped_pipe(command)
         .stdout(out)
         .stderr(err)
         .spawn()
         .map_err(|e| format!("Cannot start {program}: {e}"))?;
+    drop(child.stdin.take());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -405,6 +472,176 @@ fn run(mut command: Command, log: &fs::File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn stdin_is_pipe() -> bool {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo())
+    }
+
+    #[cfg(windows)]
+    fn stdin_is_pipe() -> bool {
+        use std::os::windows::io::AsRawHandle;
+        extern "system" {
+            fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
+        }
+        // FILE_TYPE_PIPE
+        unsafe { GetFileType(std::io::stdin().as_raw_handle() as *mut _) == 3 }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn stdin_is_pipe() -> bool {
+        false
+    }
+
+    /// Re-exec'd as the fake Java tool: records whether stdin is a pipe and
+    /// how many bytes it yields before EOF, within a deadline, so an
+    /// undropped pipe fails fast instead of hanging the suite.
+    #[test]
+    fn fake_tool_records_stdin() {
+        let Ok(marker) = std::env::var("HORIZON_TEST_FAKE_TOOL_STDIN") else {
+            return;
+        };
+        let pipe = stdin_is_pipe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 512];
+            let mut total = 0u64;
+            let result = loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break Ok(total),
+                    Ok(n) => total += n as u64,
+                    Err(e) => break Err(e.to_string()),
+                }
+            };
+            let _ = tx.send(result);
+        });
+        let verdict = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(n)) => format!("pipe={pipe} bytes={n}"),
+            Ok(Err(_)) => "read-error".to_string(),
+            Err(_) => "blocked".to_string(),
+        };
+        let _ = fs::write(&marker, &verdict);
+        eprintln!("javac 21.0.1");
+        std::process::exit(if verdict.starts_with("pipe=") { 0 } else { 3 });
+    }
+
+    /// #20719: both spawn paths give the tool a dropped pipe for stdin — a
+    /// pipe (the null device fails the spawn on some Windows installs) whose
+    /// write end is already gone (the tool reads EOF, never blocks).
+    #[test]
+    #[ignore = "daily"]
+    fn probes_and_tools_get_a_dropped_pipe_for_stdin() {
+        let dir = std::env::temp_dir().join(format!("horizon-java-stdin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("stdin.txt");
+        let exe = std::env::current_exe().unwrap();
+        let recorded = |what: &str| {
+            let text = fs::read_to_string(&marker)
+                .unwrap_or_else(|e| panic!("{what}: fake tool left no record: {e}"));
+            assert_eq!(text, "pipe=true bytes=0", "{what}: {text}");
+            fs::remove_file(&marker).unwrap();
+        };
+        // The `run` path, end to end through its dropped pipe. The marker
+        // variable is set only for the spawned child, never for this
+        // process: a `fake_tool_records_stdin` running here concurrently
+        // would otherwise see it and exit the whole suite.
+        let mut tool = command(&exe);
+        tool.env("HORIZON_TEST_FAKE_TOOL_STDIN", &marker);
+        tool.args([
+            "--exact",
+            "java::tests::fake_tool_records_stdin",
+            "--nocapture",
+        ]);
+        let log = fs::File::create(dir.join("tool.log")).unwrap();
+        run(tool, &log).unwrap();
+        recorded("run");
+        // The version probe, through a shim that re-execs the fake tool
+        // (the probe's `-version` argument would not parse as libtest's).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shim = dir.join("javac");
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nHORIZON_TEST_FAKE_TOOL_STDIN='{}' exec '{}' --exact \
+                     java::tests::fake_tool_records_stdin --nocapture\n",
+                    marker.display(),
+                    exe.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                tool_major(&shim, "javac", &|mut cmd| cmd.output()).unwrap(),
+                21
+            );
+            recorded("probe");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_timezone_data_explains_which_java_to_repair() {
+        let dir = std::env::temp_dir().join(format!("horizon-java-tzdb-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("export.log");
+        let java = Path::new("selected-runtime/bin/java");
+        for failure in [
+            r"Caused by: java.io.FileNotFoundException: C:\Java\jdk-25\lib\tzdb.dat (missing)",
+            "Caused by: java.nio.file.NoSuchFileException: /opt/java/lib/tzdb.dat",
+            "Caused by: java.nio.file.NoSuchFileException: /opt/java (25)/lib/tzdb.dat",
+        ] {
+            fs::write(&log, failure).unwrap();
+            let error = export_failure("java failed (-1)".into(), java, &log);
+            assert!(error.contains("java failed (-1)"), "{error}");
+            assert!(error.contains("selected-runtime"), "{error}");
+            assert!(error.contains("timezone data"), "{error}");
+            assert!(error.contains("Repair"), "{error}");
+        }
+        fs::remove_file(log).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn unrelated_export_failures_keep_their_original_diagnostic() {
+        let dir = std::env::temp_dir().join(format!("horizon-java-other-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("export.log");
+        for text in [
+            "Using tzdb.dat\njava.io.FileNotFoundException: missing-pack.json",
+            "java.lang.IllegalStateException: tzdb.dat was mentioned",
+            "java.io.FileNotFoundException: /opt/java/lib/not-tzdb.dat.backup",
+            "java.io.FileNotFoundException: /pack/tzdb.dat (missing)",
+        ] {
+            fs::write(&log, text).unwrap();
+            assert_eq!(
+                export_failure("java failed (-1)".into(), Path::new("java"), &log),
+                "java failed (-1)"
+            );
+        }
+        fs::remove_file(&log).unwrap();
+        assert_eq!(
+            export_failure("java failed (-1)".into(), Path::new("java"), &log),
+            "java failed (-1)"
+        );
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn jvms_ignore_the_players_global_options() {
+        let command = command("java");
+        for var in JVM_OPTION_VARS {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == var && value.is_none()),
+                "{var} reaches the JVM"
+            );
+        }
+    }
 
     #[test]
     fn verbatim_drive_paths_lose_their_prefix() {
@@ -489,6 +726,31 @@ mod tests {
         make(dir.join("jre-legacy/linux/jre-legacy"), false);
         assert_eq!(minecraft_runtimes(&dir), [epsilon, gamma]);
         assert!(minecraft_runtimes(&dir.join("missing")).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_downloaded_runtime_names_its_java_home() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-prepare-runtime-home-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let put_java = |home: &Path| {
+            fs::create_dir_all(home.join("bin")).unwrap();
+            fs::write(executable(&home.join("bin"), "java"), b"").unwrap();
+        };
+        // The folder Mojang's download is put in, as the launcher gets it back (#17894).
+        let mac = dir.join("java-runtime-epsilon/mac-os-arm64/java-runtime-epsilon");
+        put_java(&mac.join("jre.bundle/Contents/Home"));
+        assert_eq!(
+            runtime_home(&mac),
+            Some(mac.join("jre.bundle/Contents/Home"))
+        );
+        let linux = dir.join("java-runtime-epsilon/linux/java-runtime-epsilon");
+        put_java(&linux);
+        assert_eq!(runtime_home(&linux), Some(linux.clone()));
+        assert_eq!(runtime_home(&dir.join("missing")), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,56 +10,78 @@
 //!   on its screens (8.1 to 8.3); [`Pack::with_chosen`] runs the pack with the player's values.
 //! - [`preprocess`]: a stage file through `#include` and the GLSL preprocessor, lines mapped back (1.4, 1.5).
 //! - [`translate_composite`], [`translate_gbuffers`], [`translate_shadow`]: a program into naga modules and its interface (1.6, 2.2).
-//! - [`translate_core`]: a resource pack's vanilla core shader (`shaders/core/`) into naga modules.
 //! - [`Config`] and [`draw_buffers`]: the buffer settings and output lists stage files carry (1.7, 6.1).
 //! - [`load_post`]: a dimension's `prepare`, `deferred`, `composite` and `final` programs, in order (2.1).
-//! - [`load_textures`]: the custom textures `texture.*` names (3.4).
+//! - [`load_textures`]: the custom textures `texture.*` and `customTexture.*` name (3.4).
 //! - [`Macros`] and [`eval_condition`]: the macros packs test, and the `#if` arithmetic (1.5).
 
 mod biomes;
 mod block_ids;
+mod block_layers;
 mod condition;
 mod config;
-mod core_shader;
 mod custom;
 mod discover;
+mod glsl;
+mod kill_slice;
 mod lang;
 mod macros;
+mod mip_reads;
 mod options;
 mod pack;
 mod post;
+mod post_coverage;
 mod preprocess;
 mod properties;
 mod screens;
+mod sky_visibility;
+mod subgroups;
 mod textures;
 mod translate;
 
-pub use biomes::{category as biome_category, pack_id as biome_pack_id, precipitation as biome_precipitation};
-pub use block_ids::BlockIds;
+pub use biomes::{
+    category as biome_category, pack_id as biome_pack_id, precipitation as biome_precipitation,
+};
+pub use block_ids::{BlockIds, PlainIds};
+pub use block_layers::{BlockLayers, RenderLayer};
 pub use condition::eval_condition;
-pub use config::{BUFFERS, Buffer, Config, Format, Kind, Shadow, buffer_index, draw_buffers};
-pub use core_shader::{BLOCKS, CoreProgram, Glue, SAMPLERS, translate_core};
+pub use config::{
+    BUFFERS, Buffer, Config, Format, HALF_LIVES, Kind, SHADOW_COLORS, Shadow, buffer_index,
+    draw_buffers, shadow_color,
+};
 pub use custom::{Custom, Val};
 pub use discover::{Found, discover};
+pub use glsl::{
+    GLSL_NESTING_LIMIT, GLSL_PARSE_STACK, on_glsl_stack, parse_glsl, spawn_on_glsl_stack,
+};
+pub use kill_slice::{DepthPrepassShaders, KillSliceStats, build_depth_prepass};
 pub use lang::Lang;
 pub use macros::{MC_VERSION, Macros, RENDER_STAGES, render_stage};
+pub use mip_reads::module_mip_read_bindings;
 pub use options::{
     PackOption, apply as apply_options, chosen_file, chosen_text, options, parse_chosen,
-    switches_on, value_options, with_options,
+    properties_macros, read_properties, switches_on, value_options, with_options,
 };
 pub use pack::{Pack, PackError};
 pub use post::{
     Blend, BufferObject, BufferSize, CELESTIAL_BLEND, CustomImage, Factor, GameInputs, Group,
-    ImageSize, Post, PostProgram, ShadowCulling, TRANSLUCENT_BLEND, dimension_folder, load_post,
+    ImageSize, IndirectDispatch, ModPassSlot, ModPostProgram, ModProgramRequest, Post, PostProgram,
+    STARS_BLEND, ShadowCulling, TRANSLUCENT_BLEND, dimension_folder, dimension_folder_named,
+    load_post,
 };
+pub use post_coverage::post_overwrite_locations;
 pub use preprocess::{Diagnostic, Origin, Preprocessed, preprocess};
 pub use properties::{Entry, Note, Properties};
 pub use screens::{Item as ScreenItem, Screens};
+pub use sky_visibility::SkyVisibility;
+pub use subgroups::module_uses_subgroup;
 pub use textures::{
-    CustomTexture, Dim as TextureDim, Texels, Texture, TextureSource, decode_png, load_textures,
+    CustomTexture, Dim as TextureDim, EVERY_STAGE, Texels, Texture, TextureSource, decode_png,
+    load_textures, resolve_resources,
 };
 pub use translate::{
     AlphaTest, ComputeProgram, DRAW_UNIFORMS, Error, GbuffersInputs, GeometryInputs, Image,
-    Interface, Program, Sampler, Target, Uniform, translate_composite, translate_compute,
-    translate_gbuffers, translate_geometry, translate_shadow,
+    Interface, Parts, Program, Sampler, Target, Uniform, WATER_MASK, WATER_PATCHES,
+    translate_composite, translate_compute, translate_gbuffers, translate_geometry,
+    translate_shadow,
 };

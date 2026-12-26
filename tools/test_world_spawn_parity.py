@@ -23,7 +23,14 @@ worker threads vanilla's order changes from run to run (seed
 -2080727421395798566 spawned at Y 64, 66 or 72), so its server runs with one
 (`-Dmax.bg.threads`, Util.maxAllowedExecutorThreads): the chunks are then
 decorated in its scheduler's order, the one Horizon follows
-(decoration_order::vanilla_order), and every run gives the same spawn.
+(decoration_order::vanilla_order), and nearly every run gives the same spawn.
+Nearly: ChunkMap.getChunkRangeFuture gives the tested chunk and its 8
+neighbours a generation task each, and a task queues again when the main
+thread has made its empty chunks (ChunkMap.runGenerationTask), so their order
+still depends on how that thread and the worker take turns. Seed
+-8171837717659076940 spawned at Y 71 once (hosted run 51400426574) and at 67
+in every other run. A seed that differs therefore gets two more vanilla
+worlds, and the spawn two of the three agree on counts.
 
 Seeds: the player report's seed (1891623539983467248: Horizon spawned at
 -48 -48, vanilla at 152 145), the chunk generation harness's seeds and
@@ -49,14 +56,16 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 try:
-    from . import anvil_dump, lab, oracle_harness as oh, parity_shard, test_rust_parity as base
+    from . import anvil_dump, fast_bins, lab, oracle_harness as oh, parity_shard, test_rust_parity as base
     from .test_dedicated_server_parity import Server, free_port
 except ImportError:
     import anvil_dump
+    import fast_bins
     import lab
     import oracle_harness as oh
     import parity_shard
@@ -65,6 +74,7 @@ except ImportError:
 
 NAME = 'world-spawn-parity'
 PARITY_SHARDS = 4
+VANILLA_ATTEMPTS = 3
 REPORT = 1891623539983467248
 SEEDS = [REPORT, 12345, -7046029254386353131, 987654321987, 4242, -1, 0x5DEECE66D, 20260607, 777, 0]
 RESOURCES = lab.RESOURCES
@@ -75,7 +85,7 @@ def seeds(count):
     return SEEDS + [rng.randrange(-2**63, 2**63) for _ in range(count)]
 
 
-def target_dir(profile='release'):
+def target_dir(profile='fast'):
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
     return Path(metadata['target_directory']) / profile
@@ -134,6 +144,17 @@ def world_spawn(command, directory, seed, log_name):
     return tuple(data['spawn']['pos'][1])
 
 
+def usual_spawn(first, create):
+    """The spawn vanilla gives twice in three worlds: `first` and up to two more from `create`; `first` without one."""
+    spawns = [first]
+    while len(spawns) < VANILLA_ATTEMPTS:
+        spawns.append(create())
+        spawn, count = Counter(spawns).most_common(1)[0]
+        if count == 2:
+            return spawn
+    return first
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--random', type=int, default=50, help='random seeds besides the fixed ones')
@@ -151,7 +172,7 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-cp', dependencies,
                    '-d', classes, lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaWorldSpawnOracle.java'],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--release', '-p', 'horizon-world', '--example', 'world_probe'], build, 'compile-probe')
+    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-world', '--example', 'world_probe'], build, 'compile-probe')
     all_seeds = parity_shard.shard(args.seed or seeds(args.random))
     started = time.time()
 
@@ -164,7 +185,7 @@ def main():
     if args.origins_only:
         sys.exit(1 if origin_diffs else 0)
 
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], build,
+    oh.run_logged(fast_bins.command('horizon-client'), build,
                   'compile-rust', timeout=3600)
     binary = target_dir('fast') / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     # One worker thread: the chunks decorated in a fixed order (see above).
@@ -174,13 +195,28 @@ def main():
     cached = vanilla_cache(lock, vanilla_server, dependencies)
     reused = []
 
-    def vanilla_spawn(seed):
+    def new_vanilla_spawn(seed, world):
+        name = f'vanilla-{seed}-{world}'
+        return world_spawn(vanilla_server, build / name, seed, name)
+
+    def vanilla_spawn(seed, horizon):
         record = cached and cached(seed)
         if record and record.exists():
             reused.append(seed)
-            return tuple(json.loads(record.read_text()))
-        spawn = world_spawn(vanilla_server, build / f'vanilla-{seed}', seed, f'vanilla-{seed}')
-        if record:
+            spawn = tuple(json.loads(record.read_text()))
+        else:
+            spawn = new_vanilla_spawn(seed, 1)
+        first = spawn
+        if first != horizon:
+            spawns = [first]
+
+            def another():
+                spawns.append(new_vanilla_spawn(seed, len(spawns) + 1))
+                return spawns[-1]
+            spawn = usual_spawn(first, another)
+            if len(set(spawns)) > 1:
+                print(f'     {seed}: vanilla spawned at {", ".join(map(str, spawns))}', flush=True)
+        if record and (spawn != first or not record.exists()):
             temporary = record.with_suffix(f'.{os.getpid()}.tmp')
             temporary.write_text(json.dumps(spawn))
             temporary.replace(record)
@@ -188,8 +224,8 @@ def main():
 
     def one(seed):
         t0 = time.time()
-        a = vanilla_spawn(seed)
         b = world_spawn(horizon_server, build / f'horizon-{seed}', seed, f'horizon-{seed}')
+        a = vanilla_spawn(seed, b)
         return seed, a, b, time.time() - t0
 
     spawn_diffs = []
@@ -201,8 +237,9 @@ def main():
             print(f'{"ok  " if ok else "DIFF"} {seed}: vanilla {a[0]} {a[1]} {a[2]} / horizon {b[0]} {b[1]} {b[2]} '
                   f'(origin chunk {vanilla[seed][2]} {vanilla[seed][3]}; {took:.0f}s)', flush=True)
             if ok:
-                for path in build.glob(f'*-{seed}*'):
-                    shutil.rmtree(path, ignore_errors=True)
+                shutil.rmtree(build / f'horizon-{seed}', ignore_errors=True)
+                for attempt in range(1, VANILLA_ATTEMPTS + 1):
+                    shutil.rmtree(build / f'vanilla-{seed}-{attempt}', ignore_errors=True)
     print(f'World spawns: {len(all_seeds) - len(spawn_diffs)}/{len(all_seeds)} seeds match in {time.time() - started:.0f}s'
           + (f' (vanilla reused for {len(reused)})' if reused else ''))
     if origin_diffs or spawn_diffs:

@@ -7,9 +7,9 @@
 //! the pick), so a frog that is not walking croaks in three of four idle
 //! picks: `Croak` takes those, and the frog's stroll then follows at once.
 use super::{
-    Mob, MobEvent, MobWorld, Species, Who,
+    DamageLevel, Mob, MobEvent, MobWorld, Seen, Species, Who,
     goals::{
-        Breed, Cx, Float, Goal, LOOK, LookAtPlayer, MOVE, Panic, RandomLookAround, Stroll, Tempt,
+        AnimalPanic, Breed, Cx, Goal, LOOK, LookAtPlayer, MOVE, RandomLookAround, Stroll, Tempt,
         goal_clone,
     },
     sync,
@@ -17,8 +17,10 @@ use super::{
 use crate::blocks::Fluid;
 use horizon_core::{
     geometry::Vec3,
-    random::{LegacyRandom, RandomSource},
+    random::{LevelRandom, RandomSource},
 };
+use horizon_world::move_gate::MoveGate;
+use mod_api::SoundSource;
 use std::fmt::Debug;
 
 const JUMP: usize = 0;
@@ -92,6 +94,38 @@ pub struct State {
     time: i32,
     /// `LivingEntity.discardFriction`, set through the long jump.
     pub discard_friction: bool,
+    /// Mob age when `sample_cooldown` last set `LONG_JUMP_COOLDOWN_TICKS`, so
+    /// `count_down_cooldown` on the same AI turn decrements by 1 instead of
+    /// backdating across DAB-skipped ticks.
+    cooldown_sampled_age: Option<u32>,
+}
+
+/// The frog brain's attack target, while its tongue behavior is active.
+pub fn attack_target(m: &Mob) -> Option<Who> {
+    m.extra.frog.target.map(Who::Mob)
+}
+
+/// Whether the frog is actively targeting or tracking edible prey for `ShootTongue`.
+pub(super) fn dab_active(m: &Mob) -> bool {
+    m.extra.frog.target.is_some() || m.extra.frog.nearest.is_some()
+}
+
+#[cfg(test)]
+pub(super) fn set_dab_test_state(
+    m: &mut Mob,
+    target: Option<u32>,
+    scan: i32,
+    unreachable: Vec<(u32, i32)>,
+) {
+    let f = &mut m.extra.frog;
+    f.target = target;
+    f.scan = scan;
+    f.unreachable = unreachable;
+}
+
+#[cfg(test)]
+pub(super) fn dab_test_timers(m: &Mob) -> (i32, usize) {
+    (m.extra.frog.scan, m.extra.frog.unreachable.len())
 }
 
 pub fn register(m: &mut Mob) {
@@ -114,8 +148,12 @@ pub fn register(m: &mut Mob) {
         prefers_shallow: true,
     };
     let g = &mut m.ai.goals;
-    g.add(0, Float);
-    g.add(1, Panic::new(1.25));
+    // `Frog` registers no goals (its `FrogAi` brain only walks and swims) and
+    // has no `FloatGoal`; `Frog.travelInWater` adds neither lift nor gravity,
+    // so a frog in water keeps its depth instead of rising to the surface.
+    // `FrogAi.initCoreActivity`: `AnimalPanic(2.0)` — the panic speed
+    // multiplier is 2.0, not the 1.25 its temptation uses.
+    g.add(1, AnimalPanic::new(2.0));
     // `FrogAi.initIdleActivity`: `AnimalMakeLove` first, then `FollowTemptation(1.25)`.
     g.add(2, Breed::new(1.0));
     g.add(3, Unless(is_pregnant, Tempt::new(1.25, food, false)));
@@ -123,12 +161,13 @@ pub fn register(m: &mut Mob) {
     g.add(2, LaySpawn::default());
     g.add(3, LongJump::default());
     g.add(4, Croak);
+    g.add(5, TryFindLand::default());
     g.add(
-        5,
+        6,
         Unless(laying_trip, Stroll::avoiding_water(1.0).interval(1)),
     );
-    g.add(6, LookAtPlayer::new(6.0));
-    g.add(7, RandomLookAround::default());
+    g.add(7, LookAtPlayer::new(6.0));
+    g.add(8, RandomLookAround::default());
 }
 
 /// `Entity.setPose` and `Frog.onSyncedDataUpdated(DATA_POSE)`.
@@ -162,8 +201,27 @@ pub fn tick(m: &mut Mob) {
     let still = m.fluids.in_water && m.limb_speed <= 1.0e-5;
     m.anim.states[SWIM_IDLE].animate_when(still, age);
 }
+/// `Frog.travelInWater`: `moveRelative(getSpeed(), input)`, the move, then
+/// the motion scaled by 0.9. `getSpeed` is the speed the move control stored.
+/// Out of water the usual travel runs.
+pub fn travel(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    input: Vec3,
+    events: &mut Vec<MobEvent>,
+) -> bool {
+    if !m.fluids.in_water {
+        return false;
+    }
+    m.move_relative(m.ai.speed, input);
+    m.do_move(w, level, events, &mut MoveGate::new());
+    m.velocity = m.velocity.scale(0.9);
+    true
+}
 
-/// `Frog.canEat`: a slime or magma cube of size 1.
+/// `Frog.canEat`: in `#frog_food` as the world's packs bind it, and a slime
+/// or magma cube only at size 1.
 /// `Frog.updateWalkAnimation`: the frog's short steps walk the legs 25 times
 /// the distance (the base is 4), and not at all while the jump plays.
 pub fn walk_target(m: &Mob, distance: f32) -> f32 {
@@ -174,19 +232,21 @@ pub fn walk_target(m: &Mob, distance: f32) -> f32 {
     }
 }
 
-fn can_eat(species: Species, size: i32) -> bool {
-    matches!(species, Species::Slime | Species::MagmaCube) && size == 1
+fn can_eat(w: &MobWorld, s: &Seen) -> bool {
+    w.entity_type_is("minecraft:frog_food", &s.kind.id)
+        && (!matches!(s.species, Species::Slime | Species::MagmaCube) || s.size == 1)
 }
 
 /// `FrogAttackablesSensor` (every 20 ticks) and the memory timers.
 pub fn server_ai_step(m: &mut Mob, w: &MobWorld) {
+    let delta = super::dab::ai_step_ticks(m);
     count_down_cooldown(m);
     let f = &mut m.extra.frog;
     f.unreachable.retain_mut(|(_, ttl)| {
-        *ttl -= 1;
+        *ttl -= delta;
         *ttl > 0
     });
-    f.scan -= 1;
+    f.scan -= delta;
     if f.scan > 0 {
         return;
     }
@@ -194,12 +254,13 @@ pub fn server_ai_step(m: &mut Mob, w: &MobWorld) {
     let unreachable: Vec<u32> = f.unreachable.iter().map(|u| u.0).collect();
     let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
     let nearest = w
-        .nearby(m.position, DETECTION_DISTANCE, |s| {
-            can_eat(s.species, s.size)
+        .nearest(m.position, DETECTION_DISTANCE, |s| {
+            s.id != m.id
+                && can_eat(w, s)
                 && !unreachable.contains(&s.id)
+                && s.position.distance_squared(m.position) < DETECTION_DISTANCE * DETECTION_DISTANCE
                 && w.line_of_sight(eye, Vec3::new(s.position.x, s.eye_y, s.position.z))
         })
-        .find(|s| s.position.distance_squared(m.position) < DETECTION_DISTANCE * DETECTION_DISTANCE)
         .map(|s| s.id);
     m.extra.frog.nearest = nearest;
 }
@@ -303,6 +364,63 @@ impl<G: Goal + Clone + 'static> Goal for Unless<G> {
     }
 }
 
+/// `FrogAi`'s idle `TryFindLand`: a frog in water makes for the nearest standable
+/// block within 8 blocks, at speed 1.5, and looks again at most every 60 ticks.
+#[derive(Clone, Debug, Default)]
+struct TryFindLand {
+    target: Option<[i32; 3]>,
+    last_try: i64,
+}
+impl Goal for TryFindLand {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !m.fluids.in_water {
+            return false;
+        }
+        let now = cx.w.game_time;
+        if now - self.last_try < 60 {
+            return false;
+        }
+        self.last_try = now;
+        let at = [
+            m.position.x.floor() as i32,
+            m.position.y.floor() as i32,
+            m.position.z.floor() as i32,
+        ];
+        // `canStandOn`: an empty collision shape at the cell (and no water in it),
+        // a non-empty block below.
+        self.target = manhattan_box(at, 8)
+            .into_iter()
+            .filter(|p| {
+                LaySpawn::empty(cx.w, *p)
+                    && !LaySpawn::empty(cx.w, [p[0], p[1] - 1, p[2]])
+                    && cx.w.fluid(p[0], p[1], p[2]) != Fluid::Water
+            })
+            .min_by_key(|p| {
+                let dx = f64::from(p[0]) + 0.5 - m.position.x;
+                let dy = f64::from(p[1]) - m.position.y;
+                let dz = f64::from(p[2]) + 0.5 - m.position.z;
+                (dx * dx + dy * dy + dz * dz).to_bits()
+            });
+        self.target.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, _cx: &mut Cx) -> bool {
+        !m.ai.nav.is_done()
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        if let Some(p) = self.target {
+            let path = m.create_path_to(cx.w, p, 0);
+            m.nav_move_to_path(cx.w, path, 1.5);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        m.nav_stop();
+    }
+}
+
 /// `FrogAi.initLaySpawnActivity` for a pregnant frog: `TryFindLandNearLiquid(8, 1.0)`
 /// looks for land beside water and walks there, and `TryLaySpawnOnFluidNearLand`
 /// puts frogspawn on the water next to it. Both run every tick (the brain's
@@ -385,10 +503,22 @@ impl LaySpawn {
             if open_top && supports && Self::is_air(cx.w, spawn) {
                 if let Some(state) = cx.w.registry.default_state("minecraft:frogspawn") {
                     cx.events.push(MobEvent::SetBlock { pos: spawn, state });
+                    cx.events.push(MobEvent::GameEvent {
+                        event: "minecraft:block_place",
+                        at: [
+                            f64::from(spawn[0]) + 0.5,
+                            f64::from(spawn[1]) + 0.5,
+                            f64::from(spawn[2]) + 0.5,
+                        ],
+                        source: m.id,
+                        state,
+                    });
                 }
-                cx.events.push(MobEvent::Sound(
+                // level.playSound(null, body, FROG_LAY_SPAWN, BLOCKS, 1, 1).
+                cx.events.push(MobEvent::bound_sound(
+                    m,
                     "entity.frog.lay_spawn",
-                    [m.position.x, m.position.y, m.position.z],
+                    SoundSource::Blocks,
                     1.0,
                     1.0,
                 ));
@@ -479,6 +609,27 @@ impl Goal for ShootTongue {
             m.extra.frog.nearest = None;
             return false;
         };
+        // `StartAttacking` selects ATTACK_TARGET before `ShootTongue`
+        // checks its path and `Frog.canEat`. A redirected target must pass
+        // those same checks; players and other prey cannot be eaten.
+        // A frog can never accept a player. Hide the mutable player
+        // selection from this proposal so a rejected player redirect cannot
+        // change who the remainder of the mob tick sees.
+        let change = if cx.w.mob_hooks.is_none() {
+            super::TargetChange::Set(Some(Who::Mob(t.id)))
+        } else {
+            let mut target_world = cx.w.clone();
+            target_world.player = cx.w.selected_player().cloned();
+            target_world.player_identity = cx.w.selected_player_identity();
+            target_world.player_selection = None;
+            target_world.change_target(m, true, Some(Who::Mob(t.id)))
+        };
+        let super::TargetChange::Set(Some(Who::Mob(id))) = change else {
+            return false;
+        };
+        let Some(t) = cx.w.seen(id).filter(|t| t.alive && can_eat(cx.w, t)) else {
+            return false;
+        };
         // canPathfindToTarget: a path that ends at the target.
         let at = [t.position.x, t.position.y, t.position.z];
         let ends = m
@@ -523,6 +674,8 @@ impl Goal for ShootTongue {
     }
     fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
         let f = &mut m.extra.frog;
+        // `ShootTongue.stop` erases brain memory directly, independently
+        // of `StartAttacking` / `StopAttackingIfTargetInvalid` hooks.
         f.target = None;
         f.tongue_target = None;
         f.phase = Phase::Done;
@@ -542,12 +695,17 @@ impl Goal for ShootTongue {
         m.look_at([t.position.x, t.eye_y, t.position.z]);
         m.extra.frog.tongue_target = Some(id);
         m.extra.frog.time += 1;
-        let here = [m.position.x, m.position.y, m.position.z];
         match m.extra.frog.phase {
             Phase::MoveToTarget => {
                 if pos.distance_squared(m.position) < EATING_DISTANCE * EATING_DISTANCE {
-                    cx.events
-                        .push(MobEvent::Sound("entity.frog.tongue", here, 2.0, 1.0));
+                    // level.playSound(null, body, tongueSound, NEUTRAL, 2, 1).
+                    cx.events.push(MobEvent::bound_sound(
+                        m,
+                        "entity.frog.tongue",
+                        SoundSource::Neutral,
+                        2.0,
+                        1.0,
+                    ));
                     set_pose(m, sync::USING_TONGUE);
                     // `target.setDeltaMovement(vectorTo(frog).normalize().scale(0.75))`: the
                     // target's own motion is replaced, and it is drawn in.
@@ -572,8 +730,13 @@ impl Goal for ShootTongue {
                 if f.eat_timer > 6 {
                     f.phase = Phase::EatAnimation;
                     // eatEntity.
-                    cx.events
-                        .push(MobEvent::Sound("entity.frog.eat", here, 2.0, 1.0));
+                    cx.events.push(MobEvent::bound_sound(
+                        m,
+                        "entity.frog.eat",
+                        SoundSource::Neutral,
+                        2.0,
+                        1.0,
+                    ));
                     super::ai::do_hurt_target(m, Who::Mob(id), cx);
                     // `if (!target.isAlive()) target.remove(KILLED)`: no death animation.
                     cx.events.push(MobEvent::RemoveKilled { target: id });
@@ -592,25 +755,40 @@ impl Goal for ShootTongue {
     }
 }
 
+fn cooldown_sampled_age_mut(m: &mut Mob) -> &mut Option<u32> {
+    if m.species() == Species::Goat {
+        &mut m.extra.goat.cooldown_sampled_age
+    } else {
+        &mut m.extra.frog.cooldown_sampled_age
+    }
+}
+
 /// `CountDownCooldownTicks.tick` of `LONG_JUMP_COOLDOWN_TICKS`: one less each
 /// tick, erased the tick after it reaches 0 (the core activity of a frog and
-/// a goat).
+/// a goat). A cooldown sampled during the current turn did not exist across
+/// DAB-skipped ticks, so it decrements by only 1 on that turn.
 pub(super) fn count_down_cooldown(m: &mut Mob) {
+    let freshly_sampled = cooldown_sampled_age_mut(m).take() == Some(m.age);
+    let delta = if freshly_sampled {
+        1
+    } else {
+        i64::from(super::dab::ai_step_ticks(m))
+    };
     match jump_cooldown(m) {
-        Some(t) if t > 0 => set_jump_cooldown(m, Some(t - 1)),
+        Some(t) if t >= delta => set_jump_cooldown(m, Some(t - delta)),
         Some(_) => set_jump_cooldown(m, None),
         None => {}
     }
 }
 /// `LONG_JUMP_COOLDOWN_TICKS`.
-fn jump_cooldown(m: &Mob) -> Option<i64> {
+pub(crate) fn jump_cooldown(m: &Mob) -> Option<i64> {
     m.extra
         .memories
         .iter()
         .find(|x| x.0 == LONG_JUMP_COOLDOWN)
         .map(|x| x.1)
 }
-fn set_jump_cooldown(m: &mut Mob, ticks: Option<i64>) {
+pub(crate) fn set_jump_cooldown(m: &mut Mob, ticks: Option<i64>) {
     let memories = &mut m.extra.memories;
     let at = memories.iter().position(|x| x.0 == LONG_JUMP_COOLDOWN);
     match (at, ticks) {
@@ -624,7 +802,7 @@ fn set_jump_cooldown(m: &mut Mob, ticks: Option<i64>) {
 }
 /// `TIME_BETWEEN_LONG_JUMPS.sample` from the level's random, divided as the
 /// caller asks.
-fn sample_cooldown(m: &mut Mob, lr: &mut LegacyRandom, div: i32) {
+fn sample_cooldown(m: &mut Mob, lr: &mut LevelRandom, div: i32) {
     let (lo, hi) = if m.species() == Species::Goat {
         GOAT_TIME_BETWEEN_LONG_JUMPS
     } else {
@@ -632,6 +810,7 @@ fn sample_cooldown(m: &mut Mob, lr: &mut LegacyRandom, div: i32) {
     };
     let t = lr.next_int_between_inclusive(lo, hi).unwrap_or(lo) / div;
     set_jump_cooldown(m, Some(i64::from(t)));
+    *cooldown_sampled_age_mut(m) = Some(m.age);
 }
 
 /// The jump sound each activity hands to `LongJumpToRandomPos`: the frog's, or
@@ -717,7 +896,7 @@ pub(super) struct LongJump {
 impl LongJump {
     /// `WeightedRandom.getRandomItem` with the level's random over the
     /// candidates, removed once drawn.
-    fn draw(&mut self, lr: &mut LegacyRandom) -> Option<Candidate> {
+    fn draw(&mut self, lr: &mut LevelRandom) -> Option<Candidate> {
         let total: i32 = self.candidates.iter().map(|c| c.1).sum();
         if total == 0 {
             return None;
@@ -731,7 +910,7 @@ impl LongJump {
     }
     /// `LongJumpToPreferredBlock.getJumpCandidate`: while it wants them, the
     /// first drawn spot over a preferred block, else the first one passed over.
-    fn candidate(&mut self, w: &MobWorld, lr: &mut LegacyRandom) -> Option<Candidate> {
+    fn candidate(&mut self, w: &MobWorld, lr: &mut LevelRandom) -> Option<Candidate> {
         if !self.wanting_preferred {
             return self.draw(lr);
         }
@@ -748,7 +927,7 @@ impl LongJump {
     }
     /// `LongJumpToRandomPos.pickCandidate`: the first acceptable spot it can
     /// reach in an arc but not by an 8 block path.
-    fn pick(&mut self, m: &mut Mob, w: &MobWorld, lr: &mut LegacyRandom) {
+    fn pick(&mut self, m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom) {
         while !self.candidates.is_empty() {
             let Some((target, _)) = self.candidate(w, lr) else {
                 continue;
@@ -791,16 +970,21 @@ impl LongJump {
                 // multiply(0.1F, 1.0, 0.1F): the float widened.
                 let slow = f64::from(0.1_f32);
                 m.velocity = m.velocity.multiply(Vec3::new(slow, 1.0, slow));
-                let at = [m.position.x, m.position.y, m.position.z];
                 let landing = if m.species() == Species::Goat {
                     "entity.goat.step"
                 } else {
                     "entity.frog.step"
                 };
-                cx.events.push(MobEvent::Sound(landing, at, 2.0, 1.0));
+                cx.events.push(MobEvent::bound_sound(
+                    m,
+                    landing,
+                    mod_api::SoundSource::Neutral,
+                    2.0,
+                    1.0,
+                ));
             }
             set_jump_pose(m, cx.w, sync::STANDING);
-            sample_cooldown(m, cx.lr, 1);
+            sample_cooldown(m, cx.level.random(), 1);
         }
         set_discard_friction(m, false);
         *self = Self::default();
@@ -825,7 +1009,7 @@ fn candidates([x, y, z]: [i32; 3], width: i32, height: i32) -> Vec<Candidate> {
 /// first arc that reaches the target clear of blocks. `Collections.shuffle`
 /// without a random draws from an unseeded one, not the mob's or the level's.
 fn optimal_jump_vector(m: &Mob, w: &MobWorld, target: Vec3) -> Option<Vec3> {
-    let mut random = crate::sound_engine::SoundEngine::unseeded();
+    let mut random = crate::random_source::create();
     let mut angles = ALLOWED_ANGLES;
     for i in (2..=angles.len()).rev() {
         let j = random.next_int_bound(i as i32).unwrap_or(0) as usize;
@@ -877,7 +1061,7 @@ impl Goal for LongJump {
             && !m.fluids.in_lava
             && cx.w.block_name(x, y, z) != "minecraft:honey_block";
         if !can {
-            sample_cooldown(m, cx.lr, 2);
+            sample_cooldown(m, cx.level.random(), 2);
         }
         can
     }
@@ -928,7 +1112,7 @@ impl Goal for LongJump {
             && !m.fluids.in_water
             && !(self.chosen.is_none() && self.candidates.is_empty());
         if !valid {
-            sample_cooldown(m, cx.lr, 2);
+            sample_cooldown(m, cx.level.random(), 2);
         }
         valid
     }
@@ -941,7 +1125,7 @@ impl Goal for LongJump {
         }
         let Some(jump) = self.chosen else {
             self.tries -= 1;
-            self.pick(m, cx.w, cx.lr);
+            self.pick(m, cx.w, cx.level.random());
             return;
         };
         m.look_at(self.look);
@@ -958,140 +1142,15 @@ impl Goal for LongJump {
             .extra
             .effects
             .iter()
-            .find(|e| e.0 == "minecraft:jump_boost")
-            .map_or(0.0, |e| f64::from(0.1_f32 * (e.2 + 1) as f32));
+            .find(|e| e.id == "minecraft:jump_boost")
+            .map_or(0.0, |e| f64::from(0.1_f32 * (e.amplifier + 1) as f32));
         m.velocity = jump.scale((len + boost) / len);
         self.mid_jump = true;
-        let at = [m.position.x, m.position.y, m.position.z];
-        cx.events.push(MobEvent::Sound(jump_sound(m), at, 1.0, 1.0));
+        // level.playSound(null, body, getJumpSound(body), NEUTRAL, 1, 1).
+        let sound = MobEvent::bound_sound(m, jump_sound(m), SoundSource::Neutral, 1.0, 1.0);
+        cx.events.push(sound);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_core::random::LegacyRandom;
-
-    fn frog() -> Mob {
-        let mut kind = crate::mobs::sensor_scan_tests::kind();
-        let k = std::sync::Arc::make_mut(&mut kind);
-        k.id = "minecraft:frog".into();
-        k.species = Species::Frog;
-        Mob::new(1, kind, Vec3::new(0.5, 0.0, 0.5), 0.0)
-    }
-
-    /// `Frog.updateWalkAnimation`: target `min(distance * 25, 1)`, 0 while
-    /// the jump animation is started, eased by 0.4 (`WalkAnimationState.update`).
-    #[test]
-    fn a_frog_walks_its_legs_at_the_vanilla_rate() {
-        let mut m = frog();
-        m.previous = m.position;
-        m.position.x += 0.02;
-        m.update_walk_animation();
-        assert!((m.limb_speed - 0.5 * 0.4).abs() < 1e-6, "{}", m.limb_speed);
-        assert!((m.limb_position - m.limb_speed).abs() < 1e-6);
-
-        let mut m = frog();
-        m.previous = m.position;
-        m.position.x += 0.1;
-        m.update_walk_animation();
-        assert!((m.limb_speed - 0.4).abs() < 1e-6, "{}", m.limb_speed);
-
-        let mut m = frog();
-        m.anim.states[JUMP].start(0.0);
-        m.previous = m.position;
-        m.position.x += 0.02;
-        m.update_walk_animation();
-        assert_eq!(m.limb_speed, 0.0);
-    }
-
-    /// `LongJumpToRandomPos.start`: the 9 x 5 x 9 box without the frog's own
-    /// block, x fastest, then y, then z, each weighted by its squared distance.
-    #[test]
-    fn the_candidates_cover_the_jump_box_in_vanilla_order() {
-        let c = candidates([10, 64, -3], JUMP_WIDTH, JUMP_HEIGHT);
-        assert_eq!(c.len(), 9 * 5 * 9 - 1);
-        assert_eq!(c[0], ([6, 62, -7], 16 + 4 + 16));
-        assert_eq!(c[1], ([7, 62, -7], 9 + 4 + 16));
-        assert_eq!(c[9], ([6, 63, -7], 16 + 1 + 16));
-        assert_eq!(c[45], ([6, 62, -6], 16 + 4 + 9));
-        assert!(!c.iter().any(|(p, _)| *p == [10, 64, -3]));
-        assert_eq!(c.last().unwrap().0, [14, 66, 1]);
-    }
-
-    /// `WeightedRandom.getRandomItem`: `nextInt(total)` walked down the
-    /// list, and the drawn candidate is removed.
-    #[test]
-    fn a_draw_takes_the_weighted_candidate_out() {
-        let mut j = LongJump {
-            candidates: vec![([0, 0, 0], 1), ([1, 0, 0], 4), ([2, 0, 0], 9)],
-            ..LongJump::default()
-        };
-        let mut r = LegacyRandom::new(7);
-        let mut lr = r.clone();
-        let pick = r.next_int_bound(14).unwrap();
-        let want = if pick < 1 {
-            0
-        } else if pick < 5 {
-            1
-        } else {
-            2
-        };
-        assert_eq!(j.draw(&mut lr).unwrap().0, [want, 0, 0]);
-        assert_eq!(j.candidates.len(), 2);
-        assert!(!j.candidates.iter().any(|c| c.0 == [want, 0, 0]));
-    }
-
-    /// `CountDownCooldownTicks`: the memory falls by one a tick and is gone
-    /// the tick after it reached 0; the sample is 100..=140, halved after a
-    /// failed search, drawn from the level's random and not the frog's.
-    #[test]
-    fn pregnancy_is_a_memory_that_the_laying_erases() {
-        let mut m = frog();
-        assert!(!is_pregnant(&m));
-        set_pregnant(&mut m, true);
-        set_pregnant(&mut m, true);
-        assert!(is_pregnant(&m));
-        assert_eq!(
-            m.extra.memories.iter().filter(|x| x.0 == PREGNANT).count(),
-            1
-        );
-        set_pregnant(&mut m, false);
-        assert!(!is_pregnant(&m));
-    }
-
-    #[test]
-    fn the_land_search_goes_out_by_manhattan_distance() {
-        let all = manhattan_box([0, 0, 0], 8);
-        assert_eq!(all[0], [0, 0, 0]);
-        assert_eq!(all.len(), 17 * 17 * 17);
-        // x, then y, and +z before -z, at distance 1.
-        assert_eq!(
-            all[1..7],
-            [
-                [-1, 0, 0],
-                [0, -1, 0],
-                [0, 0, 1],
-                [0, 0, -1],
-                [0, 1, 0],
-                [1, 0, 0]
-            ]
-        );
-    }
-
-    #[test]
-    fn the_long_jump_cooldown_counts_down_and_is_erased() {
-        let mut m = frog();
-        let own = m.random.state();
-        sample_cooldown(&mut m, &mut LegacyRandom::new(3), 2);
-        let t = jump_cooldown(&m).unwrap();
-        assert!((50..=70).contains(&t));
-        assert_eq!(m.random.state(), own);
-        set_jump_cooldown(&mut m, Some(1));
-        set_jump_cooldown(&mut m, Some(0));
-        assert_eq!(jump_cooldown(&m), Some(0));
-        set_jump_cooldown(&mut m, None);
-        assert_eq!(jump_cooldown(&m), None);
-        assert!(!m.extra.memories.iter().any(|x| x.0 == LONG_JUMP_COOLDOWN));
-    }
-}
+mod tests;

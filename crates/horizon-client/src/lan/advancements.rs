@@ -8,19 +8,25 @@ use crate::{
     advancements::{Progress, Tree},
     recipe_book::{Category, RecipeIndex, Settings, crafting_category, crafting_station},
 };
-use horizon_protocol::buf::Writer;
+use horizon_core::identifier::parse_or_keep;
+use horizon_protocol::buf::{Codec, Writer};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
+#[derive(Clone)]
 pub struct ServerAdvancements {
     tree: std::sync::Arc<Tree>,
     kids: Vec<Vec<usize>>,
     layout: Vec<Option<(i32, f32)>>,
-    /// Recipe files by id.
-    recipes: BTreeMap<String, Value>,
+    /// Recipe files by id, as compact JSON text with their ingredient
+    /// objects already resolved to flat item lists (`network_recipes`): a
+    /// book entry parses its recipe when a player gets it (a few µs), and
+    /// the ~1,400 parsed files would keep about 5 MB alive for the server's
+    /// whole run.
+    pub(super) recipes: BTreeMap<String, Box<str>>,
     displays: RecipeIndex,
     /// RecipeManager.unpackRecipeInfo's group numbers.
     groups: HashMap<String, i32>,
@@ -31,119 +37,107 @@ pub struct ServerAdvancements {
 pub struct FirstTick {
     pub recipe_book_add: Option<Vec<u8>>,
     pub update_advancements: Vec<u8>,
+    pub visible: Vec<bool>,
+}
+
+/// A criterion `CriteriaTriggers.TICK` newly granted, for the game to tell the mods.
+#[derive(Clone)]
+pub struct CriterionGrant {
+    pub advancement: String,
+    pub criterion: String,
 }
 
 impl ServerAdvancements {
-    pub fn load(resources: &Path, overlay: &horizon_world::loot::PackOverlay) -> Self {
+    pub fn load(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        recipes: BTreeMap<String, Box<str>>,
+        groups: HashMap<String, i32>,
+    ) -> Self {
         let tree = Tree::shared(&resources.join("data"), overlay);
         let kids = tree.children();
         let layout = tree.layout();
-        let mut recipes = BTreeMap::new();
-        super::recipes::recipes(&resources.join("data/minecraft/recipe"), "", &mut recipes);
-        super::recipes::overlay_recipes(overlay, &mut recipes);
-        let mut groups = HashMap::new();
-        for r in recipes.values() {
-            if let Some(g) = r["group"].as_str().filter(|g| !g.is_empty()) {
-                let next = groups.len() as i32;
-                groups.entry(g.to_owned()).or_insert(next);
-            }
-        }
+        let displays = RecipeIndex::from_serialized(&recipes);
         Self {
             tree,
             kids,
             layout,
             recipes,
-            displays: RecipeIndex::load(resources, overlay),
+            displays,
             groups,
         }
     }
 
-    /// The first tick of a player without advancements: the criteria
-    /// `minecraft:tick` meets go into `progress` and the recipes their
-    /// advancements reward into `book`.
-    pub fn first_tick(
-        &self,
-        sync: &SyncData,
-        now_millis: i64,
-        progress: &mut Progress,
-        book: &mut Settings,
-    ) -> FirstTick {
-        // CriteriaTriggers.TICK: the criteria it meets, and what they complete.
-        let mut obtained: Vec<Vec<&str>> = vec![Vec::new(); self.tree.list.len()];
-        for (i, a) in self.tree.list.iter().enumerate() {
-            for c in &a.criteria {
-                if c.trigger == "minecraft:tick" && c.conditions.is_null() {
-                    obtained[i].push(&c.name);
+    /// The loaded definition whose criteria and requirements the player's progress uses.
+    pub fn definition(&self, id: &str) -> Option<&crate::advancements::Advancement> {
+        self.tree.get(id)
+    }
+
+    /// The unconditional tick criteria in tree order. A caller grants these one
+    /// at a time so it can notify mods before applying each completion's rewards.
+    pub fn tick_candidates(&self, progress: &Progress) -> Vec<CriterionGrant> {
+        let mut candidates = Vec::new();
+        for advancement in &self.tree.list {
+            if progress.done(advancement) {
+                continue;
+            }
+            for criterion in &advancement.criteria {
+                if criterion.trigger == "minecraft:tick"
+                    && criterion.conditions.is_null()
+                    && !progress.has(&advancement.id, &criterion.name)
+                {
+                    candidates.push(CriterionGrant {
+                        advancement: advancement.id.clone(),
+                        criterion: criterion.name.clone(),
+                    });
                 }
             }
         }
-        let done: Vec<bool> = self
-            .tree
-            .list
-            .iter()
-            .zip(&obtained)
-            .map(|(a, got)| {
-                !a.requirements.is_empty()
-                    && a.requirements
-                        .iter()
-                        .all(|group| group.iter().any(|c| got.contains(&c.as_str())))
-            })
-            .collect();
-        let date = crate::advancements::date_text(now_millis.div_euclid(1000));
-        for (a, got) in self.tree.list.iter().zip(&obtained) {
-            for c in got {
-                progress.grant(&a.id, c, &date);
-            }
-        }
-        // AdvancementRewards.grant: the recipes, in the advancements' order.
-        let mut entries = Vec::new();
-        for (i, a) in self.tree.list.iter().enumerate() {
-            if !done[i] {
-                continue;
-            }
-            book.add_recipes(&self.displays, &a.rewards.recipes);
-            for id in &a.rewards.recipes {
-                entries.extend(self.book_entries(id, sync, NOTIFY_AND_HIGHLIGHT));
-            }
-        }
-        let recipe_book_add = (!entries.is_empty()).then(|| book_add(entries, false));
-        // flushDirty: every advancement the player may see, and its progress.
-        let visible = self.tree.visible(&self.kids, |i| done[i]);
-        let shown: Vec<usize> = (0..self.tree.list.len()).filter(|i| visible[*i]).collect();
-        let mut w = Writer::new();
-        w.bool(true); // the first packet resets the client's advancements
-        w.varint(shown.len() as i32);
-        for &i in &shown {
-            self.write_advancement(&mut w, i, sync);
-        }
-        w.varint(0); // nothing removed
-        w.varint(shown.len() as i32);
-        for &i in &shown {
-            self.write_progress(&mut w, i, |c| {
-                obtained[i].contains(&c).then_some(now_millis)
-            });
-        }
-        w.bool(true); // show the advancements
-        FirstTick {
-            recipe_book_add,
-            update_advancements: w.data,
-        }
+        candidates
     }
 
-    /// `PlayerAdvancements.reload` (`PlayerList.reloadResources`): the
-    /// progress is read again against the new tree (`applyFrom` ignores an
-    /// advancement that no longer exists and `AdvancementProgress.update`
-    /// drops a criterion it lost), the next `flushDirty` is a first packet
-    /// again, and the next `CriteriaTriggers.TICK` meets the new tree's
-    /// `minecraft:tick` criteria, rewarding the recipes of the advancements
-    /// that complete. Returns the recipe book packet those recipes need.
-    pub fn reload(
+    /// Grant one candidate, returning whether that grant completed its advancement.
+    /// Recheck against the live tree and progress: a preceding hook may have changed either.
+    pub fn grant_tick(
+        &self,
+        progress: &mut Progress,
+        grant: &CriterionGrant,
+        now_millis: i64,
+    ) -> Option<bool> {
+        let advancement = self.tree.list.iter().find(|a| a.id == grant.advancement)?;
+        if progress.done(advancement)
+            || !advancement.criteria.iter().any(|c| {
+                c.name == grant.criterion && c.trigger == "minecraft:tick" && c.conditions.is_null()
+            })
+        {
+            return None;
+        }
+        let date = crate::advancements::date_text(now_millis.div_euclid(1000));
+        if !progress.grant(&advancement.id, &grant.criterion, &date) {
+            return None;
+        }
+        Some(progress.done(advancement))
+    }
+
+    /// Reward the grant that completed the advancement, once its listeners are done.
+    /// The caller passes only that grant.
+    pub fn reward_tick(
         &self,
         sync: &SyncData,
-        now_millis: i64,
-        progress: &mut Progress,
+        progress: &Progress,
         book: &mut Settings,
+        grant: &CriterionGrant,
     ) -> Option<Vec<u8>> {
+        let advancement = self.tree.list.iter().find(|a| a.id == grant.advancement)?;
+        if !progress.done(advancement) {
+            return None;
+        }
+        let (_, unlocked) = book.add_recipes(&self.displays, &advancement.rewards.recipes);
+        self.recipes_added(&unlocked, sync)
+    }
+
+    /// Drop progress for advancements or criteria absent from the reloaded tree.
+    pub fn prune_progress(&self, progress: &mut Progress) {
         let by_id: HashMap<&str, &crate::advancements::Advancement> =
             self.tree.list.iter().map(|a| (a.id.as_str(), a)).collect();
         progress
@@ -155,13 +149,91 @@ impl ServerAdvancements {
                 }
                 None => false,
             });
+    }
+
+    /// `ServerPlayer.tick`: finish any remaining unconditional tick grants, then send
+    /// the unlocked recipes before `PlayerAdvancements.flushDirty`'s first snapshot.
+    /// If the guest already ran its gameplay tick, it left its rewards in `unlocked`.
+    pub fn first_tick(
+        &self,
+        sync: &SyncData,
+        now_millis: i64,
+        progress: &mut Progress,
+        book: &mut Settings,
+        unlocked: &mut Vec<String>,
+    ) -> FirstTick {
+        // A recipe awarded and taken back before the first flush must not reappear.
+        unlocked.retain(|id| book.knows(id));
+        let mut granted = Vec::new();
+        let date = crate::advancements::date_text(now_millis.div_euclid(1000));
+        for a in &self.tree.list {
+            if progress.done(a) {
+                continue;
+            }
+            for c in &a.criteria {
+                if c.trigger == "minecraft:tick"
+                    && c.conditions.is_null()
+                    && progress.grant(&a.id, &c.name, &date)
+                {
+                    granted.push(CriterionGrant {
+                        advancement: a.id.clone(),
+                        criterion: c.name.clone(),
+                    });
+                    if progress.done(a) {
+                        let (_, added) = book.add_recipes(&self.displays, &a.rewards.recipes);
+                        unlocked.extend(added);
+                        break;
+                    }
+                }
+            }
+        }
+        let recipe_book_add = self.recipes_added(unlocked, sync);
+        unlocked.clear();
+        let (update_advancements, visible) =
+            self.first_snapshot(sync, progress, &granted, now_millis);
+        FirstTick {
+            recipe_book_add,
+            update_advancements,
+            visible,
+        }
+    }
+
+    /// `RecipeManager.getRecipeFromDisplay`: the recipe a display id names,
+    /// for `ServerRecipeBook.removeHighlight`.
+    pub fn recipe_of_display(&self, display: i32) -> Option<&str> {
+        self.displays.recipe_of_display(display)
+    }
+
+    /// `PlayerAdvancements.reload` (`PlayerList.reloadResources`): the
+    /// progress is read again against the new tree (`applyFrom` ignores an
+    /// advancement that no longer exists and `AdvancementProgress.update`
+    /// drops a criterion it lost), the next `flushDirty` is a first packet
+    /// again, and the next `CriteriaTriggers.TICK` meets the new tree's
+    /// `minecraft:tick` criteria, rewarding the recipes of the advancements
+    /// that complete. The criteria it grants are added to `granted`. Returns
+    /// the recipe book packet those recipes need.
+    pub fn reload(
+        &self,
+        sync: &SyncData,
+        now_millis: i64,
+        progress: &mut Progress,
+        book: &mut Settings,
+        granted: &mut Vec<CriterionGrant>,
+    ) -> Option<Vec<u8>> {
+        self.prune_progress(progress);
         let date = crate::advancements::date_text(now_millis.div_euclid(1000));
         let mut entries = Vec::new();
         for a in &self.tree.list {
             let was_done = progress.done(a);
             for c in &a.criteria {
-                if c.trigger == "minecraft:tick" && c.conditions.is_null() {
-                    progress.grant(&a.id, &c.name, &date);
+                if c.trigger == "minecraft:tick"
+                    && c.conditions.is_null()
+                    && progress.grant(&a.id, &c.name, &date)
+                {
+                    granted.push(CriterionGrant {
+                        advancement: a.id.clone(),
+                        criterion: c.name.clone(),
+                    });
                 }
             }
             if !was_done && progress.done(a) {
@@ -240,6 +312,54 @@ impl ServerAdvancements {
         Some(w.data)
     }
 
+    /// `ServerAdvancementManager.get` then `PlayerAdvancements.setSelectedTab`:
+    /// `None` when the server has no advancement `id` (the tab is left as it
+    /// is), else whether a player may keep it as its tab (a root that has a
+    /// display).
+    pub fn selectable(&self, id: &str) -> Option<bool> {
+        self.tree
+            .get(id)
+            .map(|a| a.parent.is_none() && a.display.is_some())
+    }
+
+    /// Initial reset after staged first-tick grants. Fresh criteria keep the
+    /// millisecond timestamp from the tick; older progress keeps its saved date.
+    pub fn first_snapshot(
+        &self,
+        sync: &SyncData,
+        progress: &Progress,
+        fresh: &[CriterionGrant],
+        now_millis: i64,
+    ) -> (Vec<u8>, Vec<bool>) {
+        let visible = self.visibility(progress);
+        let shown: Vec<_> = (0..self.tree.list.len()).filter(|&i| visible[i]).collect();
+        let mut w = Writer::new();
+        w.bool(true);
+        w.varint(shown.len() as i32);
+        for &i in &shown {
+            self.write_advancement(&mut w, i, sync);
+        }
+        w.varint(0);
+        w.varint(shown.len() as i32);
+        for &i in &shown {
+            let id = &self.tree.list[i].id;
+            self.write_progress(&mut w, i, |criterion| {
+                let date = progress.criteria.get(id)?.get(criterion)?;
+                if fresh
+                    .iter()
+                    .any(|g| &g.advancement == id && g.criterion == criterion)
+                    && *date == crate::advancements::date_text(now_millis.div_euclid(1000))
+                {
+                    Some(now_millis)
+                } else {
+                    Some(crate::advancements::date_millis(date).unwrap_or(0))
+                }
+            });
+        }
+        w.bool(true);
+        (w.data, visible)
+    }
+
     /// Which advancements a player with `progress` may see.
     pub fn visibility(&self, progress: &Progress) -> Vec<bool> {
         self.tree
@@ -258,10 +378,12 @@ impl ServerAdvancements {
         if let Some(d) = &a.display {
             w.nbt(&json_to_nbt(&d.title));
             w.nbt(&json_to_nbt(&d.description));
-            w.varint(sync.id("minecraft:item", &d.icon).unwrap_or(0));
-            w.varint(1);
-            w.varint(0);
-            w.varint(0);
+            let icon = super::guest::network_stack(
+                &|name| sync.id("minecraft:item", name).unwrap_or(0),
+                &|registry, name| sync.id(registry, name),
+                &d.icon,
+            );
+            horizon_protocol::item::Template::write(&icon, w);
             w.varint(match d.frame {
                 crate::advancements::Frame::Task => 0,
                 crate::advancements::Frame::Challenge => 1,
@@ -341,6 +463,11 @@ impl ServerAdvancements {
         id: &str,
         sync: &SyncData,
     ) -> Option<horizon_protocol::packets::recipes::RecipeDisplay> {
+        // A recipe with several displays has no ghost here (PlaceRecipe is
+        // not this change's): only a single-display recipe's entry is used.
+        if self.displays.display_ids(id).len() != 1 {
+            return None;
+        }
         let bytes = self.book_entries(id, sync, 0).into_iter().next()?;
         let mut r = horizon_protocol::buf::Reader::new(&bytes);
         horizon_protocol::packets::recipes::RecipeBookEntry::read(&mut r)
@@ -351,16 +478,26 @@ impl ServerAdvancements {
     /// ClientboundRecipeBookAddPacket.Entry for each display of a recipe:
     /// highlighted, and with a notification unless the recipe turns it off.
     fn book_entries(&self, id: &str, sync: &SyncData, flags: i8) -> Vec<Vec<u8>> {
-        let Some(r) = self.recipes.get(id) else {
+        let ids = self.displays.display_ids(id);
+        let Some(r) = self
+            .recipes
+            .get(id)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
             return Vec::new();
         };
-        let ids = self.displays.display_ids(id);
+        let r = &r;
+        if r["type"].as_str() == Some("minecraft:crafting_transmute") {
+            return self
+                .transmute_entries(r, ids, sync, flags)
+                .unwrap_or_default();
+        }
         if ids.len() != 1 {
-            // Special recipes have no display; transmutations aren't unlocked on joining.
+            // Special recipes have no display.
             return Vec::new();
         }
         let kind = r["type"].as_str().unwrap_or("");
-        let item = |n: &str| sync.id("minecraft:item", n).unwrap_or(0);
+        let item = |n: &str| sync.id("minecraft:item", n);
         let slot = |n: &str| sync.id("minecraft:slot_display", n).unwrap_or(0);
         let mut w = Writer::new();
         w.varint(ids.start);
@@ -377,19 +514,33 @@ impl ServerAdvancements {
                 }
             }
         };
-        // The result as its ItemStackSlotDisplay, the station as its item.
+        // The result as its ItemStackSlotDisplay, its components with it
+        // (suspicious stew's effects), the station as its item. The entry
+        // goes to every client: no component a client must have agreed to.
+        let synced = |registry: &str, name: &str| {
+            if registry == "minecraft:data_component_type" {
+                return sync.builtin.get(registry)?.id(name);
+            }
+            sync.id(registry, name)
+        };
+        let item_id = |name: &str| item(name).unwrap_or(0);
         let result = |w: &mut Writer| {
+            let stack = horizon_client::crafting::Template::parse(&r["result"])
+                .map(|t| t.create())
+                .unwrap_or_else(|| {
+                    let id = horizon_world::loot::recipe_result_id(&r["result"]);
+                    let count = r["result"]["count"].as_u64().unwrap_or(1) as u32;
+                    crate::items::ItemStack::new(id.as_deref().unwrap_or("minecraft:air"), count)
+                });
             w.varint(slot("minecraft:item_stack"));
-            w.varint(item(
-                horizon_world::loot::recipe_result_id(&r["result"]).unwrap_or("minecraft:air"),
-            ));
-            w.varint(r["result"]["count"].as_i64().unwrap_or(1) as i32);
-            w.varint(0);
-            w.varint(0);
+            horizon_protocol::item::Template::write(
+                &super::guest::network_stack(&item_id, &synced, &stack),
+                w,
+            );
         };
         let station = |w: &mut Writer, name: &str| {
             w.varint(slot("minecraft:item"));
-            w.varint(item(name));
+            w.varint(item(name).unwrap_or(0));
         };
         // The display, then the ingredients the craftable filter checks and
         // the category of the tab that lists it.
@@ -448,9 +599,87 @@ impl ServerAdvancements {
                 w.f32(r["experience"].as_f64().unwrap_or(0.0) as f32);
                 (cooking_category(kind, r), vec![&r["ingredient"]])
             }
+            // DyeRecipe.display: the target, then the dyes kept to those with
+            // the DYE component, shown as the demo of dyeing that target.
+            // Its placement is the target and the dye.
+            "minecraft:crafting_dye" => {
+                let Some(dye_component) = sync.id("minecraft:data_component_type", "minecraft:dye")
+                else {
+                    return Vec::new();
+                };
+                let (target, dye) = (&r["target"], &r["dye"]);
+                w.varint(
+                    sync.id("minecraft:recipe_display", "minecraft:crafting_shapeless")
+                        .unwrap_or(0),
+                );
+                w.varint(2);
+                w.varint(slot("minecraft:tag"));
+                holder_set(&mut w, target, &item);
+                w.varint(slot("minecraft:only_with_component"));
+                w.varint(slot("minecraft:tag"));
+                holder_set(&mut w, dye, &item);
+                w.varint(dye_component);
+                w.varint(slot("minecraft:dyed"));
+                w.varint(slot("minecraft:only_with_component"));
+                w.varint(slot("minecraft:tag"));
+                holder_set(&mut w, dye, &item);
+                w.varint(dye_component);
+                w.varint(slot("minecraft:tag"));
+                holder_set(&mut w, target, &item);
+                station(&mut w, "minecraft:crafting_table");
+                (
+                    crafting_category(r["category"].as_str().unwrap_or("")).name(),
+                    vec![target, dye],
+                )
+            }
+            // ImbueRecipe.display: four materials, the source kept to any
+            // potion, four materials again, and the potion-wrapped result.
+            // Its placement names the source in the middle cell.
+            "minecraft:crafting_imbue" => {
+                let (source, material) = (&r["source"], &r["material"]);
+                w.varint(
+                    sync.id("minecraft:recipe_display", "minecraft:crafting_shaped")
+                        .unwrap_or(0),
+                );
+                w.varint(3);
+                w.varint(3);
+                w.varint(9);
+                for cell in 0..9 {
+                    if cell == 4 {
+                        w.varint(slot("minecraft:with_any_potion"));
+                    }
+                    w.varint(slot("minecraft:tag"));
+                    holder_set(&mut w, if cell == 4 { source } else { material }, &item);
+                }
+                w.varint(slot("minecraft:with_any_potion"));
+                result(&mut w);
+                station(&mut w, "minecraft:crafting_table");
+                (
+                    crafting_category(r["category"].as_str().unwrap_or("")).name(),
+                    vec![
+                        material, material, material, material, source, material, material,
+                        material, material,
+                    ],
+                )
+            }
             _ => return Vec::new(),
         };
-        // The group, the recipe book category and the placement's ingredients.
+        self.entry_tail(&mut w, r, sync, category, &placed, flags);
+        vec![w.data]
+    }
+
+    /// An entry's end: the group, the recipe book category, the placement's
+    /// ingredients and the flags.
+    fn entry_tail(
+        &self,
+        w: &mut Writer,
+        r: &Value,
+        sync: &SyncData,
+        category: &str,
+        placed: &[&Value],
+        flags: i8,
+    ) {
+        let item = |n: &str| sync.id("minecraft:item", n);
         match r["group"].as_str().and_then(|g| self.groups.get(g)) {
             Some(g) => w.varint(g + 1),
             None => w.varint(0),
@@ -463,12 +692,177 @@ impl ServerAdvancements {
         w.bool(true);
         w.varint(placed.len() as i32);
         for v in placed {
-            holder_set(&mut w, v, &item);
+            holder_set(w, v, &item);
         }
         // The notification only where the recipe shows one.
         let notify = r["show_notification"].as_bool().unwrap_or(true);
         w.i8(if notify { flags } else { flags & !1 });
-        vec![w.data]
+    }
+
+    /// `TransmuteRecipe.display`: one `ShapelessCraftingRecipeDisplay` per
+    /// material count from the recipe's minimum to its maximum, the input
+    /// then that many materials, its `resultDisplay`, the crafting table; the
+    /// placement (`placementInfo`) is the input and the most materials. All
+    /// or nothing: a form this cannot write, or a count that is not the
+    /// recipe's display ids, gives no entry at all.
+    fn transmute_entries(
+        &self,
+        r: &Value,
+        ids: std::ops::Range<i32>,
+        sync: &SyncData,
+        flags: i8,
+    ) -> Option<Vec<Vec<u8>>> {
+        let (min, max) = crate::crafting::transmute_material_bounds(r.get("material_count"));
+        if (max + 1).checked_sub(min)? != ids.len() {
+            return None;
+        }
+        let item = |n: &str| sync.id("minecraft:item", n);
+        let slot = |n: &str| sync.id("minecraft:slot_display", n);
+        let (input, material) = (&r["input"], &r["material"]);
+        let holder = |v: &Value| {
+            v.is_string()
+                || v.as_array().is_some_and(|items| {
+                    !items.is_empty()
+                        && items.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|id| item(&parse_or_keep(id)).is_some())
+                        })
+                })
+        };
+        if !holder(input) || !holder(material) {
+            return None;
+        }
+        // TransmuteResult: an item (or none: the input's own items), a count
+        // (1) and components, carried by the result display as its stack's
+        // patch (`TransmuteResult.resultDisplay` builds an
+        // `ItemStackSlotDisplay` from the template, components included).
+        let result = &r["result"];
+        let template = crate::crafting::Template::parse(result);
+        let template_stack = template.as_ref().map(|t| t.create());
+        if template_stack.is_none()
+            && result
+                .get("components")
+                .is_some_and(|c| !c.as_object().is_some_and(|o| o.is_empty()))
+        {
+            return None;
+        }
+        let base = result["count"].as_i64().unwrap_or(1) as i32;
+        let add = r["add_material_count_to_result"].as_bool().unwrap_or(false);
+        let result_items: Vec<i32> = match horizon_world::loot::recipe_result_id(result) {
+            Some(id) => vec![item(&id)?],
+            // TransmuteRecipe.resultDisplay: one result per input item, in holder-set order.
+            None => match input {
+                Value::String(tag) if tag.starts_with('#') => {
+                    let name = &tag[1..];
+                    sync.tags
+                        .registries
+                        .iter()
+                        .find(|t| t.registry == "minecraft:item")?
+                        .tags
+                        .iter()
+                        .find(|t| t.name == name)?
+                        .ids
+                        .clone()
+                }
+                Value::String(one) => vec![item(&parse_or_keep(one))?],
+                Value::Array(items) => items
+                    .iter()
+                    .map(|v| item(&parse_or_keep(v.as_str()?)))
+                    .collect::<Option<_>>()?,
+                _ => return None,
+            },
+        };
+        let (shapeless, tag, empty_stack) = (
+            sync.id("minecraft:recipe_display", "minecraft:crafting_shapeless")?,
+            slot("minecraft:tag")?,
+            slot("minecraft:item_stack")?,
+        );
+        let (composite, item_slot) = (slot("minecraft:composite")?, slot("minecraft:item")?);
+        let table = item("minecraft:crafting_table")?;
+        let category = crafting_category(r["category"].as_str().unwrap_or("")).name();
+        let placed: Vec<&Value> = std::iter::once(input)
+            .chain(std::iter::repeat_n(material, max))
+            .collect();
+        let mut entries = Vec::with_capacity(ids.len());
+        for (n, id) in (min..=max).zip(ids) {
+            let mut w = Writer::new();
+            w.varint(id);
+            w.varint(shapeless);
+            w.varint(n as i32 + 1);
+            for v in std::iter::once(input).chain(std::iter::repeat_n(material, n)) {
+                w.varint(tag);
+                holder_set(&mut w, v, &item);
+            }
+            // computeResultSize: the materials added to the count, or not.
+            let count = if add { n as i32 + base } else { base };
+            let stack = |w: &mut Writer, id: i32| {
+                w.varint(empty_stack);
+                match &template_stack {
+                    // The template's components ride in the patch, as an
+                    // advancement icon's do (`write_advancement`).
+                    Some(base) => {
+                        let mut net = super::guest::network_stack(
+                            &|name: &str| sync.id("minecraft:item", name).unwrap_or(0),
+                            &|registry: &str, name: &str| sync.id(registry, name),
+                            base,
+                        );
+                        // An explicitly assigned damage of 0 rides in the
+                        // template's patch (`Template.components`, before
+                        // decoding defaults); the synced stack drops a 0
+                        // damage field, so put the override back.
+                        let zero_damage = template
+                            .as_ref()
+                            .and_then(|t| t.components.as_ref())
+                            .is_some_and(|c| {
+                                matches!(
+                                    c.get("minecraft:damage"),
+                                    Some(
+                                        horizon_core::nbt::Tag::Int(0)
+                                            | horizon_core::nbt::Tag::Long(0)
+                                            | horizon_core::nbt::Tag::Byte(0)
+                                            | horizon_core::nbt::Tag::Short(0)
+                                    )
+                                )
+                            });
+                        if zero_damage
+                            && !net
+                                .added
+                                .iter()
+                                .any(|(k, _)| *k == horizon_protocol::item::component::DAMAGE)
+                        {
+                            net.added.push((
+                                horizon_protocol::item::component::DAMAGE,
+                                horizon_protocol::item::Component::Int(0),
+                            ));
+                        }
+                        net.item = id;
+                        net.count = count;
+                        horizon_protocol::item::Template::write(&net, w);
+                    }
+                    None => {
+                        w.varint(id);
+                        w.varint(count);
+                        w.varint(0);
+                        w.varint(0);
+                    }
+                }
+            };
+            match result["id"].as_str() {
+                Some(_) => stack(&mut w, result_items[0]),
+                None => {
+                    w.varint(composite);
+                    w.varint(result_items.len() as i32);
+                    for &id in &result_items {
+                        stack(&mut w, id);
+                    }
+                }
+            }
+            w.varint(item_slot);
+            w.varint(table);
+            self.entry_tail(&mut w, r, sync, category, &placed, flags);
+            entries.push(w.data);
+        }
+        Some(entries)
     }
 }
 
@@ -540,20 +934,29 @@ fn shrink(rows: &[Value]) -> Vec<Vec<char>> {
 }
 
 /// ByteBufCodecs.holderSet for an ingredient: a tag by name, or the items.
-fn holder_set(w: &mut Writer, v: &Value, item: &dyn Fn(&str) -> i32) {
+/// An item the registries do not know is left out, not sent as id 0.
+/// `Item.CODEC` reads an id before that lookup; a tag's name stays as written.
+fn holder_set(w: &mut Writer, v: &Value, item: &dyn Fn(&str) -> Option<i32>) {
     match v {
         Value::String(s) if s.starts_with('#') => {
             w.varint(0);
             w.string(&s[1..]);
         }
-        Value::String(s) => {
-            w.varint(2);
-            w.varint(item(s));
-        }
+        Value::String(s) => match item(&parse_or_keep(s)) {
+            Some(id) => {
+                w.varint(2);
+                w.varint(id);
+            }
+            None => w.varint(1),
+        },
         Value::Array(a) => {
-            w.varint(a.len() as i32 + 1);
-            for s in a {
-                w.varint(item(s.as_str().unwrap_or("")));
+            let ids: Vec<i32> = a
+                .iter()
+                .filter_map(|s| item(&parse_or_keep(s.as_str()?)))
+                .collect();
+            w.varint(ids.len() as i32 + 1);
+            for id in ids {
+                w.varint(id);
             }
         }
         _ => w.varint(1),
@@ -561,182 +964,4 @@ fn holder_set(w: &mut Writer, v: &Value, item: &dyn Fn(&str) -> i32) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_protocol::{
-        buf::Reader,
-        item::Stack,
-        packets::recipes::{HolderSet, RecipeBookEntry, RecipeDisplay, SlotDisplay},
-    };
-    use std::path::PathBuf;
-
-    /// The registries `book_entries` looks up, in the game's order
-    /// (`RecipeBookCategories` and the two display registries).
-    const REGISTRIES: &str = r#"{
-      "minecraft:item": {"entries": {
-        "minecraft:raw_copper": {"protocol_id": 0},
-        "minecraft:copper_ingot": {"protocol_id": 1},
-        "minecraft:redstone_ore": {"protocol_id": 2},
-        "minecraft:redstone": {"protocol_id": 3},
-        "minecraft:furnace": {"protocol_id": 4},
-        "minecraft:blast_furnace": {"protocol_id": 5}
-      }},
-      "minecraft:slot_display": {"entries": {
-        "minecraft:empty": {"protocol_id": 0},
-        "minecraft:any_fuel": {"protocol_id": 1},
-        "minecraft:with_any_potion": {"protocol_id": 2},
-        "minecraft:only_with_component": {"protocol_id": 3},
-        "minecraft:item": {"protocol_id": 4},
-        "minecraft:item_stack": {"protocol_id": 5},
-        "minecraft:tag": {"protocol_id": 6},
-        "minecraft:dyed": {"protocol_id": 7},
-        "minecraft:smithing_trim": {"protocol_id": 8},
-        "minecraft:with_remainder": {"protocol_id": 9},
-        "minecraft:composite": {"protocol_id": 10}
-      }},
-      "minecraft:recipe_display": {"entries": {
-        "minecraft:crafting_shapeless": {"protocol_id": 0},
-        "minecraft:crafting_shaped": {"protocol_id": 1},
-        "minecraft:furnace": {"protocol_id": 2},
-        "minecraft:stonecutter": {"protocol_id": 3},
-        "minecraft:smithing": {"protocol_id": 4}
-      }},
-      "minecraft:recipe_book_category": {"entries": {
-        "minecraft:crafting_building_blocks": {"protocol_id": 0},
-        "minecraft:crafting_redstone": {"protocol_id": 1},
-        "minecraft:crafting_equipment": {"protocol_id": 2},
-        "minecraft:crafting_misc": {"protocol_id": 3},
-        "minecraft:furnace_food": {"protocol_id": 4},
-        "minecraft:furnace_blocks": {"protocol_id": 5},
-        "minecraft:furnace_misc": {"protocol_id": 6},
-        "minecraft:blast_furnace_blocks": {"protocol_id": 7},
-        "minecraft:blast_furnace_misc": {"protocol_id": 8},
-        "minecraft:smoker_food": {"protocol_id": 9},
-        "minecraft:stonecutter": {"protocol_id": 10},
-        "minecraft:smithing": {"protocol_id": 11},
-        "minecraft:campfire": {"protocol_id": 12}
-      }}
-    }"#;
-
-    /// A resources dir with those registries and the given recipe files.
-    fn resources(name: &str, recipes: &[(&str, &str)]) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("horizon-recipe-book-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("data/minecraft/recipe");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(root.join("registries.json"), REGISTRIES).unwrap();
-        for (id, json) in recipes {
-            std::fs::write(dir.join(format!("{id}.json")), json).unwrap();
-        }
-        root
-    }
-
-    /// The server's sync over `root`, and the one entry of `id` read back as
-    /// the client's `RecipeBookEntry::read` reads it.
-    fn entry(root: &std::path::Path, id: &str) -> (SyncData, RecipeBookEntry) {
-        let sync = SyncData::load(root, &horizon_world::loot::PackOverlay::NONE).unwrap();
-        let entries = sync
-            .advancements
-            .book_entries(id, &sync, NOTIFY_AND_HIGHLIGHT);
-        assert_eq!(entries.len(), 1, "{id} has one display");
-        let mut r = Reader::new(&entries[0]);
-        let entry = RecipeBookEntry::read(&mut r).unwrap();
-        assert_eq!(r.remaining(), 0, "the entry ends with its flags");
-        (sync, entry)
-    }
-
-    #[test]
-    fn smelting_reaches_the_furnace_book() {
-        let root = resources(
-            "smelting",
-            &[(
-                "copper_ingot_from_smelting_raw_copper",
-                r#"{"type":"minecraft:smelting","cookingtime":200,"experience":0.7,
-                    "group":"copper_ingot","ingredient":"minecraft:raw_copper",
-                    "result":{"id":"minecraft:copper_ingot"}}"#,
-            )],
-        );
-        let (sync, e) = entry(&root, "minecraft:copper_ingot_from_smelting_raw_copper");
-        let item = |n: &str| sync.id("minecraft:item", n).unwrap();
-        // The fixture's only recipe: display ids are numbered over the sorted ids.
-        assert_eq!(e.id, 0);
-        assert_eq!(
-            e.category,
-            sync.id("minecraft:recipe_book_category", "minecraft:furnace_misc")
-                .unwrap()
-        );
-        assert_eq!(e.group, 1, "copper_ingot is the first group");
-        assert_eq!(e.flags, NOTIFY_AND_HIGHLIGHT);
-        assert_eq!(
-            e.requirements,
-            Some(vec![HolderSet::Items(vec![item("minecraft:raw_copper")])])
-        );
-        let RecipeDisplay::Furnace {
-            ingredient,
-            fuel,
-            result,
-            station,
-            duration,
-            experience,
-        } = e.display
-        else {
-            panic!("a smelting recipe shows a furnace display");
-        };
-        assert_eq!(
-            ingredient,
-            SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:raw_copper")]))
-        );
-        assert_eq!(fuel, SlotDisplay::AnyFuel);
-        assert_eq!(
-            result,
-            SlotDisplay::ItemStack(Stack::new(item("minecraft:copper_ingot"), 1))
-        );
-        assert_eq!(station, SlotDisplay::Item(item("minecraft:furnace")));
-        assert_eq!(duration, 200);
-        assert_eq!(experience, 0.7);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn blasting_reaches_the_blast_furnace_book() {
-        let root = resources(
-            "blasting",
-            &[(
-                "redstone_from_blasting_redstone_ore",
-                r#"{"type":"minecraft:blasting","category":"blocks","cookingtime":200,
-                    "experience":0.7,"group":"redstone",
-                    "ingredient":"minecraft:redstone_ore","result":{"id":"minecraft:redstone"}}"#,
-            )],
-        );
-        let (sync, e) = entry(&root, "minecraft:redstone_from_blasting_redstone_ore");
-        let item = |n: &str| sync.id("minecraft:item", n).unwrap();
-        assert_eq!(e.id, 0);
-        assert_eq!(
-            e.category,
-            sync.id(
-                "minecraft:recipe_book_category",
-                "minecraft:blast_furnace_blocks"
-            )
-            .unwrap()
-        );
-        let RecipeDisplay::Furnace {
-            ingredient,
-            station,
-            duration,
-            experience,
-            ..
-        } = e.display
-        else {
-            panic!("a blasting recipe shows a furnace display");
-        };
-        assert_eq!(
-            ingredient,
-            SlotDisplay::Tag(HolderSet::Items(vec![item("minecraft:redstone_ore")]))
-        );
-        assert_eq!(station, SlotDisplay::Item(item("minecraft:blast_furnace")));
-        assert_eq!(duration, 200);
-        assert_eq!(experience, 0.7);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+mod tests;

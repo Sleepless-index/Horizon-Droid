@@ -4,16 +4,23 @@ struct Stars {
     clip_from_sky: mat4x4<f32>,
     // starBrightness in every channel (RenderSystem.setShaderColor).
     color: vec4<f32>,
+    hdr_settings: vec4<f32>,
+    hdr_light: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> stars: Stars;
 
-override LATE_SKY: bool = false;
 @vertex fn vs_stars(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-    var clip = stars.clip_from_sky * vec4(position, 1.0);
-    if LATE_SKY { clip.z = 0.0; }
-    return clip;
+    return stars.clip_from_sky * vec4(position, 1.0);
 }
 
+// The colour premultiplied, as the celestial blend (src alpha, one) would: the pipeline adds it.
+// Stars are points of light: in Horizon's lifted world they shine at the bright tier's mark,
+// fully lifted wherever they show at all.
 @fragment fn fs_stars() -> @location(0) vec4<f32> {
-    return stars.color;
+    let b = stars.color.a;
+    if HDR_WRITE_LIGHT && stars.hdr_light.w != 0.0 {
+        return vec4(hdr_written(stars.color.rgb * b, hdr_mark(3u, 1.0), stars.hdr_settings), b);
+    }
+    if HDR_WRITE_LIGHT { return vec4(frame_stored(stars.color).rgb * b, b); }
+    return vec4(stars.color.rgb * b, 1.0);
 }

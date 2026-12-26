@@ -6,19 +6,18 @@
 A real Horizon client (horizon-ctl, offscreen) with LOD Distance 32 joins a dedicated server:
 - `horizon-lod-distance=16`: the server samples the client's far terrain (`status`'s lod.source is "server"), no
   farther than 16 chunks (effective_distance 16), and far tiles are drawn (active_tiles > 0);
-- no `horizon-lod-distance` (off by default): the server offers none and the client has no far terrain (source
-  "none").
+- no `horizon-lod-distance` (off by default): the server offers none, so the client draws only the chunks it was
+  sent (source "server-terrain", `server_terrain.rs`), nothing the server sampled.
 
 Each server and game runs in fresh folders with fresh HORIZON_HOME and XDG folders (lab.game_env), on a free
 port. Build first:
-    cargo build --profile fast -p horizon-client --bin horizon-client --bin horizon-ctl
+    cargo build --profile fast -p horizon-game -p horizon-client-lib --bin horizon-client -p horizon-ctl --bin horizon-ctl
 """
 import argparse
 import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -94,9 +93,9 @@ def check(bins, scratch, out):
     finally:
         s.stop()
     print(f'off: {lod}')
-    if lod['source'] != 'none' or lod['active_tiles'] != 0:
-        raise Failed(f'off: the client has far terrain from a server that offers none: {lod}')
-    print('off: no far terrain')
+    if lod['source'] != 'server-terrain':
+        raise Failed(f'off: expected only the chunks the server sent (server-terrain): {lod}')
+    print('off: only the chunks the server sent')
 
 
 def main():
@@ -108,7 +107,7 @@ def main():
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     os.environ.update(lab.game_env())
-    with tempfile.TemporaryDirectory(prefix='server-lod-e2e-') as scratch:
+    with lab.temp_folder('server-lod-e2e-') as scratch:
         try:
             check(bins, Path(scratch), out)
         except (Failed, RuntimeError, AssertionError) as e:

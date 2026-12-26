@@ -5,14 +5,15 @@
 pub use horizon_optifine::cit::{Hand, Kind, Rule};
 
 use crate::cit_glint::{Global, StackGlint};
+use crate::resource_source::ResourceSource;
 use horizon_client_core::component::name_text;
 use horizon_client_core::scoreboard::comp_text;
+use horizon_core::nbt::{JavaString, Tag, parse_snbt};
 use horizon_items::item_data::{canon_tag, encode_components};
 use horizon_items::items::ItemStack;
 use horizon_optifine::cit::{ComponentTest, Source, ValueTest};
-use horizon_optifine::source::ResourceSource;
+use horizon_optifine::random::NbtTest;
 use horizon_optifine::{Properties, properties_files_in};
-use horizon_world::nbt::{JavaString, Tag, parse_snbt};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -21,11 +22,7 @@ use std::sync::{Arc, Mutex};
 /// Every rule under the root's `optifine/cit/`, `mcpatcher/cit/` and CIT Resewn's
 /// `citresewn/cit/` folders, the one chosen first when several match first (`Rule::priority`).
 /// The pack's global `cit.properties` is not a rule.
-pub fn load_rules(root: &std::path::Path) -> Vec<Rule> {
-    load_rules_from(&ResourceSource::directory(root.to_path_buf()))
-}
-
-pub fn load_rules_from(root: &ResourceSource) -> Vec<Rule> {
+pub fn load_rules(root: &ResourceSource) -> Vec<Rule> {
     let tops = ["optifine", "mcpatcher", "citresewn"];
     let mut rules: Vec<Rule> = properties_files_in(root, &tops, "cit")
         .into_iter()
@@ -81,11 +78,10 @@ const CACHE_LIMIT: usize = 4096;
 
 impl CitRules {
     /// The enabled packs' rules under the overlay resource root.
-    pub fn load(root: &std::path::Path) -> Self {
-        let source = ResourceSource::directory(root.to_path_buf());
+    pub fn load(root: &ResourceSource) -> Self {
         Self {
-            global: crate::cit_glint::load_global(&source),
-            ..Self::new(load_rules_from(&source))
+            global: crate::cit_glint::load_global(root),
+            ..Self::new(load_rules(root))
         }
     }
 
@@ -144,10 +140,7 @@ impl CitRules {
         max_damage: u32,
     ) -> Option<usize> {
         let candidates = self.by_item[kind as usize].get(&*stack.item)?;
-        let comps = self
-            .reads_components(candidates)
-            .then(|| encode_components(stack))
-            .flatten();
+        let comps = encode_components(stack);
         let key = cache_key((0, kind, hand), stack, max_damage, comps.as_ref());
         if let Some(hit) = lock(&self.selected).get(&key) {
             return hit.map(|i| i as usize);
@@ -169,9 +162,7 @@ impl CitRules {
         if named.is_empty() && self.any_item.is_empty() {
             return Vec::new();
         }
-        let comps = (self.reads_components(named) || self.reads_components(&self.any_item))
-            .then(|| encode_components(stack))
-            .flatten();
+        let comps = encode_components(stack);
         let key = cache_key(
             (1, Kind::Enchantment, hand),
             stack,
@@ -206,12 +197,7 @@ impl CitRules {
         if !foil || (no_rules && self.global.use_glint) {
             return None;
         }
-        let named = self.by_item[Kind::Enchantment as usize]
-            .get(&*stack.item)
-            .map_or(&[][..], Vec::as_slice);
-        let comps = (self.reads_components(named) || self.reads_components(&self.any_item))
-            .then(|| encode_components(stack))
-            .flatten();
+        let comps = encode_components(stack);
         let key = cache_key(
             (2, Kind::Enchantment, hand),
             stack,
@@ -230,12 +216,6 @@ impl CitRules {
         ));
         remember(&self.glints, key, glint.clone());
         Some(glint)
-    }
-
-    fn reads_components(&self, candidates: &[u32]) -> bool {
-        candidates
-            .iter()
-            .any(|&i| !self.rules[i as usize].components.is_empty())
     }
 
     /// Whether rule `i` matches the stack drawn in `hand`.
@@ -303,14 +283,29 @@ fn cache_key(query: (u8, Kind, Hand), stack: &ItemStack, max: u32, comps: Option
     let mut h = DefaultHasher::new();
     (query.0, query.1 as u8, query.2 as u8, &*stack.item).hash(&mut h);
     (stack.count, stack.damage, max, comps).hash(&mut h);
-    for (id, level) in stack.crafting_enchantments() {
-        (id, level).hash(&mut h);
-    }
     h.finish()
 }
 
 fn prepare(test: &ComponentTest) -> Prepared {
-    let ValueTest::Literal(lit) = &test.value else {
+    prepare_value(&test.value)
+}
+
+/// Whether an OptiFine random entity rule's `nbt.<n>.<path>` test passes on `entity`, the
+/// entity's saved NBT, before the test's `!`. Its values read as Custom Item Textures' do;
+/// `CustomName` is a text component.
+pub fn entity_nbt_test(test: &NbtTest, entity: &Tag) -> bool {
+    if let ValueTest::Exists(want) = test.value {
+        return walk(entity, &test.path, 0, &mut |_, _| true) == want;
+    }
+    let lit = prepare_value(&test.value);
+    let is_text = test.path.first().is_some_and(|p| p == "CustomName");
+    walk(entity, &test.path, 0, &mut |tag, depth| {
+        value_test(&test.value, &lit, tag, is_text && depth == 1)
+    })
+}
+
+fn prepare_value(value: &ValueTest) -> Prepared {
+    let ValueTest::Literal(lit) = value else {
         return Prepared::default();
     };
     let text = lit.text.trim();
@@ -749,7 +744,12 @@ mod tests {
 
     /// `CitRules::glint` in the main hand, with the stack's own `has_foil` as callers pass it.
     fn glint(cit: &CitRules, stack: &ItemStack, item_glint: bool) -> Option<Arc<StackGlint>> {
-        cit.glint(stack, Hand::Main, 0, stack.has_foil(item_glint))
+        cit.glint(
+            stack,
+            Hand::Main,
+            0,
+            stack.has_foil(item_glint.then_some(true)),
+        )
     }
 
     /// `stack` with its `enchantment_glint_override` set to `on`.

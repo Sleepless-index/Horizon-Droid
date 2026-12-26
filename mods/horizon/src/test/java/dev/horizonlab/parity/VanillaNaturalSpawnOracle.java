@@ -34,7 +34,6 @@ import net.minecraft.world.entity.*;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
@@ -138,7 +137,7 @@ public final class VanillaNaturalSpawnOracle {
     }
 
     static final class Lvl extends ServerLevel {
-        Lvl() { super(null, null, null, null, null, null, false, 0L, List.of(), false); }
+        Lvl() { super(null, null, null, null, null, null, List.of(), false); }
         RegistryAccess registries;
         net.minecraft.server.MinecraftServer fake;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
@@ -158,7 +157,6 @@ public final class VanillaNaturalSpawnOracle {
         List<Entity> entities = new ArrayList<>();
         List<ServerPlayer> playerList = new ArrayList<>();
         net.minecraft.world.attribute.EnvironmentAttributeSystem attributes;
-        BiomeManager biomeManager;
         WorldBorder border = new WorldBorder();
         GameRules rules;
         ServerChunkCache chunkSource;
@@ -221,7 +219,8 @@ public final class VanillaNaturalSpawnOracle {
             return biome;
         }
         @Override public Holder<Biome> getBiome(BlockPos pos) { return biomeAt(pos.getX(), pos.getY(), pos.getZ()); }
-        @Override public BiomeManager getBiomeManager() { return biomeManager; }
+        @Override public Holder<Biome> getBiome(int x, int y, int z) { return biomeAt(x, y, z); }
+        @Override public Holder<Biome> getUncachedBiome(int x, int y, int z) { return biomeAt(x, y, z); }
         @Override public net.minecraft.world.attribute.EnvironmentAttributeSystem environmentAttributes() { return attributes; }
         @Override public WorldBorder getWorldBorder() { return border; }
         @Override public GameRules getGameRules() { return rules; }
@@ -270,7 +269,7 @@ public final class VanillaNaturalSpawnOracle {
         @Override public ServerChunkCache getChunkSource() { return chunkSource; }
         @Override public StructureManager structureManager() { return structures; }
         @Override public LevelData.RespawnData getRespawnData() { return respawn; }
-        @Override public boolean canSpawnEntitiesInChunk(ChunkPos pos) { return !unloaded.contains(pos.pack()); }
+        @Override public boolean canSpawnEntitiesInChunk(ChunkPos pos) { return !unloaded.contains(pos.pack()) && border.isWithinBounds(pos); }
         @Override public DifficultyInstance getCurrentDifficultyAt(BlockPos pos) { return new DifficultyInstance(difficulty, 0L, 0L, 0.0F); }
         @Override public BlockGetter getChunkForCollisions(int chunkX, int chunkZ) { return this; }
         @Override public boolean containsAnyLiquid(AABB box) {
@@ -349,7 +348,8 @@ public final class VanillaNaturalSpawnOracle {
         @Override public ChunkPos getPos() { return at; }
         @Override public BlockState getBlockState(BlockPos pos) { return level.getBlockState(pos); }
         @Override public FluidState getFluidState(BlockPos pos) { return level.getFluidState(pos); }
-        @Override public int getHeight(Heightmap.Types type, int x, int z) { return level.getHeight(type, x, z); }
+        /** ChunkAccess.getHeight is the heightmap's firstAvailable minus one; the level's own getHeight is firstAvailable. */
+        @Override public int getHeight(Heightmap.Types type, int x, int z) { return level.getHeight(type, x, z) - 1; }
     }
 
     static final class Source extends ServerChunkCache {
@@ -398,7 +398,7 @@ public final class VanillaNaturalSpawnOracle {
         @Override public void fillStartsForStructure(Structure structure, LongSet references, Consumer<StructureStart> consumer) {
             for (long i : references) {
                 StructureStart start = level.starts.get((int) i).start();
-                if (start.isValid()) consumer.accept(start);
+                if (start.canBeReferenced()) consumer.accept(start);
             }
         }
         @Override public List<StructureStart> startsForStructure(int sectionX, int sectionZ, Structure structure) {
@@ -641,10 +641,6 @@ public final class VanillaNaturalSpawnOracle {
         level.neutral = new Neutral();
         level.spawnerNeutral = new SpawnerNeutral();
         level.rules = new GameRules(net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags());
-        level.biomeManager = new BiomeManager((x, y, z) -> level.biome, 0L) {
-            @Override public Holder<Biome> getBiome(BlockPos pos) { return level.biomeAt(pos.getX(), pos.getY(), pos.getZ()); }
-            @Override public Holder<Biome> getBiome(int x, int y, int z) { return level.biomeAt(x, y, z); }
-        };
         Source source = (Source) alloc(Source.class);
         source.generator = (ChunkGenerator) alloc(FlatLevelSource.class);
         level.chunkSource = source;
@@ -683,6 +679,9 @@ public final class VanillaNaturalSpawnOracle {
                 try {
                     level.dimensionKey = ResourceKey.create(Registries.DIMENSION, Identifier.parse(c.getOrDefault("dim", "minecraft:overworld")));
                     level.dimensionType = dimensions.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, level.dimensionKey.identifier())).value();
+                    level.border = new WorldBorder();
+                    level.border.setCenter(Double.parseDouble(c.getOrDefault("borderx", "0")), Double.parseDouble(c.getOrDefault("borderz", "0")));
+                    level.border.setSize(Double.parseDouble(c.getOrDefault("bordersize", "59999968")));
                     level.blocks.clear();
                     for (int i = 0; c.containsKey("k" + i); i++) {
                         String[] p = c.get("k" + i).split("/", 2);
@@ -864,6 +863,8 @@ public final class VanillaNaturalSpawnOracle {
                             log.add("cats " + names);
                             // spawnForChunk, then spawnCategoryForChunk with its start logged.
                             for (MobCategory category : categories) {
+                                // ServerChunkCache.tickSpawningChunk gates the whole pass.
+                                if (mode.equals("tick_chunk") && !level.canSpawnEntitiesInChunk(chunk.at)) break;
                                 boolean ok = (boolean) local.invoke(state, category, chunk.at);
                                 log.add("local " + category.getSerializedName() + " " + ok);
                                 if (!ok) continue;

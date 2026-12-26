@@ -2,6 +2,7 @@
 //! handshake, status, offline login, configuration (registries and tags),
 //! then the play state (login, chunks with light, player list, entities,
 //! block changes). Needs the prepared resources; skipped without them.
+extern crate horizon_client_lib as horizon_client;
 use horizon_client::{
     chunk::{Chunk, MIN_Y},
     lan::{
@@ -9,12 +10,14 @@ use horizon_client::{
         chunks::ChunkEncoder,
         data::SyncData,
         entity::EntityState,
-        hub::{HostEvent, HostState, Hub, HubConfig, TickCtx},
+        guest::InboxItem,
+        hub::{HostEvent, Hub, HubConfig, TickCtx},
     },
     world::World,
 };
 use horizon_protocol::{
     PROTOCOL_VERSION,
+    adapter::ServerVersion,
     connection::Connection,
     crypto::offline_uuid,
     packets::{
@@ -62,6 +65,7 @@ fn flat_world() -> World {
 struct Bot {
     c: Connection,
     name: String,
+    tags: Vec<cfg::RegistryTags>,
 }
 impl Bot {
     fn recv_play(&mut self) -> Result<C, String> {
@@ -69,8 +73,7 @@ impl Bot {
         match C::decode(id, &payload) {
             Ok(p) => Ok(p),
             // The command tree has argument nodes the client side does not decode.
-            Err(e) if id == horizon_protocol::ids::play::clientbound::COMMANDS => {
-                let _ = e;
+            Err(_) if id == horizon_protocol::ids::play::clientbound::COMMANDS => {
                 Ok(C::Unknown(id, payload))
             }
             Err(e) => Err(format!("packet {id}: {e}")),
@@ -105,15 +108,23 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
         .encode(),
     )
     .map_err(e)?;
+    let mut threshold = None;
     loop {
         let (id, payload) = c.recv().map_err(e)?;
         match login::Clientbound::decode(id, &payload).map_err(e)? {
-            login::Clientbound::Compression(p) => c.set_compression(p.threshold),
+            login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
             login::Clientbound::LoginFinished(p) => {
                 assert_eq!(p.profile.name, name);
                 assert_eq!(p.profile.uuid, offline_uuid(name));
-                c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
-                    .map_err(e)?;
+                // LoginFinished's options turn compression on around the acknowledgement.
+                horizon_protocol::login_client::apply_connection_options(
+                    &mut c,
+                    p.options,
+                    threshold,
+                    None,
+                    &login::Serverbound::LoginAcknowledged(Empty).encode(),
+                )
+                .map_err(e)?;
                 break;
             }
             login::Clientbound::Disconnect(d) => return Err(d.reason_json),
@@ -122,7 +133,7 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
     }
     c.send(&cfg::Serverbound::ClientInformation(ClientInformation::new(4)).encode())
         .map_err(e)?;
-    let (mut registries, mut tags, mut features) = (0, 0, 0);
+    let (mut registries, mut tags, mut features) = (0, Vec::new(), 0);
     loop {
         let (id, payload) = c.recv().map_err(e)?;
         match cfg::Clientbound::decode(id, &payload).map_err(e)? {
@@ -143,7 +154,7 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
                 let has_data = r.entries.iter().any(|e| e.data.is_some());
                 assert_eq!(has_data, !known_pack, "{}", r.registry);
             }
-            cfg::Clientbound::UpdateTags(t) => tags += t.registries.len(),
+            cfg::Clientbound::UpdateTags(t) => tags.extend(t.registries),
             cfg::Clientbound::UpdateEnabledFeatures(_) => features += 1,
             cfg::Clientbound::FinishConfiguration(_) => {
                 c.send(&cfg::Serverbound::FinishConfiguration(Empty).encode())
@@ -154,11 +165,12 @@ fn connect(port: u16, name: &str, known_pack: bool) -> Result<Bot, String> {
         }
     }
     assert!(registries >= 28, "registries: {registries}");
-    assert!(tags >= 5, "tag registries: {tags}");
+    assert!(tags.len() >= 5, "tag registries: {}", tags.len());
     assert_eq!(features, 1);
     Ok(Bot {
         c,
         name: name.into(),
+        tags,
     })
 }
 
@@ -168,53 +180,35 @@ struct Server {
     world: World,
     next_entity: u32,
     placed: Vec<(u32, [i32; 3], u32, i32)>,
+    /// Every packet the hub handed to the game, in order.
+    packets: Vec<S>,
 }
 impl Server {
     fn tick(&mut self, entities: &[EntityState]) {
-        let host = HostState {
-            uuid: 42,
-            name: "Host".into(),
-            entity_id: 1,
-            position: [0.5, -59.0, 0.5],
-            yaw: 0.0,
-            pitch: 0.0,
-            head_yaw: 0.0,
-            on_ground: true,
-            game_mode: 1,
-            sneaking: false,
-            sprinting: false,
-            equipment: Default::default(),
-            health: 20.0,
-            shoulders: [None; 2],
-            attributes: Vec::new(),
-            bed: None,
-            living_flags: 0,
-            stuck: (0, 0),
-            body: Default::default(),
-        };
         let mut ctx = TickCtx {
+            sea_level: 63,
             world: &mut self.world,
-            host: Some(&host),
             entities,
             next_entity: &mut self.next_entity,
             spawn: [8.5, f64::from(MIN_Y + 5), 8.5],
+            spawn_angle: [0.0; 2],
+            spawn_dimension: "minecraft:overworld",
             difficulty: 2,
             difficulty_locked: false,
             clock_rate: 1.0,
             tick_rate: 20.0,
             tick_frozen: false,
-            tick_steps: (0, 0),
+            tick_steps: Default::default(),
             collision: None,
             border: &horizon_client::worldborder::WorldBorder::default(),
             streaming: None,
         };
-        // Match the game loop: drain guest actions before the ordinary hub tick.
-        let mut events = self.hub.drain_packets(&mut ctx);
-        events.extend(self.hub.tick(&mut ctx));
+        let events = self.hub.tick(&mut ctx);
         for event in events {
             match event {
                 HostEvent::Joined(conn) => self.hub.place_new_player(conn, &mut ctx),
                 HostEvent::Packet(conn, packet) => {
+                    self.packets.push((*packet).clone());
                     if let S::UseItemOn(p) = *packet {
                         let at = [p.pos[0], p.pos[1] + 1, p.pos[2]];
                         ctx.world
@@ -231,13 +225,31 @@ impl Server {
 }
 
 fn server(resources: &Path) -> Server {
-    server_with(resources, NetConfig::lan(0, "Test - World".into(), 8))
+    server_with(resources, NetConfig::loopback(0, "Test - World".into(), 8))
 }
 
 fn server_with(resources: &Path, net: NetConfig) -> Server {
-    let sync = Arc::new(
-        SyncData::load(resources, &horizon_world::loot::PackOverlay::NONE).expect("sync data"),
-    );
+    let defaults = horizon_world::item_defaults::read(resources).expect("item defaults");
+    server_sync(
+        Arc::new(
+            SyncData::load(
+                resources,
+                &horizon_world::loot::PackOverlay::NONE,
+                &defaults,
+                &horizon_client::crafting::ResolvedSources::load_or_empty(
+                    resources,
+                    &horizon_world::loot::PackOverlay::NONE,
+                    &server_load(),
+                ),
+            )
+            .expect("sync data"),
+        ),
+        net,
+    )
+}
+
+/// A server over already-built sync data (a test's packs layered in).
+fn server_sync(sync: Arc<SyncData>, net: NetConfig) -> Server {
     let lan = Lan::start_with(sync.clone(), net).unwrap();
     let biomes: Vec<String> = sync
         .dynamic
@@ -263,19 +275,23 @@ fn server_with(resources: &Path, net: NetConfig) -> Server {
             hardcore: false,
             view_distance: 3,
             simulation_distance: 3,
-            dedicated: false,
-            integrated: false,
+            integrated: true,
             dimension: "minecraft:overworld".into(),
             seed: 1234,
             max_players: 8,
             levels: Default::default(),
+            level_seeds: Default::default(),
         },
+        Arc::new(
+            server_load().loop_context(horizon_world::native_load_context::LoopSide::Server, []),
+        ),
     );
     Server {
         hub,
         world: flat_world(),
         next_entity: 100,
         placed: Vec::new(),
+        packets: Vec::new(),
     }
 }
 
@@ -292,6 +308,137 @@ fn run<T: Send + 'static>(
         assert!(start.elapsed() < Duration::from_secs(40), "timed out");
     }
     handle.join().unwrap().unwrap()
+}
+
+/// A world pack supplies a cost provider but no tags. After reload a second
+/// pack replaces its pool and extends an ingredient used by a nested tag.
+#[test]
+fn convention_tags_reach_providers_and_lan_guests_after_reload() {
+    use horizon_client::{
+        crafting::ResolvedSources,
+        datapack::{DataPack, DataStore},
+        items::{ItemStack, Items},
+        resource_source::ResourceSource,
+    };
+    use horizon_core::random::LegacyRandom;
+    use horizon_world::loot::PackOverlay;
+
+    let Some(root) = resources() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let pack = |name: &str, files: &[(&str, &str)]| {
+        let dir = scratch.path().join(name);
+        for (path, json) in files {
+            let path = dir.join("data").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, json).unwrap();
+        }
+        DataPack::from_source(name.into(), ResourceSource::directory(dir))
+    };
+    let provider = pack(
+        "provider",
+        &[(
+            "test/enchantment_provider/mining.json",
+            r##"{"type":"minecraft:by_cost","cost":30,"enchantments":"#c:increase_block_drops"}"##,
+        )],
+    );
+    let changes = pack(
+        "changes",
+        &[
+            (
+                "c/tags/enchantment/increase_block_drops.json",
+                r#"{"replace":true,"values":["minecraft:silk_touch"]}"#,
+            ),
+            (
+                "c/tags/item/ingots/gold.json",
+                r#"{"values":["minecraft:gold_nugget"]}"#,
+            ),
+        ],
+    );
+    let defaults = horizon_world::item_defaults::read(&root).unwrap();
+    let mut previous: Option<Arc<SyncData>> = None;
+    for (packs, enchantment) in [
+        (&[&provider][..], "minecraft:fortune"),
+        (&[&provider, &changes][..], "minecraft:silk_touch"),
+    ] {
+        let store = DataStore::load(packs);
+        let files = store.files.into_iter().collect::<Vec<_>>();
+        let overlay = PackOverlay::new(&files);
+        let items = Items::tags_only(&root, &overlay, &defaults).unwrap();
+        let picked = items.enchantments.enchant_from_provider(
+            &items,
+            "test:mining",
+            &mut LegacyRandom::new(42),
+            &ItemStack::new("minecraft:diamond_pickaxe", 1),
+            1.0,
+        );
+        assert_eq!(picked.len(), 1);
+        assert_eq!(&*picked[0].0, enchantment);
+
+        let sources = ResolvedSources::load_or_empty(&root, &overlay, &server_load());
+        let sync = match &previous {
+            None => SyncData::load(&root, &overlay, &defaults, &sources),
+            Some(old) => SyncData::reload(&root, &overlay, old, &defaults, &sources),
+        }
+        .unwrap();
+        let sync = Arc::new(sync);
+        let mut server = server_sync(sync.clone(), NetConfig::loopback(0, "Test".into(), 8));
+        let port = server.hub.lan.port;
+        let guest = run(&mut server, move || connect(port, "Miner", true));
+        let sent = |registry: &str, name: &str| {
+            &guest
+                .tags
+                .iter()
+                .find(|r| r.registry == registry)
+                .unwrap()
+                .tags
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .ids
+        };
+        assert_eq!(
+            sent("minecraft:enchantment", "c:increase_block_drops"),
+            &[sync.id("minecraft:enchantment", enchantment).unwrap()]
+        );
+        let mut gold = vec![sync.id("minecraft:item", "minecraft:gold_ingot").unwrap()];
+        if previous.is_some() {
+            gold.push(sync.id("minecraft:item", "minecraft:gold_nugget").unwrap());
+        }
+        assert_eq!(sent("minecraft:item", "c:ingots/gold"), &gold);
+        if previous.is_none() {
+            // Validate the lower layer against the real registries. Optional
+            // references must not conceal stale names on the pinned version.
+            for kind in ["item", "block", "fluid", "enchantment"] {
+                let registry = format!("minecraft:{kind}");
+                for (tag, entries) in horizon_core::convention_tags::defaults(kind) {
+                    let actual = sent(&registry, tag);
+                    for entry in entries {
+                        if let Some(child) = entry.strip_prefix('#') {
+                            assert!(!sent(&registry, child).is_empty(), "{registry} {child}");
+                        } else {
+                            let name = format!("minecraft:{entry}");
+                            let id = sync.id(&registry, &name).unwrap_or_else(|| {
+                                panic!("{registry} {tag}: unknown member {name}")
+                            });
+                            assert!(actual.contains(&id), "{registry} {tag}: missing {name}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            sent("minecraft:item", "c:ingots")
+                .contains(&sync.id("minecraft:item", "minecraft:gold_nugget").unwrap()),
+            previous.is_some()
+        );
+        assert_eq!(
+            items.item_in_tag("c:ingots", "minecraft:gold_nugget"),
+            previous.is_some()
+        );
+        previous = Some(sync);
+    }
 }
 
 /// An integrated server opened to LAN with a signed-in owner: a guest's
@@ -312,7 +459,7 @@ fn a_lan_guest_sees_the_signed_in_owners_skin() {
     let net = NetConfig {
         announce: false,
         owner_profile: Some(profile.clone()),
-        ..NetConfig::lan(0, "Test - World".into(), 8)
+        ..NetConfig::loopback(0, "Test - World".into(), 8)
     };
     let mut s = server_with(&resources, net);
     s.hub.singleplayer_owner = Some(offline_uuid("Owner"));
@@ -393,7 +540,11 @@ fn recipe_settings_packets_update_only_the_players_book_and_survive_save() {
                 &[book, u8::from(open), u8::from(filtering)],
             )
             .unwrap();
-            s.hub.guests[0].inbox.push_back((packet, 0));
+            s.hub
+                .guests
+                .inbox_mut(0)
+                .unwrap()
+                .push_back(InboxItem::Packet(packet, None));
             s.tick(&[]);
             let settings = &s.hub.guests[0].recipe_book;
             for i in 0..4 {
@@ -437,6 +588,161 @@ fn recipe_settings_packets_update_only_the_players_book_and_survive_save() {
     }
 }
 
+/// A server whose pack carries recipes with NeoForge's ingredient shapes:
+/// every guest that joins gets the shapes' items, not empty slots — the
+/// book lists the shaped recipe's compound, the furnace's and the
+/// stonecutter's input sets carry it — and no guest is disconnected over
+/// them (#6368).
+#[test]
+fn neoforge_shapes_items_reach_two_guests() {
+    let Some(resources) = resources() else {
+        return;
+    };
+    let compound = r#"{"type":"neoforge:compound",
+        "children":["minecraft:raw_copper","minecraft:redstone"]}"#;
+    let packs = vec![
+        (
+            "advancement/minecraft:recipes/compound_book".to_owned(),
+            vec![
+                br#"{"criteria":{"tick":{"trigger":"minecraft:tick"}},
+                "rewards":{"recipes":["minecraft:compound_book"]}}"#
+                    .to_vec(),
+            ],
+        ),
+        (
+            "recipe/minecraft:compound_book".to_owned(),
+            vec![
+                format!(
+                    r#"{{"type":"minecraft:crafting_shaped","pattern":["X"],
+                "key":{{"X":{compound}}},
+                "result":{{"id":"minecraft:copper_ingot"}}}}"#
+                )
+                .into_bytes(),
+            ],
+        ),
+        (
+            "recipe/minecraft:compound_smelting".to_owned(),
+            vec![
+                format!(
+                    r#"{{"type":"minecraft:smelting","ingredient":{compound},
+                "result":{{"id":"minecraft:copper_ingot"}}}}"#
+                )
+                .into_bytes(),
+            ],
+        ),
+        (
+            "recipe/minecraft:compound_stonecutting".to_owned(),
+            vec![
+                format!(
+                    r#"{{"type":"minecraft:stonecutting","ingredient":{compound},
+                "result":{{"id":"minecraft:copper_ingot"}}}}"#
+                )
+                .into_bytes(),
+            ],
+        ),
+    ];
+    let defaults = horizon_world::item_defaults::read(&resources).expect("item defaults");
+    let sync = Arc::new(
+        SyncData::load(
+            &resources,
+            &horizon_world::loot::PackOverlay::new(&packs),
+            &defaults,
+            &horizon_client::crafting::ResolvedSources::load_or_empty(
+                &resources,
+                &horizon_world::loot::PackOverlay::new(&packs),
+                &server_load(),
+            ),
+        )
+        .expect("sync data"),
+    );
+    let (raw_copper, redstone) = (
+        sync.id("minecraft:item", "minecraft:raw_copper").unwrap(),
+        sync.id("minecraft:item", "minecraft:redstone").unwrap(),
+    );
+    let mut s = server_sync(sync, NetConfig::loopback(0, "Test - World".into(), 8));
+    let port = s.hub.lan.port;
+    // Guest one joins first and stays while guest two joins and reads its
+    // own join packets, then guest one reads its own.
+    let mut one = run(&mut s, move || connect(port, "CompoundOne", true));
+    let expected = (raw_copper, redstone);
+    let _two_stays = run(&mut s, move || {
+        let mut two = connect(port, "CompoundTwo", true)?;
+        read_join_recipes(&mut two, expected, "guest two")?;
+        Ok(two)
+    });
+    assert_eq!(s.hub.guests.len(), 2, "both guests stay connected");
+    run(&mut s, move || {
+        read_join_recipes(&mut one, expected, "guest one")
+    });
+}
+
+/// Reads a fresh guest's packets until the recipe update and the book add
+/// arrived, checking the compound's items in each: the furnace's input
+/// set, a stonecutting entry's input, and the book entry's requirements.
+fn read_join_recipes(bot: &mut Bot, expected: (i32, i32), who: &str) -> Result<(), String> {
+    let (raw_copper, redstone) = expected;
+    let mut sets_ok = false;
+    let mut book_ok = false;
+    for _ in 0..400 {
+        let packet = bot.recv_play().map_err(|e| format!("{who}: {e}"))?;
+        match packet {
+            C::UpdateRecipes(update) => {
+                let furnace_input = &update
+                    .properties
+                    .iter()
+                    .find(|(key, _)| key == "minecraft:furnace_input")
+                    .expect("furnace_input set")
+                    .1;
+                assert!(
+                    furnace_input.contains(&raw_copper) && furnace_input.contains(&redstone),
+                    "{who}: furnace_input holds the compound: first ids {:?}",
+                    &furnace_input[..furnace_input.len().min(8)]
+                );
+                assert!(
+                    update.stonecutter.iter().any(|(input, _)| {
+                        matches!(input,
+                            horizon_protocol::packets::recipes::HolderSet::Items(ids)
+                            if ids.contains(&raw_copper) && ids.contains(&redstone))
+                    }),
+                    "{who}: a stonecutting input holds the compound"
+                );
+                sets_ok = true;
+            }
+            C::RecipeBookAdd(add) => {
+                // sendInitialRecipeBook's own add arrives first, empty
+                // until the first tick rewards its recipes.
+                if add.entries.is_empty() {
+                    continue;
+                }
+                let compound = add.entries.iter().any(|e| {
+                    e.requirements.as_deref().unwrap_or(&[]).iter().any(|set| {
+                        matches!(set,
+                            horizon_protocol::packets::recipes::HolderSet::Items(ids)
+                            if ids.contains(&raw_copper) && ids.contains(&redstone))
+                    })
+                });
+                assert!(
+                    compound,
+                    "{who}: the book lists the compound recipe ({} entries: {:?})",
+                    add.entries.len(),
+                    add.entries
+                        .iter()
+                        .map(|e| e.requirements.clone())
+                        .collect::<Vec<_>>()
+                );
+                book_ok = true;
+            }
+            _ => {}
+        }
+        if sets_ok && book_ok {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{who}: recipes {sets_ok} book {book_ok} never both arrived"
+    ))
+}
+
 #[test]
 fn sprint_commands_survive_keyboard_input_changes() {
     let Some(resources) = resources() else {
@@ -452,24 +758,33 @@ fn sprint_commands_survive_keyboard_input_changes() {
         thread::yield_now();
     }
     let id = s.hub.guests[0].entity_id;
-    s.hub.guests[0].loaded = true;
-    s.hub.guests[0].load_timeout = 0;
-    s.hub.guests[0].inbox.push_back((
-        S::PlayerCommand(play::PlayerCommand {
-            id,
-            action: 1,
-            data: 0,
-        }),
-        0,
-    ));
+    s.hub.guests.update(0, |g| g.loaded = true);
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
+    s.hub
+        .guests
+        .inbox_mut(0)
+        .unwrap()
+        .push_back(InboxItem::Packet(
+            S::PlayerCommand(play::PlayerCommand {
+                id,
+                action: 1,
+                data: 0,
+            }),
+            None,
+        ));
     s.tick(&[]);
     assert!(s.hub.guests[0].sprinting);
     // LocalPlayer keeps sprinting after Ctrl is released while W remains
     // down. Double-tap sprint also sends forward without the sprint key.
     for flags in [65, 1, 0, 33] {
-        s.hub.guests[0]
-            .inbox
-            .push_back((S::PlayerInput(play::PlayerInput { flags }), 0));
+        s.hub
+            .guests
+            .inbox_mut(0)
+            .unwrap()
+            .push_back(InboxItem::Packet(
+                S::PlayerInput(play::PlayerInput { flags }),
+                None,
+            ));
         s.tick(&[]);
         let g = &s.hub.guests[0];
         assert!(
@@ -479,19 +794,28 @@ fn sprint_commands_survive_keyboard_input_changes() {
         assert_eq!(g.input, flags);
         assert_eq!(g.sneaking, flags & 32 != 0);
     }
-    s.hub.guests[0].inbox.push_back((
-        S::PlayerCommand(play::PlayerCommand {
-            id,
-            action: 2,
-            data: 0,
-        }),
-        0,
-    ));
+    s.hub
+        .guests
+        .inbox_mut(0)
+        .unwrap()
+        .push_back(InboxItem::Packet(
+            S::PlayerCommand(play::PlayerCommand {
+                id,
+                action: 2,
+                data: 0,
+            }),
+            None,
+        ));
     s.tick(&[]);
     assert!(!s.hub.guests[0].sprinting);
-    s.hub.guests[0]
-        .inbox
-        .push_back((S::PlayerInput(play::PlayerInput { flags: 65 }), 0));
+    s.hub
+        .guests
+        .inbox_mut(0)
+        .unwrap()
+        .push_back(InboxItem::Packet(
+            S::PlayerInput(play::PlayerInput { flags: 65 }),
+            None,
+        ));
     s.tick(&[]);
     assert!(
         !s.hub.guests[0].sprinting,
@@ -513,8 +837,8 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
         assert!(Instant::now() < deadline, "guest did not join");
         thread::yield_now();
     }
-    s.hub.guests[0].loaded = true;
-    s.hub.guests[0].load_timeout = 0;
+    s.hub.guests.update(0, |g| g.loaded = true);
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
     let at = s.hub.guests[0].position;
     let below = [
         at[0].floor() as i32,
@@ -523,25 +847,25 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
     ];
     // A creative break as the client sends it in one tick: the dig, the arm swing,
     // then the move into the block it predicted gone.
-    let inbox = &mut s.hub.guests[0].inbox;
-    inbox.push_back((
+    let inbox = s.hub.guests.inbox_mut(0).unwrap();
+    inbox.push_back(InboxItem::Packet(
         S::PlayerAction(play::PlayerAction {
             action: 0,
             pos: below,
             direction: 1,
             sequence: 1,
         }),
-        0,
+        None,
     ));
-    inbox.push_back((S::Punch(Empty), 0));
-    inbox.push_back((
+    inbox.push_back(InboxItem::Packet(S::Punch(Empty), None));
+    inbox.push_back(InboxItem::Packet(
         S::MovePlayerPos(play::MovePlayerPos {
             x: at[0],
             y: at[1] - 0.0784,
             z: at[2],
             flags: 0,
         }),
-        0,
+        None,
     ));
     s.tick(&[]);
     // The game breaks the block after the hub's pass: the move waits, or it would be
@@ -549,7 +873,10 @@ fn a_move_behind_a_dig_and_its_swing_waits_for_the_next_tick() {
     let g = &s.hub.guests[0];
     assert_eq!(g.position, at, "the move was handled before the dig");
     assert!(
-        matches!(g.inbox.back(), Some((S::MovePlayerPos(_), _))),
+        matches!(
+            g.inbox.back(),
+            Some(InboxItem::Packet(S::MovePlayerPos(_), _))
+        ),
         "the move left the queue"
     );
 }
@@ -584,19 +911,33 @@ fn a_signed_in_hosts_lan_authenticates_guests_but_not_its_own_player() {
     let Some(resources) = resources() else {
         return;
     };
+    let defaults = horizon_world::item_defaults::read(&resources).expect("item defaults");
     let sync = Arc::new(
-        SyncData::load(&resources, &horizon_world::loot::PackOverlay::NONE).expect("sync data"),
+        SyncData::load(
+            &resources,
+            &horizon_world::loot::PackOverlay::NONE,
+            &defaults,
+            &horizon_client::crafting::ResolvedSources::load_or_empty(
+                &resources,
+                &horizon_world::loot::PackOverlay::NONE,
+                &server_load(),
+            ),
+        )
+        .expect("sync data"),
     );
     let net = NetConfig {
         online: Some(Arc::new(OnlineMode::generate(false).unwrap())),
         announce: false,
-        ..NetConfig::lan(0, "Test - World".into(), 8)
+        ..NetConfig::loopback(0, "Test - World".into(), 8)
     };
     let lan = Lan::start_with(sync, net).unwrap();
     let guest = Connection::connect("127.0.0.1", lan.port, Duration::from_secs(5)).unwrap();
     match first_login_packet(guest, lan.port, "Guest") {
-        login::Clientbound::Hello(h) => assert!(h.should_authenticate),
-        other => panic!("expected an encryption request, got {other:?}"),
+        login::Clientbound::Key(k) => {
+            assert!(k.should_authenticate);
+            assert_eq!(k.public_key.len(), 44);
+        }
+        other => panic!("expected a key request, got {other:?}"),
     }
     let owner = Connection::local(lan.connect_local().unwrap());
     match first_login_packet(owner, 0, "Host") {
@@ -619,10 +960,10 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
         assert!(Instant::now() < deadline, "guest did not join");
         thread::yield_now();
     }
-    s.hub.guests[0].loaded = true;
-    s.hub.guests[0].load_timeout = 0;
+    s.hub.guests.update(0, |g| g.loaded = true);
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
     // The join's teleport accepted: the hub takes moves.
-    s.hub.guests[0].awaiting_teleport = None;
+    s.hub.guests.update(0, |g| g.awaiting_teleport = None);
     let at = s.hub.guests[0].position;
     let below = [
         at[0].floor() as i32,
@@ -631,8 +972,8 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
     ];
     // A jump up a pillar as the client sends it in one tick: the click on the block
     // below from where the player was, the arm swing, then the move up the jump.
-    let inbox = &mut s.hub.guests[0].inbox;
-    inbox.push_back((
+    let inbox = s.hub.guests.inbox_mut(0).unwrap();
+    inbox.push_back(InboxItem::Packet(
         S::UseItemOn(play::UseItemOn {
             hand: 0,
             pos: below,
@@ -642,17 +983,17 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
             world_border: false,
             sequence: 1,
         }),
-        0,
+        None,
     ));
-    inbox.push_back((S::Punch(Empty), 0));
-    inbox.push_back((
+    inbox.push_back(InboxItem::Packet(S::Punch(Empty), None));
+    inbox.push_back(InboxItem::Packet(
         S::MovePlayerPos(play::MovePlayerPos {
             x: at[0],
             y: at[1] + 0.42,
             z: at[2],
             flags: 0,
         }),
-        0,
+        None,
     ));
     s.tick(&[]);
     // The game places the block after the hub's pass: BlockItem.canPlace sees the
@@ -661,7 +1002,10 @@ fn a_move_behind_a_use_on_a_block_and_its_swing_waits_for_the_next_tick() {
     let g = &s.hub.guests[0];
     assert_eq!(g.position, at, "the move was handled before the use");
     assert!(
-        matches!(g.inbox.back(), Some((S::MovePlayerPos(_), _))),
+        matches!(
+            g.inbox.back(),
+            Some(InboxItem::Packet(S::MovePlayerPos(_), _))
+        ),
         "the move left the queue"
     );
 }
@@ -680,23 +1024,29 @@ fn a_move_behind_an_attack_and_its_swing_waits_for_the_next_tick() {
         assert!(Instant::now() < deadline, "guest did not join");
         thread::yield_now();
     }
-    s.hub.guests[0].loaded = true;
-    s.hub.guests[0].load_timeout = 0;
-    s.hub.guests[0].awaiting_teleport = None;
-    s.hub.guests[0].on_ground = false;
+    s.hub.guests.update(0, |g| g.loaded = true);
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
+    s.hub.guests.update(0, |g| g.awaiting_teleport = None);
+    s.hub.guests.update(0, |g| g.on_ground = false);
     // A falling attack sharing a server tick with the landing move behind it:
     // the attack, the arm swing, then the landing move.
-    let inbox = &mut s.hub.guests[0].inbox;
-    inbox.push_back((S::Attack(play::Attack { id: 1 }), 0));
-    inbox.push_back((S::Punch(Empty), 0));
-    inbox.push_back((S::MovePlayerStatus(play::MovePlayerStatus { flags: 1 }), 0));
+    let inbox = s.hub.guests.inbox_mut(0).unwrap();
+    inbox.push_back(InboxItem::Packet(S::Attack(play::Attack { id: 1 }), None));
+    inbox.push_back(InboxItem::Packet(S::Punch(Empty), None));
+    inbox.push_back(InboxItem::Packet(
+        S::MovePlayerStatus(play::MovePlayerStatus { flags: 1 }),
+        None,
+    ));
     s.tick(&[]);
     // The game runs the attack after the hub's pass: the landing move waits so
     // critical_attack still sees the player off the ground.
     let g = &s.hub.guests[0];
     assert!(!g.on_ground, "the landing move ran before the attack");
     assert!(
-        matches!(g.inbox.back(), Some((S::MovePlayerStatus(_), _))),
+        matches!(
+            g.inbox.back(),
+            Some(InboxItem::Packet(S::MovePlayerStatus(_), _))
+        ),
         "the move left the queue"
     );
     s.tick(&[]);
@@ -744,6 +1094,29 @@ fn status_and_join() {
     // ServerStatus.CODEC writes a plain literal MOTD as a bare string.
     assert_eq!(v["description"], "Test - World");
 
+    // `DedicatedServer.setRepliesToStatus`: disabling it closes a fresh status handshake.
+    s.hub.lan.shared.set_enable_status(false);
+    let closed = run(&mut s, move || {
+        let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        c.send(
+            &handshake::Serverbound::Intention(handshake::Intention {
+                protocol: PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port,
+                intent: handshake::STATUS,
+            })
+            .encode(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(c.recv().is_err())
+    });
+    assert!(
+        closed,
+        "status handshake should close when replies are disabled"
+    );
+    s.hub.lan.shared.set_enable_status(true);
+
     // Join, receive the world, place a block, see another player arrive.
     let report = run(&mut s, move || {
         let mut bot = connect(port, "Steve", true)?;
@@ -777,7 +1150,7 @@ fn status_and_join() {
                 // forceGameTimeSynchronization sends no clocks and may come first.
                 C::SetTime(t) if !t.clocks.is_empty() => time = true,
                 C::PlayerInfoUpdate(u) => {
-                    info |= u.entries.iter().any(|e| e.name.as_deref() == Some("Host"));
+                    info |= u.entries.iter().any(|e| e.name.as_deref() == Some("Steve"));
                 }
                 C::Commands(_) => commands = true,
                 C::LevelChunkWithLight(l) => {
@@ -856,16 +1229,28 @@ fn guests_see_each_other_and_the_world_entities() {
         head_yaw: 0.0,
         on_ground: true,
         velocity: [0.0; 3],
+        acceleration_power: None,
+        minecart_steps: None,
         data: 0,
         meta: Vec::new(),
+        forced_meta: [0; 4],
         defaults: Vec::new(),
         equipment: Vec::new(),
         attributes: Vec::new(),
         precise: false,
+        vertical_collision: false,
+        horizontal_collision: false,
         needs_sync: false,
+        sync_position: false,
+        stepped: false,
+        idle: false,
+        bare: false,
         leash: None,
         spectator: false,
         watching: false,
+        hidden: None,
+        tracking_range: None,
+        general: false,
     };
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
@@ -965,6 +1350,96 @@ fn guests_see_each_other_and_the_world_entities() {
     drop(second);
 }
 
+/// A menu opened with extra data (a mod menu type's, NeoForge's `openMenu`
+/// with an extra-data writer) reaches the client as a `horizon:menu_extra`
+/// payload naming the window and the block, right before that window's
+/// `OpenScreen`; a menu without it sends no payload. The bot answers no
+/// revision query, so the server serves it the legacy layout — the bytes a
+/// Horizon client has always read for a block's menu.
+#[test]
+fn menu_extra_data_comes_right_before_its_menu() {
+    use horizon_client::{items::ItemStack, lan::menu::Slots};
+    use horizon_protocol::menu_extra;
+    let Some(resources) = resources() else {
+        return;
+    };
+    let mut s = server(&resources);
+    let port = s.hub.lan.port;
+    let bot = run(&mut s, move || connect(port, "Machinist", true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.hub.guests.is_empty() {
+        s.tick(&[]);
+        assert!(Instant::now() < deadline, "guest did not join");
+        thread::yield_now();
+    }
+    let conn = s.hub.guests[0].conn;
+    bot.c
+        .reader
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let key = (3, 70, -5);
+    let items: Vec<Option<ItemStack>> = vec![None; 9];
+    let title = || horizon_protocol::text::translatable("container.dispenser", &[]);
+    /// The packets up to the next `OpenScreen`: the menu extra payloads met
+    /// on the way, each with whether the screen came right after it, then
+    /// the screen's window.
+    type Extras = Vec<(menu_extra::Message, bool)>;
+    fn until_screen(mut bot: Bot) -> Result<(Bot, Extras, i32), String> {
+        let mut extras = Extras::new();
+        loop {
+            match bot.recv_play()? {
+                C::CustomPayload(p) if p.channel == menu_extra::CHANNEL => {
+                    let message = menu_extra::decode_legacy(&p.data).map_err(|e| e.to_string())?;
+                    extras.push((message, true));
+                }
+                C::OpenScreen(p) => return Ok((bot, extras, p.container)),
+                _ => {
+                    if let Some(last) = extras.last_mut() {
+                        last.1 = false;
+                    }
+                }
+            }
+        }
+    }
+    s.hub.open_container(
+        conn,
+        "minecraft:generic_3x3",
+        None,
+        title(),
+        key,
+        Slots::Block(key),
+        items.clone(),
+        None,
+    );
+    let (bot, extras, _) = run(&mut s, move || until_screen(bot));
+    assert!(extras.is_empty(), "a stock menu sends no extra data");
+    s.hub.open_container(
+        conn,
+        "minecraft:generic_3x3",
+        None,
+        title(),
+        key,
+        Slots::Block(key),
+        items,
+        Some(vec![7, 0, 255]),
+    );
+    let window = s.hub.guests[0].menu.as_ref().unwrap().window;
+    let (_, extras, opened) = run(&mut s, move || until_screen(bot));
+    assert_eq!(opened, window);
+    assert_eq!(
+        extras,
+        [(
+            menu_extra::Message {
+                window,
+                pos: Some([3, 70, -5]),
+                data: vec![7, 0, 255],
+            },
+            true
+        )],
+        "one payload, for this window and block, with nothing between it and the screen"
+    );
+}
+
 /// `ServerGamePacketListenerImpl.handleContainerClick`: a spectator looks
 /// into a chest but its clicks change nothing, and `sendAllDataToRemote`
 /// takes back what its client predicted.
@@ -976,11 +1451,11 @@ fn a_spectators_container_click_is_taken_back() {
         fn items(&self) -> &horizon_client::items::Items {
             unreachable!("a spectator's click never reaches the menu")
         }
+        fn enchantments(&self) -> &horizon_client::enchant::Enchantments {
+            unreachable!("a spectator's click never reaches the menu")
+        }
         fn max_stack(&self, _: &str) -> u32 {
             64
-        }
-        fn armor_index(&self, _: &str) -> Option<usize> {
-            None
         }
     }
     let Some(resources) = resources() else {
@@ -1012,10 +1487,12 @@ fn a_spectators_container_click_is_taken_back() {
     s.hub.open_container(
         conn,
         "minecraft:generic_9x3",
+        None,
         horizon_protocol::text::translatable("container.chest", &[]),
         key,
         Slots::Block(key),
         items.clone(),
+        None,
     );
     let window = s.hub.guests[0].menu.as_ref().unwrap().window;
     // The menu's own contents, as the client first sees them.
@@ -1057,6 +1534,57 @@ fn a_spectators_container_click_is_taken_back() {
     );
     assert!(s.hub.guests[0].carried.is_none());
     run(&mut s, move || content(&mut bot));
+}
+
+/// A native mod's menu is the mod's own UI: a spectator's click on it is the mod's to answer,
+/// unlike a click on a vanilla container.
+#[test]
+fn a_spectators_click_on_a_native_menu_reaches_the_mod() {
+    use horizon_client::{items::ItemStack, lan::menu::NativeMenuEvent};
+    let Some(resources) = resources() else {
+        return;
+    };
+    let mut s = server(&resources);
+    let port = s.hub.lan.port;
+    let _bot = run(&mut s, move || connect(port, "Watcher", true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.hub.guests.is_empty() {
+        s.tick(&[]);
+        assert!(Instant::now() < deadline, "guest did not join");
+        thread::yield_now();
+    }
+    let conn = s.hub.guests[0].conn;
+    s.hub.set_game_mode(conn, 3, &s.world, None);
+    let window = s
+        .hub
+        .open_native_menu(
+            conn,
+            3,
+            horizon_protocol::text::translatable("container.chest", &[]),
+            vec![Some(ItemStack::new("minecraft:diamond", 1))],
+        )
+        .expect("the menu opens");
+    s.hub.native_menu_events.clear();
+    let click = play::ContainerClick {
+        container: window,
+        state: 1,
+        slot: 0,
+        button: 0,
+        input: 0,
+        changed: vec![],
+        carried: None,
+    };
+    assert!(s.hub.prepare_click(conn, &click, &s.world).is_none());
+    assert_eq!(
+        s.hub.native_menu_events,
+        vec![NativeMenuEvent::Click {
+            uuid: s.hub.guests[0].uuid,
+            window,
+            slot: 0,
+            button: 0,
+            mode: 0,
+        }]
+    );
 }
 
 /// `/fillbiome` on a server: `ChunkMap.resendBiomesForChunks` sends each
@@ -1117,8 +1645,14 @@ fn changed_biomes_reach_the_players_that_see_the_column() {
     assert_eq!(packet.chunks.len(), 1, "only the column the player sees");
     assert_eq!(packet.chunks[0].pos, [0, 0]);
     let sections = packet.chunks[0].biomes(24, 7).unwrap();
-    // Section 4 (y 0..16), cell (x 1, y 1, z 2).
-    assert_eq!(sections[4].get(1 << 4 | 2 << 2 | 1), 5);
+    // The 26.4 wire palette addresses each block in the changed quart cell.
+    for y in 4..8 {
+        for z in 8..12 {
+            for x in 4..8 {
+                assert_eq!(sections[4].get(y << 8 | z << 4 | x), 5);
+            }
+        }
+    }
     assert_eq!(sections[4].get(0), 0);
     assert!(
         sections
@@ -1136,11 +1670,11 @@ fn a_click_past_the_menu_is_ignored() {
         fn items(&self) -> &horizon_client::items::Items {
             unreachable!("a click past the menu never reaches it")
         }
+        fn enchantments(&self) -> &horizon_client::enchant::Enchantments {
+            unreachable!("a click past the menu never reaches it")
+        }
         fn max_stack(&self, _: &str) -> u32 {
             64
-        }
-        fn armor_index(&self, _: &str) -> Option<usize> {
-            None
         }
     }
     let Some(resources) = resources() else {
@@ -1170,13 +1704,15 @@ fn a_click_past_the_menu_is_ignored() {
     s.hub.open_container(
         conn,
         "minecraft:generic_9x3",
+        None,
         horizon_protocol::text::translatable("container.chest", &[]),
         key,
         Slots::Block(key),
         items,
+        None,
     );
     let stone = Some(ItemStack::new("minecraft:stone", 64));
-    s.hub.guests[0].inventory[9] = stone.clone();
+    s.hub.guests.update(0, |g| g.inventory[9] = stone.clone());
     let window = s.hub.guests[0].menu.as_ref().unwrap().window;
     // AbstractContainerMenu.isValidSlotIndex: the chest's menu has 63 slots. Throwing
     // the whole stack (THROW, button 1) from slot 63 reached the inventory's slot 9.
@@ -1218,19 +1754,22 @@ fn the_prediction_records_each_client_tick_and_the_server_ticks_it_had_seen() {
         assert!(Instant::now() < deadline, "guest did not join");
         thread::yield_now();
     }
-    s.hub.guests[0].loaded = true;
-    s.hub.guests[0].load_timeout = 0;
+    s.hub.guests.update(0, |g| g.loaded = true);
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
     let at = s.hub.guests[0].position;
     // The server's tick ends with a ping; the client answers it before its next tick.
     s.hub.anticheat_ping();
     let pinged = s.hub.ticks;
-    let inbox = &mut s.hub.guests[0].inbox;
-    inbox.push_back((
+    let inbox = s.hub.guests.inbox_mut(0).unwrap();
+    inbox.push_back(InboxItem::Packet(
         S::Pong(horizon_protocol::packets::configuration::Ping { id: pinged as i32 }),
-        0,
+        None,
     ));
-    inbox.push_back((S::PlayerInput(play::PlayerInput { flags: 1 }), 0));
-    inbox.push_back((
+    inbox.push_back(InboxItem::Packet(
+        S::PlayerInput(play::PlayerInput { flags: 1 }),
+        None,
+    ));
+    inbox.push_back(InboxItem::Packet(
         S::MovePlayerPosRot(play::MovePlayerPosRot {
             x: at[0],
             y: at[1],
@@ -1239,14 +1778,13 @@ fn the_prediction_records_each_client_tick_and_the_server_ticks_it_had_seen() {
             pitch: 5.0,
             flags: 1,
         }),
-        0,
+        None,
     ));
-    inbox.push_back((S::ClientTickEnd(Empty), 0));
+    inbox.push_back(InboxItem::Packet(S::ClientTickEnd(Empty), None));
     // A tick without a move.
-    inbox.push_back((S::ClientTickEnd(Empty), 0));
+    inbox.push_back(InboxItem::Packet(S::ClientTickEnd(Empty), None));
     s.tick(&[]);
     let record = s.hub.guests[0]
-        .anticheat
         .record
         .as_deref()
         .expect("the prediction records");
@@ -1263,29 +1801,57 @@ fn the_prediction_records_each_client_tick_and_the_server_ticks_it_had_seen() {
         (None, 1, 45.0)
     );
     // An answer to a ping never sent changes nothing.
-    s.hub.guests[0].inbox.push_back((
-        S::Pong(horizon_protocol::packets::configuration::Ping {
-            id: (pinged + 100) as i32,
-        }),
-        0,
-    ));
+    s.hub
+        .guests
+        .inbox_mut(0)
+        .unwrap()
+        .push_back(InboxItem::Packet(
+            S::Pong(horizon_protocol::packets::configuration::Ping {
+                id: (pinged + 100) as i32,
+            }),
+            None,
+        ));
     s.tick(&[]);
-    let record = s.hub.guests[0].anticheat.record.as_deref().unwrap();
+    let record = s.hub.guests[0].record.as_deref().unwrap();
     assert_eq!(record.seen(), Some(pinged));
 }
 
 /// A mod block entity reaches the players that see its chunk as vanilla's do
 /// (`BlockEntityInfo.create`, then `sendBlockUpdated` and
-/// `ChunkHolder.broadcastChanges`): in the chunk with its block's own type
+/// `ChunkHolder.broadcastChanges`): in the chunk with its declared type
 /// and its mod's update tag, then once per tick however often it is synced,
 /// with no `BlockEntityData` for one whose mod gives no tag.
 #[test]
+#[ignore = "daily"]
 fn a_synced_mod_block_entity_reaches_the_chunks_players_once_a_tick() {
+    use horizon_client::block_entity_types::{self, BlockEntityTypes};
     use horizon_client::containers::{BlockEntity, ModBlockEntity};
-    use horizon_world::nbt::{Compound, JavaString, Tag};
+    use horizon_core::nbt::{Compound, JavaString, Tag};
     let Some(resources) = resources() else {
         return;
     };
+    const CHILD: &str = "HORIZON_TEST_LAN_DECLARED_ENTITY";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--include-ignored",
+                    "--exact",
+                    "a_synced_mod_block_entity_reaches_the_chunks_players_once_a_tick",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    block_entity_types::install(BlockEntityTypes::new(
+        [("test:machine".into(), "test:machine_entity".into())].into(),
+        vec!["test:machine_entity".into()],
+    ))
+    .unwrap();
     const MACHINE: u32 = 3;
     let mut s = server(&resources);
     let states = [
@@ -1296,12 +1862,12 @@ fn a_synced_mod_block_entity_reaches_the_chunks_players_once_a_tick() {
     ]
     .map(|n| (Arc::<str>::from(n), false));
     let builtin = horizon_protocol::registry::Builtin::parse(
-        r#"{"minecraft:block_entity_type": {"entries": {"test:machine": {"protocol_id": 60}}}}"#,
+        r#"{"minecraft:block_entity_type": {"entries": {"test:machine_entity": {"protocol_id": 60}}}}"#,
     )
     .unwrap();
     s.hub.encoder = ChunkEncoder::new(states, &builtin, &[], &[]);
     // A machine shows whether it runs; one without `on` shows nothing.
-    s.hub.encoder.mod_update_tag = Some(|_, entity| {
+    s.hub.encoder.mod_update_tag = Some(|_, _, entity| {
         let on = entity.nbt.get(&JavaString::from("on"))?.clone();
         Some(Compound::from([(JavaString::from("on"), on)]))
     });
@@ -1310,10 +1876,7 @@ fn a_synced_mod_block_entity_reaches_the_chunks_players_once_a_tick() {
         s.world
             .set(pos.0, pos.1, pos.2, BlockStateId(MACHINE))
             .unwrap();
-        let mut machine = ModBlockEntity {
-            id: "test:machine".into(),
-            ..ModBlockEntity::default()
-        };
+        let mut machine = ModBlockEntity::new("test:machine_entity".into(), Default::default());
         if let Some(on) = on {
             machine.nbt.insert("on".into(), Tag::Byte(on));
         }
@@ -1406,27 +1969,29 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         assert!(Instant::now() < deadline, "guest did not join");
         thread::yield_now();
     }
-    s.hub.guests[0].load_timeout = 0;
+    s.hub.guests.update(0, |g| g.load_timeout = 0);
     assert!(s.hub.guests[0].client_loaded());
     let border = horizon_client::worldborder::WorldBorder::default();
     let at = [8.5, f64::from(MIN_Y + 5), 8.5];
     let ctx = TickCtx {
+        sea_level: 63,
         world: &mut s.world,
-        host: None,
         entities: &[],
         next_entity: &mut s.next_entity,
         spawn: at,
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
         difficulty: 2,
         difficulty_locked: false,
         clock_rate: 1.0,
         tick_rate: 20.0,
         tick_frozen: false,
-        tick_steps: (0, 0),
+        tick_steps: Default::default(),
         collision: None,
         border: &border,
         streaming: None,
     };
-    s.hub.respawn(0, at, &ctx);
+    s.hub.respawn(0, at, None, &ctx);
     assert!(
         !s.hub.guests[0].client_loaded(),
         "a respawn unloads the client"
@@ -1439,10 +2004,643 @@ fn a_respawned_guest_is_immune_until_its_client_loads_the_world() {
         "a level change keeps the cleared state from the respawn"
     );
     // The client's ServerboundPlayerLoadedPacket once the new level is in.
-    s.hub.guests[0].inbox.push_back((S::PlayerLoaded(Empty), 0));
+    s.hub
+        .guests
+        .inbox_mut(0)
+        .unwrap()
+        .push_back(InboxItem::Packet(S::PlayerLoaded(Empty), None));
     s.tick(&[]);
     assert!(
         s.hub.guests[0].client_loaded(),
         "the packet marks it loaded"
     );
+}
+
+/// `tickPlayer`'s vehicle check (BoatFly): the driver of a boat its last accepted move left hovering
+/// over air is kicked once the boat has floated longer than `getMaximumFlyingTicks` (160 ticks at a
+/// boat's gravity), and a move that doesn't float starts the count again.
+#[test]
+fn a_boat_floating_too_long_kicks_its_driver() {
+    let Some(resources) = resources() else {
+        return;
+    };
+    let mut s = server(&resources);
+    let port = s.hub.lan.port;
+    let _bot = run(&mut s, move || connect(port, "Boater", true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.hub.guests.is_empty() {
+        s.tick(&[]);
+        assert!(Instant::now() < deadline, "guest did not join");
+        thread::yield_now();
+    }
+    s.hub.guests.update(0, |g| {
+        (g.vehicle, g.vehicle_floating, g.vehicle_gravity) = (Some(7), true, 0.04);
+    });
+    for _ in 0..100 {
+        s.tick(&[]);
+    }
+    assert_eq!(s.hub.guests[0].above_ground_vehicle_ticks, 100);
+    // The boat touched water: the next floating move counts from zero.
+    s.hub.guests.update(0, |g| g.vehicle_floating = false);
+    s.tick(&[]);
+    assert_eq!(s.hub.guests[0].above_ground_vehicle_ticks, 0);
+    s.hub.guests.update(0, |g| g.vehicle_floating = true);
+    for _ in 0..160 {
+        s.tick(&[]);
+    }
+    assert!(
+        s.hub.guests[0].left_reason.is_empty(),
+        "160 ticks are a boat's allowance: {}",
+        s.hub.guests[0].left_reason
+    );
+    s.tick(&[]);
+    assert!(
+        !s.hub.guests[0].left_reason.is_empty(),
+        "the 161st floating tick kicks the driver"
+    );
+}
+
+fn server_load() -> horizon_world::native_load_context::LoadContext {
+    use horizon_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
+    LoadContext::new(
+        DataLoadOrigin::ServerDataLoad,
+        std::sync::Arc::new(LoadInputs::new(Default::default(), Default::default())),
+        [],
+    )
+}
+
+/// A client that numbers its packets as `version` does, from the protocol adapter's own tables: for 26.2 its
+/// handshake states 776 and every id it sends and reads is 26.2's. [`Self::send`]'s payloads are the pinned
+/// ones; [`Self::send_raw`] sends a packet as the version lays it out. The clientbound world packets arrive
+/// in 26.2's layout.
+struct Numbered {
+    c: Connection,
+    version: ServerVersion,
+    state: horizon_protocol::State,
+    /// Reads and writes packets in the version's own layout (Horizon's adapter for older servers), not
+    /// only its ids.
+    session: Option<horizon_protocol::adapter::session::Session>,
+}
+impl Numbered {
+    fn send(&mut self, body: Vec<u8>) -> Result<(), String> {
+        if let Some(session) = &self.session {
+            let e = |e: horizon_protocol::Error| e.to_string();
+            if let Some(body) = session.serverbound(&body).map_err(e)? {
+                self.c.send(&body).map_err(e)?;
+            }
+            for body in session.take_outgoing() {
+                self.c.send(&body).map_err(e)?;
+            }
+            return Ok(());
+        }
+        let body = self
+            .version
+            .serverbound_body(self.state, &body)
+            .map_err(|e| e.to_string())?
+            .ok_or("the client's version has no such packet")?;
+        self.c.send(&body).map_err(|e| e.to_string())
+    }
+    /// A packet by the version's own `id`, its payload in the version's layout.
+    fn send_raw(&mut self, id: i32, payload: &[u8]) -> Result<(), String> {
+        let mut w = horizon_protocol::buf::Writer::new();
+        w.varint(id);
+        w.bytes(payload);
+        self.c.send(&w.data).map_err(|e| e.to_string())
+    }
+    /// The next packet with its pinned id (the version's own id read off the wire).
+    fn recv(&mut self) -> Result<(i32, Vec<u8>), String> {
+        if let Some(session) = &self.session {
+            let e = |e: horizon_protocol::Error| e.to_string();
+            loop {
+                if let Some(p) = session.next_incoming() {
+                    return Ok(p);
+                }
+                let (id, payload) = self.c.recv().map_err(e)?;
+                // Inspect the server's actual item ids before the client adapter remaps tags.
+                if self.state == horizon_protocol::State::Configuration
+                    && self.version.clientbound_id(self.state, id)
+                        == Some(horizon_protocol::ids::configuration::clientbound::UPDATE_TAGS)
+                {
+                    return Ok((
+                        horizon_protocol::ids::configuration::clientbound::UPDATE_TAGS,
+                        payload,
+                    ));
+                }
+                if let Some(p) = session.clientbound(id, payload).map_err(e)? {
+                    return Ok(p);
+                }
+            }
+        }
+        let (id, payload) = self.c.recv().map_err(|e| e.to_string())?;
+        let pinned = self
+            .version
+            .clientbound_id(self.state, id)
+            .ok_or_else(|| format!("no clientbound packet {id} in {:?}", self.state))?;
+        Ok((pinned, payload))
+    }
+}
+
+/// A login as `version`: `Err` with the refusal (login's JSON, configuration's text), or the client once in
+/// play, with the ids of the item tag `beacon_payment_items` it was sent.
+fn join_as(
+    version: ServerVersion,
+    port: u16,
+    name: &str,
+) -> Result<Result<(Numbered, Vec<i32>), String>, String> {
+    join_with(version, port, name, false)
+}
+
+/// [`join_as`], the packets read and written in `version`'s layout when `layouts`.
+fn join_with(
+    version: ServerVersion,
+    port: u16,
+    name: &str,
+    layouts: bool,
+) -> Result<Result<(Numbered, Vec<i32>), String>, String> {
+    use horizon_protocol::State;
+    let e = |e: horizon_protocol::Error| e.to_string();
+    let hello = |intent| {
+        handshake::Serverbound::Intention(handshake::Intention {
+            protocol: version.protocol(),
+            host: "127.0.0.1".into(),
+            port,
+            intent,
+        })
+        .encode()
+    };
+    let c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).map_err(e)?;
+    c.reader
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .map_err(e)?;
+    let mut bot = Numbered {
+        c,
+        version,
+        state: State::Login,
+        session: layouts.then(|| horizon_protocol::adapter::session::Session::new(version)),
+    };
+    bot.send(hello(handshake::LOGIN))?;
+    bot.send(
+        login::Serverbound::Hello(login::ServerHello {
+            name: name.into(),
+            uuid: offline_uuid(name),
+        })
+        .encode(),
+    )?;
+    let (mut threshold, mut options) = (None, 0);
+    loop {
+        let (id, payload) = bot.recv()?;
+        // An older client compresses as soon as it is told to, and its login_finished has no options.
+        if version != ServerVersion::Current {
+            use horizon_protocol::{buf::Codec as _, ids::login::clientbound as cb};
+            let mut r = horizon_protocol::buf::Reader::new(&payload);
+            match id {
+                cb::SETUP_COMPRESSION => bot.c.set_compression(r.varint().map_err(e)?),
+                cb::LOGIN_FINISHED => break,
+                cb::LOGIN_DISCONNECT => {
+                    return Ok(Err(login::Disconnect::read(&mut r).map_err(e)?.reason_json));
+                }
+                other => return Err(format!("unexpected login packet {other}")),
+            }
+            continue;
+        }
+        match login::Clientbound::decode(id, &payload).map_err(e)? {
+            login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
+            login::Clientbound::LoginFinished(p) => {
+                options = p.options;
+                break;
+            }
+            login::Clientbound::Disconnect(d) => return Ok(Err(d.reason_json)),
+            other => return Err(format!("unexpected login packet {other:?}")),
+        }
+    }
+    // LoginFinished's options turn compression on around the acknowledgement.
+    let ack = login::Serverbound::LoginAcknowledged(Empty).encode();
+    match threshold.filter(|_| options & horizon_protocol::crypto::OPTION_COMPRESSION != 0) {
+        Some(threshold) => {
+            bot.c.set_compression_inbound(threshold);
+            bot.send(ack)?;
+            bot.c.set_compression_outbound(threshold);
+        }
+        None => bot.send(ack)?,
+    }
+    bot.state = State::Configuration;
+    bot.send(cfg::Serverbound::ClientInformation(ClientInformation::new(4)).encode())?;
+    let mut payment = Vec::new();
+    loop {
+        let (id, payload) = bot.recv()?;
+        match cfg::Clientbound::decode(id, &payload).map_err(e)? {
+            // A 26.2 client knows its own core pack, not 26.4's: it is sent the registries' data (and so
+            // is this 26.4 client, alike).
+            cfg::Clientbound::SelectKnownPacks(_) => bot.send(
+                cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: Vec::new() })
+                    .encode(),
+            )?,
+            cfg::Clientbound::UpdateTags(t) => {
+                for registry in t.registries {
+                    if registry.registry == "minecraft:item" {
+                        payment.extend(
+                            registry
+                                .tags
+                                .into_iter()
+                                .filter(|t| t.name == "minecraft:beacon_payment_items")
+                                .flat_map(|t| t.ids),
+                        );
+                    }
+                }
+            }
+            cfg::Clientbound::Disconnect(d) => {
+                return Ok(Err(match d.reason {
+                    horizon_core::nbt::Tag::String(s) => s.to_string_lossy(),
+                    other => format!("{other:?}"),
+                }));
+            }
+            cfg::Clientbound::FinishConfiguration(_) => {
+                bot.send(cfg::Serverbound::FinishConfiguration(Empty).encode())?;
+                bot.state = State::Play;
+                return Ok(Ok((bot, payment)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The protocol a status ping stating `protocol` is answered with.
+fn status_protocol(port: u16, protocol: i32) -> Result<i64, String> {
+    let e = |e: horizon_protocol::Error| e.to_string();
+    let mut c = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).map_err(e)?;
+    c.send(
+        &handshake::Serverbound::Intention(handshake::Intention {
+            protocol,
+            host: "127.0.0.1".into(),
+            port,
+            intent: handshake::STATUS,
+        })
+        .encode(),
+    )
+    .map_err(e)?;
+    c.send(&status::Serverbound::StatusRequest(Empty).encode())
+        .map_err(e)?;
+    let (id, payload) = c.recv().map_err(e)?;
+    let status::Clientbound::StatusResponse(r) =
+        status::Clientbound::decode(id, &payload).map_err(e)?
+    else {
+        return Err("no status".into());
+    };
+    let v: serde_json::Value = serde_json::from_str(&r.json).map_err(|e| e.to_string())?;
+    v["version"]["protocol"]
+        .as_i64()
+        .ok_or_else(|| "no protocol".into())
+}
+
+/// `accept_older_clients` off (the default), a 26.2 client is turned away as vanilla turns it away and the
+/// server list shows 26.4's protocol; on, the client is told its own protocol, logs in in 26.2's packet ids
+/// and is told, before any registry data, that 26.2 isn't translated yet, while a 26.4 client is served as
+/// before. Let past that (the tests-only `older_clients_play`), it is sent the tags in 26.2's item ids, plays in
+/// 26.2's packet ids and sees the block it places.
+#[test]
+fn a_26_2_client_joins_only_a_server_that_accepts_older_clients() {
+    let Some(resources) = resources() else {
+        return;
+    };
+    const OLD: ServerVersion = ServerVersion::V26_2;
+    const DIAMOND_26_2: i32 = 926;
+    const DIAMOND_26_4: i32 = 1035;
+    let mut off = server(&resources);
+    let port = off.hub.lan.port;
+    let (status, refused) = run(&mut off, move || {
+        let status = status_protocol(port, 776)?;
+        let refused = join_as(OLD, port, "Old")?
+            .err()
+            .ok_or("a 26.2 client got in")?;
+        Ok((status, refused))
+    });
+    assert_eq!(status, i64::from(PROTOCOL_VERSION));
+    assert!(
+        refused.contains("multiplayer.disconnect.incompatible"),
+        "{refused}"
+    );
+
+    let net = NetConfig {
+        accept_older_clients: true,
+        ..NetConfig::loopback(0, "Test - World".into(), 8)
+    };
+    let mut on = server_with(&resources, net);
+    let port = on.hub.lan.port;
+    let statuses = run(&mut on, move || {
+        Ok((
+            status_protocol(port, 776)?,
+            status_protocol(port, PROTOCOL_VERSION)?,
+        ))
+    });
+    assert_eq!(statuses, (776, i64::from(PROTOCOL_VERSION)));
+    let unfinished = run(&mut on, move || {
+        join_as(OLD, port, "Old")?
+            .err()
+            .ok_or_else(|| "a 26.2 client got past configuration".to_owned())
+    });
+    assert!(
+        unfinished.contains(horizon_client::lan::OLDER_CLIENTS_UNFINISHED),
+        "{unfinished}"
+    );
+    // A 26.4 client on the same server: its own ids, as on any server.
+    let payment = run(&mut on, move || {
+        let (_bot, payment) =
+            join_as(ServerVersion::Current, port, "New")?.map_err(|r| format!("refused: {r}"))?;
+        Ok(payment)
+    });
+    assert!(payment.contains(&DIAMOND_26_4), "{payment:?}");
+
+    let net = NetConfig {
+        accept_older_clients: true,
+        older_clients_play: true,
+        ..NetConfig::loopback(0, "Test - World".into(), 8)
+    };
+    let mut play = server_with(&resources, net);
+    let port = play.hub.lan.port;
+    let (payment, placed) = run(&mut play, move || {
+        let (mut bot, payment) =
+            join_with(OLD, port, "Old", true)?.map_err(|r| format!("refused: {r}"))?;
+        let (mut login, mut chunks, mut placed) = (false, 0, None);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let (id, payload) = bot.recv()?;
+            // The command tree has argument nodes the client side does not decode.
+            if id == horizon_protocol::ids::play::clientbound::COMMANDS {
+                continue;
+            }
+            // World packets come in 26.2's own layout, which the pinned readers don't read (the adapter's
+            // unit tests read them back with translate's 26.2 readers).
+            {
+                use horizon_protocol::ids::play::clientbound as cb;
+                match id {
+                    cb::LEVEL_CHUNK_WITH_LIGHT => {
+                        chunks += 1;
+                        continue;
+                    }
+                    cb::LIGHT_UPDATE
+                    | cb::LEVEL_PARTICLES
+                    | cb::EXPLODE
+                    | cb::MOVE_ENTITY_POS
+                    | cb::MOVE_ENTITY_POS_ROT
+                    | cb::MOVE_ENTITY_ROT
+                    | cb::ENTITY_POSITION_SYNC
+                    | cb::ANIMATE
+                    // Its tag displays are 26.2's bare tag ids.
+                    | cb::RECIPE_BOOK_ADD
+                    // Its display icons are 26.2 items.
+                    | cb::UPDATE_ADVANCEMENTS => continue,
+                    _ => {}
+                }
+            }
+            match C::decode(id, &payload).map_err(|e| format!("packet {id}: {e}"))? {
+                C::Login(_) => login = true,
+                C::PlayerPosition(p) => bot.send(
+                    S::AcceptTeleportation(play::AcceptTeleportation {
+                        id: p.teleport,
+                        x: p.position[0],
+                        y: p.position[1],
+                        z: p.position[2],
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    })
+                    .encode(),
+                )?,
+                C::ChunkBatchFinished(_) => {
+                    bot.send(
+                        S::ChunkBatchReceived(play::ChunkBatchReceived {
+                            chunks_per_tick: 20.0,
+                        })
+                        .encode(),
+                    )?;
+                    if chunks >= 9 && placed.is_none() {
+                        placed = Some(None);
+                        bot.send(S::PlayerLoaded(Empty).encode())?;
+                        bot.send(
+                            S::MovePlayerPosRot(play::MovePlayerPosRot {
+                                x: 9.5,
+                                y: f64::from(MIN_Y + 5),
+                                z: 9.5,
+                                yaw: 90.0,
+                                pitch: 10.0,
+                                flags: 1,
+                            })
+                            .encode(),
+                        )?;
+                        bot.send(
+                            S::UseItemOn(play::UseItemOn {
+                                hand: 0,
+                                pos: [9, MIN_Y + 4, 9],
+                                face: 1,
+                                cursor: [0.5, 1.0, 0.5],
+                                inside: false,
+                                world_border: false,
+                                sequence: 77,
+                            })
+                            .encode(),
+                        )?;
+                    }
+                }
+                C::BlockUpdate(u) => placed = Some(Some((u.pos, u.state))),
+                C::BlockChangedAck(a) if a.sequence == 77 => break,
+                _ => {}
+            }
+        }
+        assert!(login, "no login packet");
+        Ok((payment, placed.flatten()))
+    });
+    assert!(payment.contains(&DIAMOND_26_2), "{payment:?}");
+    assert!(!payment.contains(&DIAMOND_26_4), "{payment:?}");
+    assert_eq!(placed, Some(([9, MIN_Y + 5, 9], STONE as i32)));
+    assert_eq!(play.placed.len(), 1);
+}
+
+/// The serverbound packets whose layout 26.3 changed reach the game from a 26.2 client as 26.3's: its
+/// teleport confirmations (the id alone) are taken, so its walk counts; its digging actions past 0 are one
+/// up (start 0 stays 0, stop 2 is 3); its main-hand swing is a punch and its off-hand swing nothing.
+#[test]
+fn a_26_2_clients_walk_dig_swing_and_teleport_confirmations_read_as_26_3s() {
+    let Some(resources) = resources() else {
+        return;
+    };
+    // 26.2's serverbound ids (play) of the packets whose layout changed.
+    const ACCEPT_TELEPORTATION_26_2: i32 = 0;
+    const PLAYER_ACTION_26_2: i32 = 41;
+    const SWING_26_2: i32 = 63;
+    let net = NetConfig {
+        accept_older_clients: true,
+        older_clients_play: true,
+        ..NetConfig::loopback(0, "Test - World".into(), 8)
+    };
+    let mut s = server_with(&resources, net);
+    let port = s.hub.lan.port;
+    let below = [9, MIN_Y + 4, 9];
+    let walked = [9.5, f64::from(MIN_Y + 5), 9.5];
+    let (_bot, confirmed) = run(&mut s, move || {
+        let (mut bot, _) = join_with(ServerVersion::V26_2, port, "Old", true)?
+            .map_err(|r| format!("refused: {r}"))?;
+        let (mut confirmed, mut chunks, mut sent) = (0, 0, false);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let (id, payload) = bot.recv()?;
+            // The command tree has argument nodes the client side does not decode.
+            if id == horizon_protocol::ids::play::clientbound::COMMANDS {
+                continue;
+            }
+            // The packets written in 26.2's layout, which the pinned readers don't read.
+            {
+                use horizon_protocol::ids::play::clientbound as cb;
+                if id == cb::LEVEL_CHUNK_WITH_LIGHT {
+                    chunks += 1;
+                }
+                if matches!(
+                    id,
+                    cb::LEVEL_CHUNK_WITH_LIGHT
+                        | cb::LIGHT_UPDATE
+                        | cb::LEVEL_PARTICLES
+                        | cb::EXPLODE
+                        | cb::MOVE_ENTITY_POS
+                        | cb::MOVE_ENTITY_POS_ROT
+                        | cb::MOVE_ENTITY_ROT
+                        | cb::ENTITY_POSITION_SYNC
+                        | cb::ANIMATE
+                        | cb::RECIPE_BOOK_ADD
+                        | cb::UPDATE_ADVANCEMENTS
+                ) {
+                    continue;
+                }
+            }
+            match C::decode(id, &payload).map_err(|e| format!("packet {id}: {e}"))? {
+                C::PlayerPosition(p) => {
+                    let mut w = horizon_protocol::buf::Writer::new();
+                    w.varint(p.teleport);
+                    bot.send_raw(ACCEPT_TELEPORTATION_26_2, &w.data)?;
+                    confirmed += 1;
+                }
+                C::ChunkBatchFinished(_) => {
+                    bot.send(
+                        S::ChunkBatchReceived(play::ChunkBatchReceived {
+                            chunks_per_tick: 20.0,
+                        })
+                        .encode(),
+                    )?;
+                }
+                C::BlockChangedAck(a) if a.sequence == 77 => break,
+                _ => {}
+            }
+            if chunks >= 9 && confirmed > 0 && !sent {
+                sent = true;
+                bot.send(S::PlayerLoaded(Empty).encode())?;
+                // A walk from the spawn (8.5, 8.5), on the stone: one move, as vanilla kicks a second in a tick.
+                bot.send(
+                    S::MovePlayerPos(play::MovePlayerPos {
+                        x: walked[0],
+                        y: walked[1],
+                        z: walked[2],
+                        flags: 1,
+                    })
+                    .encode(),
+                )?;
+                // Start and stop destroying the block below, as 26.2 numbers the actions.
+                for (action, sequence) in [(0, 5), (2, 6)] {
+                    let mut w = horizon_protocol::buf::Writer::new();
+                    w.varint(action);
+                    w.i64(horizon_protocol::buf::pack_block_pos(below));
+                    w.u8(1);
+                    w.varint(sequence);
+                    bot.send_raw(PLAYER_ACTION_26_2, &w.data)?;
+                }
+                // A main-hand swing, then an off-hand one.
+                bot.send_raw(SWING_26_2, &[0])?;
+                bot.send_raw(SWING_26_2, &[1])?;
+                // Its acknowledgement says the hub has handled everything before it.
+                bot.send(
+                    S::UseItemOn(play::UseItemOn {
+                        hand: 0,
+                        pos: [12, MIN_Y + 4, 12],
+                        face: 1,
+                        cursor: [0.5, 1.0, 0.5],
+                        inside: false,
+                        world_border: false,
+                        sequence: 77,
+                    })
+                    .encode(),
+                )?;
+            }
+        }
+        assert!(sent, "the client never got its chunks");
+        // The bot is kept, so its guest stays to be looked at.
+        Ok((bot, confirmed))
+    });
+    assert!(confirmed > 0, "no teleport to confirm");
+    let g = &s.hub.guests[0];
+    assert!(g.left_reason.is_empty(), "{}", g.left_reason);
+    assert_eq!(g.position, walked, "the walk was not taken");
+    let actions: Vec<i32> = s
+        .packets
+        .iter()
+        .filter_map(|p| match p {
+            S::PlayerAction(a) if a.pos == below => Some(a.action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, [0, 3]);
+    let punches = s
+        .packets
+        .iter()
+        .filter(|p| matches!(p, S::Punch(_)))
+        .count();
+    assert_eq!(punches, 1);
+}
+
+/// A client of each older release the adapter knows (26.3 down to 1.20.5) gets past configuration and is sent chunks without being
+/// disconnected, on a server that accepts older clients.
+#[test]
+fn older_clients_of_each_release_join_and_are_sent_chunks() {
+    let Some(resources) = resources() else {
+        return;
+    };
+    for version in [
+        ServerVersion::V26_3,
+        ServerVersion::V26_1,
+        ServerVersion::V1_21_11,
+        ServerVersion::V1_21_10,
+        ServerVersion::V1_21_8,
+        ServerVersion::V1_21_6,
+        ServerVersion::V1_21_5,
+        ServerVersion::V1_21_4,
+        ServerVersion::V1_21_3,
+        ServerVersion::V1_21_1,
+        ServerVersion::V1_20_6,
+    ] {
+        let net = NetConfig {
+            accept_older_clients: true,
+            older_clients_play: true,
+            ..NetConfig::loopback(0, "Test - World".into(), 8)
+        };
+        let mut s = server_with(&resources, net);
+        let port = s.hub.lan.port;
+        let chunks = run(&mut s, move || {
+            let (mut bot, _) = join_with(version, port, "Old", true)
+                .map_err(|e| format!("{}: join: {e}", version.name()))?
+                .map_err(|r| format!("refused: {r}"))?;
+            let mut chunks = 0;
+            let mut last = -1;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && chunks < 9 {
+                let (id, _) = bot
+                    .recv()
+                    .map_err(|e| format!("{} after packet {last}: {e}", version.name()))?;
+                last = id;
+                use horizon_protocol::ids::play::clientbound as cb;
+                if id == cb::DISCONNECT {
+                    return Err("disconnected".into());
+                }
+                if id == cb::LEVEL_CHUNK_WITH_LIGHT {
+                    chunks += 1;
+                }
+            }
+            Ok(chunks)
+        });
+        assert!(chunks > 0, "{}: no chunks", version.name());
+    }
 }

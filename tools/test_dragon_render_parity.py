@@ -26,8 +26,11 @@ def main():
     harness.java_run(build, classes, dependencies, 'VanillaDragonRenderOracle', [build / 'client.json'], 'client')
     (build / 'rust.json').unlink(missing_ok=True)
     harness.run_logged(
-        ['cargo', 'test', '--locked', '-p', 'horizon-client', '--bin', 'horizon-client',
-         'game::dragon::tests::', '--', '--include-ignored'],
+        ['cargo', 'test', '--locked', '-p', 'horizon-client', '--lib',
+         '--', '--include-ignored', '--exact',
+         # The module's daily tests need the prepared resources and run with the daily tests.
+         'game::dragon::tests::dragon_render_parity_fixture',
+         'game::dragon::tests::dying_dragons_keep_their_flight_pose_between_frames'],
         build, 'rust', env=dict(os.environ, HORIZON_DRAGON_RENDER_OUTPUT=str(build / 'rust.json')))
     expected = json.loads((build / 'client.json').read_text())
     actual = json.loads((build / 'rust.json').read_text())
@@ -44,7 +47,7 @@ def main():
     lab.write_json(report, dict(schema=1, minecraft=lock['minecraft']['version'], cases=8, vertices=vertices,
                                scope='Death-ray triangle positions, counts and RGBA gradients; no framebuffer comparison.',
                                sources_sha256=base.source_hashes([
-                                   oracle, __file__, lab.ROOT / 'crates/horizon-client/src/game/dragon.rs',
+                                   oracle, __file__, lab.ROOT / 'crates/horizon-client/src/game/mobs/dragon.rs',
                                    lab.ROOT / 'crates/horizon-client-render/src/gfx.rs',
                                    lab.ROOT / 'crates/horizon-client-render/src/gfx/oit_features.rs',
                                    lab.ROOT / 'crates/horizon-client-render/src/entity.wgsl'])))

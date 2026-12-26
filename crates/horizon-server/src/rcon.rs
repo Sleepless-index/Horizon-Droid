@@ -6,20 +6,22 @@
 //!
 //! Where it differs from vanilla, on purpose: a packet is read from the stream (vanilla takes one `read` for
 //! one packet, so a command that TCP splits closes the connection), the password is compared in constant time,
-//! and a connection that hasn't logged in within [`LOGIN_WITHIN`] is closed, with at most [`MAX_CLIENTS`] open
-//! at once (vanilla has neither limit). A reply is cut in packets of 4096 characters, where vanilla cuts at
-//! 4096 UTF-16 units.
+//! a password shorter than [`MIN_PASSWORD_CHARS`] characters leaves RCON off with a warning (RCON travels in
+//! clear text, so a short one can be guessed from rotating addresses; the server and game still start), and a
+//! connection that hasn't logged in within [`LOGIN_WITHIN`] is closed, with at most [`MAX_CLIENTS`] open
+//! at once (vanilla has neither limit).
 
 use crate::{
     api::{Phase, Shared, same_token},
     engine,
     supervisor::note,
 };
-use horizon_server_files::properties::{ServerProperties, SystemEntropy};
+use horizon_platform::server_files::properties::{ServerProperties, SystemEntropy};
+use horizon_server_launch::config;
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
         Arc,
@@ -41,12 +43,25 @@ const RESPONSE: i32 = 0;
 const AUTH_FAILURE: i32 = -1;
 /// `RconClient.buf`: the most a request takes, the length included.
 const MAX_REQUEST: usize = 1460;
-/// The characters of a reply in one packet (`sendCmdResponse`).
+/// The UTF-16 units of a reply in one packet (`sendCmdResponse`).
 const CHUNK: usize = 4096;
 /// How long a connection may take to log in.
 const LOGIN_WITHIN: Duration = Duration::from_secs(30);
 /// The connections open at once.
 const MAX_CLIENTS: usize = 16;
+/// The connections one address may hold of them: one client can't take every place, idle, and keep
+/// the operator's own RCON client out.
+const PER_ADDRESS: usize = 4;
+/// The shortest password RCON accepts, as for the API token (`api.token`): RCON is clear text and binds
+/// every address when `server-ip` is empty, so a short password would be guessable despite the throttling
+/// below. Shorter leaves RCON off (see [`setup`]), it does not stop the server.
+const MIN_PASSWORD_CHARS: usize = 16;
+/// How long a refused login waits before its connection closes: one guess per connection, and a
+/// connection's place stays taken meanwhile, so the most connections at once also bound how fast
+/// passwords can be tried.
+const REFUSED_PAUSE: Duration = Duration::from_secs(1);
+/// The most one write to a client may block: each write, not a whole answer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Settings {
     host: String,
@@ -63,8 +78,8 @@ enum Setup {
     On(Settings),
 }
 
-fn setup(dir: &Path) -> Result<Setup, String> {
-    let file = crate::config::read_properties(&dir.join(crate::config::PROPERTIES))?;
+fn setup(dir: &Path, config: &config::Config) -> Result<Setup, String> {
+    let file = config::read_properties(&dir.join(config::PROPERTIES))?;
     let p = ServerProperties::new(file, &mut SystemEntropy::default())?;
     if !p.enable_rcon {
         return Ok(Setup::Off);
@@ -80,11 +95,25 @@ fn setup(dir: &Path) -> Result<Setup, String> {
             "No rcon password set in server.properties, rcon disabled!".into(),
         ));
     }
+    // Enforced here, where the empty password and the bad port already are, rather than by refusing the
+    // whole server at config load: an existing short password then only loses RCON (with this warning),
+    // while the server and game still start, and a password set straight in server.properties is held to
+    // the same rule as one in server.toml.
+    let password_chars = p.rcon_password.chars().count();
+    if password_chars < MIN_PASSWORD_CHARS {
+        return Ok(Setup::Refused(format!(
+            "rcon.password must be {MIN_PASSWORD_CHARS} characters or more (it is {password_chars}), \
+             set a longer one in server.properties or as \"rcon.password\" in server.toml, rcon disabled!"
+        )));
+    }
+    // While the proxy is on, `server-ip` in the file is its private loopback
+    // rewrite for the game: RCON listens where `[server] bind` says.
+    let host = crate::proxy::public_ip(config, &p.server_ip);
     Ok(Setup::On(Settings {
-        host: if p.server_ip.is_empty() {
+        host: if host.is_empty() {
             "0.0.0.0".into()
         } else {
-            p.server_ip
+            host.to_owned()
         },
         port,
         password: p.rcon_password,
@@ -95,10 +124,11 @@ fn setup(dir: &Path) -> Result<Setup, String> {
 /// not a server that doesn't start.
 pub fn start(shared: Arc<Shared>) -> Result<Option<SocketAddr>, String> {
     // The file the game reads, as server.toml makes it.
-    crate::config::Config::load(&shared.dir)?
+    let config = config::Config::load(&shared.dir)?;
+    config
         .write_properties(&shared.dir)
         .map_err(|e| format!("server.properties: {e}"))?;
-    let settings = match setup(&shared.dir)? {
+    let settings = match setup(&shared.dir, &config)? {
         Setup::Off => return Ok(None),
         Setup::Refused(why) => {
             note(&shared, "WARN", &why);
@@ -126,6 +156,7 @@ pub fn start(shared: Arc<Shared>) -> Result<Option<SocketAddr>, String> {
         Limits {
             clients: MAX_CLIENTS,
             login: LOGIN_WITHIN,
+            refused: REFUSED_PAUSE,
         },
         move |line| run_on_game(&game, line),
         move |message| note(&log, "WARN", message),
@@ -133,6 +164,12 @@ pub fn start(shared: Arc<Shared>) -> Result<Option<SocketAddr>, String> {
     .map_err(|e| format!("RCON: {e}"))?;
     note(&shared, "INFO", &format!("RCON running on {host}:{port}"));
     Ok(Some(address))
+}
+
+/// The control request that runs `line` as an RCON command: the console's, with the `Rcon` source
+/// (`RconConsoleSource`), so the operators hear of it when `broadcast-rcon-to-ops` is on.
+fn control_request(line: &str) -> String {
+    format!("rcon {}", line.trim_start_matches('/'))
 }
 
 /// What the game's console printed for `line`, or why it couldn't run it. The lines are joined as they are in
@@ -148,7 +185,7 @@ fn run_on_game(shared: &Shared, line: &str) -> Result<String, String> {
         return Err("the game isn't running right now".into());
     }
     let reply = engine::Control::connect(&shared.dir)
-        .and_then(|mut game| game.ask(&format!("console {}", line.trim_start_matches('/'))))
+        .and_then(|mut game| game.ask(&control_request(line)))
         .map_err(|e| format!("the game didn't answer: {e}"))?;
     if let Some(error) = reply["error"].as_str() {
         return Err(error.to_owned());
@@ -166,14 +203,72 @@ struct Limits {
     clients: usize,
     /// How long a connection may take to log in.
     login: Duration,
+    /// How long a refused login waits before its connection closes.
+    refused: Duration,
+}
+
+/// The address a client's connections count under: IPv4 (including IPv4-mapped IPv6), or an
+/// IPv6 address's /64 prefix, so rotating addresses inside one /64 cannot hold every RCON slot.
+fn rate_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
 }
 
 /// Frees a connection's place when its thread ends.
-struct Place(Arc<AtomicUsize>);
+/// A connection's place: one of the [`Limits::clients`], and one of its address's [`PER_ADDRESS`].
+struct Place {
+    open: Arc<AtomicUsize>,
+    per_address: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    address: IpAddr,
+}
+
+impl Place {
+    fn take(
+        open: &Arc<AtomicUsize>,
+        per_address: &Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+        address: IpAddr,
+        clients: usize,
+    ) -> Option<Self> {
+        let address = rate_key(address);
+        let mut per = per_address.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = per.entry(address).or_default();
+        if *mine >= PER_ADDRESS {
+            return None;
+        }
+        if open.fetch_add(1, Ordering::SeqCst) >= clients {
+            open.fetch_sub(1, Ordering::SeqCst);
+            if *mine == 0 {
+                per.remove(&address);
+            }
+            return None;
+        }
+        *mine += 1;
+        Some(Self {
+            open: open.clone(),
+            per_address: per_address.clone(),
+            address,
+        })
+    }
+}
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.open.fetch_sub(1, Ordering::SeqCst);
+        let mut per = self.per_address.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = per.get_mut(&self.address) {
+            *n -= 1;
+            if *n == 0 {
+                per.remove(&self.address);
+            }
+        }
     }
 }
 
@@ -187,15 +282,17 @@ fn serve(
 ) -> io::Result<()> {
     let (password, run, warn) = (Arc::new(password), Arc::new(run), Arc::new(warn));
     let open = Arc::new(AtomicUsize::new(0));
+    let per_address = Arc::default();
     thread::Builder::new().name("rcon".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
-            if open.fetch_add(1, Ordering::SeqCst) >= limits.clients {
-                open.fetch_sub(1, Ordering::SeqCst);
+            let address = stream
+                .peer_addr()
+                .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.ip());
+            let Some(place) = Place::take(&open, &per_address, address, limits.clients) else {
                 continue;
-            }
-            let place = Place(open.clone());
+            };
             let (password, run, warn) = (password.clone(), run.clone(), warn.clone());
-            let login = limits.login;
+            let (login, refused) = (limits.login, limits.refused);
             let _ = thread::Builder::new()
                 .name("rcon-client".into())
                 .spawn(move || {
@@ -206,7 +303,7 @@ fn serve(
                         .peer_addr()
                         .map_or_else(|_| "?".into(), |a| a.ip().to_string());
                     // The client going away, or sending what isn't RCON, ends its connection.
-                    let _ = client(&mut stream, &password, login, &*run, &|why| {
+                    let _ = client(&mut stream, &password, login, refused, &*run, &|why| {
                         warn(&format!("RCON {why} from {from}"));
                     });
                 });
@@ -216,14 +313,21 @@ fn serve(
 }
 
 /// One connection: login and commands until the client leaves, or sends what vanilla would close on.
+/// A refused login ends it (after `refused`): vanilla keeps the connection open for another guess,
+/// which made thousands of guesses a second possible with a few connections; standard RCON clients
+/// connect again after a refusal.
 fn client(
     stream: &mut TcpStream,
     password: &str,
     login: Duration,
+    refused: Duration,
     run: &dyn Fn(&str) -> Result<String, String>,
     warn: &dyn Fn(&str),
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    // A peer that never reads would otherwise hold its place for good: once the socket's
+    // buffers fill, a write blocks and the login deadline is never looked at again.
+    stream.set_write_timeout(Some(login.min(SEND_TIMEOUT)))?;
     let deadline = Instant::now() + login;
     let mut authed = false;
     loop {
@@ -239,6 +343,9 @@ fn client(
                 } else {
                     warn("login refused");
                     send(stream, AUTH_FAILURE, AUTH_RESPONSE, "")?;
+                    // One guess per connection: another costs a new connection and its place.
+                    thread::sleep(refused);
+                    return Ok(());
                 }
             }
             EXEC if authed => {
@@ -328,15 +435,19 @@ fn send(stream: &mut TcpStream, id: i32, kind: i32, text: &str) -> io::Result<()
     stream.write_all(&encode(id, kind, text))
 }
 
-/// A command's output in packets of [`CHUNK`] characters: `sendCmdResponse` sends one, even when it is empty.
+/// A command's output in packets of [`CHUNK`] UTF-16 units: `sendCmdResponse` cuts the Java string
+/// with `substring`, so a character outside the BMP (two units) can straddle a cut, and
+/// `String.getBytes(UTF_8)` then writes each lone half as `?`. It sends one packet, even when the
+/// output is empty.
 fn send_output(stream: &mut TcpStream, id: i32, output: &str) -> io::Result<()> {
-    let mut rest = output;
+    let units: Vec<u16> = output.encode_utf16().collect();
+    let mut rest = units.as_slice();
     loop {
-        let end = rest
-            .char_indices()
-            .nth(CHUNK)
-            .map_or(rest.len(), |(i, _)| i);
-        send(stream, id, RESPONSE, &rest[..end])?;
+        let end = rest.len().min(CHUNK);
+        let text: String = char::decode_utf16(rest[..end].iter().copied())
+            .map(|unit| unit.unwrap_or('?'))
+            .collect();
+        send(stream, id, RESPONSE, &text)?;
         rest = &rest[end..];
         if rest.is_empty() {
             return Ok(());
@@ -347,6 +458,15 @@ fn send_output(stream: &mut TcpStream, id: i32, output: &str) -> io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password of [`MIN_PASSWORD_CHARS`] characters or more, as RCON now requires.
+    const PASSWORD: &str = "hunter2-hunter2-hunter2";
+
+    #[test]
+    fn a_command_goes_to_the_game_as_an_rcon_one_without_its_slash() {
+        assert_eq!(control_request("/say hi"), "rcon say hi");
+        assert_eq!(control_request("time set day"), "rcon time set day");
+    }
 
     /// A reply: its request id, type and payload.
     fn reply(stream: &mut TcpStream) -> (i32, i32, String) {
@@ -368,11 +488,13 @@ mod tests {
         let log = warned.clone();
         serve(
             listener,
-            "hunter2".into(),
+            PASSWORD.into(),
             limits,
             |line| match line {
                 "boom" => Err("it blew up".into()),
                 "long" => Ok("é".repeat(CHUNK + 5)),
+                // 4095 units, then a pair (a non-BMP character is two UTF-16 units), then one more.
+                "emoji" => Ok(format!("{}😀b", "a".repeat(CHUNK - 1))),
                 "silent" => Ok(String::new()),
                 line => Ok(format!("echo:{line}")),
             },
@@ -382,11 +504,23 @@ mod tests {
         (address, warned)
     }
 
+    /// The test pause after a refused login.
+    const PAUSE: Duration = Duration::from_millis(200);
+
     fn limits() -> Limits {
         Limits {
             clients: MAX_CLIENTS,
             login: LOGIN_WITHIN,
+            refused: PAUSE,
         }
+    }
+
+    /// Whether the server closed `stream` (reads end), and how long that took.
+    fn closed(stream: &mut TcpStream) -> (bool, Duration) {
+        let start = Instant::now();
+        let mut byte = [0; 1];
+        let ended = matches!(stream.read(&mut byte), Ok(0));
+        (ended, start.elapsed())
     }
 
     fn connect(address: SocketAddr) -> TcpStream {
@@ -395,6 +529,34 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         stream
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_is_dropped_at_the_write_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let second = Duration::from_secs(1);
+            let run = |_: &str| Ok("x".repeat(CHUNK));
+            let why = client(&mut stream, PASSWORD, second, second, &run, &|_| {});
+            done.send(why.map_err(|error| error.kind())).unwrap();
+        });
+        // Logged in, so there is no login deadline left: only a blocked write can end this.
+        thread::spawn(move || {
+            let _ = peer.write_all(&encode(1, AUTH, PASSWORD));
+            let flood = encode(2, EXEC, "x").repeat(1024);
+            while peer.write_all(&flood).is_ok() {}
+        });
+        let why = ended.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            matches!(
+                why,
+                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
+            "{why:?}"
+        );
     }
 
     #[test]
@@ -412,26 +574,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_session_logs_in_and_runs_commands() {
         let (address, warned) = server(limits());
         let mut rcon = connect(address);
-        // A command before the login, and a wrong password: refused, and the connection stays open.
+        // A command before the login: refused, and the connection stays open.
         rcon.write_all(&encode(1, EXEC, "list")).unwrap();
         assert_eq!(
             reply(&mut rcon),
             (AUTH_FAILURE, AUTH_RESPONSE, String::new())
         );
-        rcon.write_all(&encode(2, AUTH, "hunter3")).unwrap();
-        assert_eq!(
-            reply(&mut rcon),
-            (AUTH_FAILURE, AUTH_RESPONSE, String::new())
-        );
-        rcon.write_all(&encode(3, AUTH, "")).unwrap();
-        assert_eq!(
-            reply(&mut rcon),
-            (AUTH_FAILURE, AUTH_RESPONSE, String::new())
-        );
-        rcon.write_all(&encode(4, AUTH, "hunter2")).unwrap();
+        // A wrong password, or an empty one: refused, and that connection closes after the pause.
+        for password in ["hunter3", ""] {
+            rcon.write_all(&encode(2, AUTH, password)).unwrap();
+            assert_eq!(
+                reply(&mut rcon),
+                (AUTH_FAILURE, AUTH_RESPONSE, String::new())
+            );
+            let (ended, after) = closed(&mut rcon);
+            assert!(ended, "a refused login ends its connection");
+            assert!(
+                after >= PAUSE / 2,
+                "closed after the pause, not at once: {after:?}"
+            );
+            rcon = connect(address);
+        }
+        rcon.write_all(&encode(4, AUTH, PASSWORD)).unwrap();
         assert_eq!(reply(&mut rcon), (4, AUTH_RESPONSE, String::new()));
         rcon.write_all(&encode(5, EXEC, "say hi")).unwrap();
         assert_eq!(reply(&mut rcon), (5, RESPONSE, "echo:say hi".into()));
@@ -448,11 +616,10 @@ mod tests {
             reply(&mut rcon),
             (8, RESPONSE, "Unknown request fffffffe".into())
         );
-        // A login that fails takes the login back.
+        // A login that fails takes the login back, and ends the connection.
         rcon.write_all(&encode(9, AUTH, "nope")).unwrap();
         assert_eq!(reply(&mut rcon).0, AUTH_FAILURE);
-        rcon.write_all(&encode(10, EXEC, "list")).unwrap();
-        assert_eq!(reply(&mut rcon).0, AUTH_FAILURE);
+        assert!(closed(&mut rcon).0);
         assert_eq!(
             warned.lock().unwrap().len(),
             3,
@@ -461,10 +628,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_long_output_comes_in_packets_of_4096_characters() {
         let (address, _) = server(limits());
         let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
+        rcon.write_all(&encode(1, AUTH, PASSWORD)).unwrap();
         reply(&mut rcon);
         rcon.write_all(&encode(2, EXEC, "long")).unwrap();
         let first = reply(&mut rcon);
@@ -476,11 +644,28 @@ mod tests {
         assert_eq!((second.0, second.2.chars().count()), (2, 5));
     }
 
+    /// `sendCmdResponse` cuts the output with `String.substring` at 4096 UTF-16 units, so a pair that
+    /// straddles the cut is split, and `String.getBytes(UTF_8)` writes each lone half as `?`.
     #[test]
+    #[ignore = "daily"]
+    fn an_output_is_cut_at_4096_utf16_units_and_a_split_pair_becomes_question_marks() {
+        let (address, _) = server(limits());
+        let mut rcon = connect(address);
+        rcon.write_all(&encode(1, AUTH, PASSWORD)).unwrap();
+        reply(&mut rcon);
+        rcon.write_all(&encode(2, EXEC, "emoji")).unwrap();
+        let first = reply(&mut rcon);
+        let second = reply(&mut rcon);
+        assert_eq!(first, (2, RESPONSE, format!("{}?", "a".repeat(4095))));
+        assert_eq!(second, (2, RESPONSE, "?b".to_owned()));
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_packet_split_by_tcp_is_one_request() {
         let (address, _) = server(limits());
         let mut rcon = connect(address);
-        let login = encode(1, AUTH, "hunter2");
+        let login = encode(1, AUTH, PASSWORD);
         let (head, tail) = login.split_at(6);
         rcon.write_all(head).unwrap();
         rcon.flush().unwrap();
@@ -496,6 +681,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn what_vanilla_closes_on_closes() {
         let (address, _) = server(limits());
         // A length under 10, over what vanilla's buffer takes, or negative.
@@ -512,7 +698,7 @@ mod tests {
         }
         // The largest request takes.
         let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
+        rcon.write_all(&encode(1, AUTH, PASSWORD)).unwrap();
         reply(&mut rcon);
         let command = "x".repeat(MAX_REQUEST - 14);
         rcon.write_all(&encode(2, EXEC, &command)).unwrap();
@@ -520,10 +706,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_connection_that_does_not_log_in_is_closed() {
         let (address, _) = server(Limits {
             clients: 1,
             login: Duration::from_secs(1),
+            refused: PAUSE,
         });
         let mut idle = connect(address);
         // The only place is taken: the next connection is closed at once.
@@ -533,8 +721,78 @@ mod tests {
         assert!(matches!(idle.read(&mut byte), Ok(0) | Err(_)));
         // Its place is free again.
         let mut again = connect(address);
-        again.write_all(&encode(1, AUTH, "hunter2")).unwrap();
+        again.write_all(&encode(1, AUTH, PASSWORD)).unwrap();
         assert_eq!(reply(&mut again).0, 1);
+    }
+
+    #[test]
+    fn one_address_takes_only_its_share_of_places() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let per_address = Arc::default();
+        let (a, b) = (
+            std::net::IpAddr::from([198, 51, 100, 1]),
+            std::net::IpAddr::from([198, 51, 100, 2]),
+        );
+        let held: Vec<_> = (0..10)
+            .filter_map(|_| Place::take(&open, &per_address, a, MAX_CLIENTS))
+            .collect();
+        assert_eq!(held.len(), PER_ADDRESS);
+        assert!(
+            Place::take(&open, &per_address, b, MAX_CLIENTS).is_some(),
+            "another address"
+        );
+        drop(held);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert!(per_address.lock().unwrap().is_empty());
+        // The global cap still holds across addresses.
+        let many: Vec<_> = (0..40u8)
+            .filter_map(|n| {
+                Place::take(
+                    &open,
+                    &per_address,
+                    std::net::IpAddr::from([10, 0, 0, n]),
+                    3,
+                )
+            })
+            .collect();
+        assert_eq!(many.len(), 3);
+    }
+
+    #[test]
+    fn ipv6_addresses_share_a_64_bucket_and_mapped_ipv4_shares_with_ipv4() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let per_address = Arc::default();
+        // Distinct host IDs within the same /64 share PER_ADDRESS.
+        let same_block: Vec<_> = (1u16..=10)
+            .filter_map(|host| {
+                let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, host));
+                Place::take(&open, &per_address, ip, MAX_CLIENTS)
+            })
+            .collect();
+        assert_eq!(same_block.len(), PER_ADDRESS);
+        // A different /64 gets its own bucket.
+        let other_block = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1));
+        let other = Place::take(&open, &per_address, other_block, MAX_CLIENTS);
+        assert!(other.is_some(), "a different /64 gets its own bucket");
+        drop(same_block);
+        drop(other);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert!(per_address.lock().unwrap().is_empty());
+
+        // An IPv4-mapped IPv6 address shares its bucket with the plain IPv4 address.
+        let v4 = std::net::Ipv4Addr::new(198, 51, 100, 7);
+        let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+        let plain = IpAddr::V4(v4);
+        let half = PER_ADDRESS / 2;
+        let mut held: Vec<_> = (0..half)
+            .filter_map(|_| Place::take(&open, &per_address, plain, MAX_CLIENTS))
+            .collect();
+        held.extend((0..10).filter_map(|_| Place::take(&open, &per_address, mapped, MAX_CLIENTS)));
+        assert_eq!(held.len(), PER_ADDRESS);
+        assert!(Place::take(&open, &per_address, plain, MAX_CLIENTS).is_none());
+        drop(held);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+        assert!(per_address.lock().unwrap().is_empty());
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -546,46 +804,61 @@ mod tests {
     }
 
     fn properties(dir: &Path, text: &str) {
-        std::fs::write(dir.join(crate::config::PROPERTIES), text).unwrap();
+        std::fs::write(dir.join(config::PROPERTIES), text).unwrap();
     }
 
     #[test]
     fn server_properties_turn_it_on_as_vanilla_reads_them() {
         let dir = scratch("setup");
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        let loaded = || config::Config::load(&dir).unwrap();
         properties(&dir, "motd=hi\n");
-        assert!(matches!(setup(&dir), Ok(Setup::Off)));
-        properties(&dir, "enable-rcon=true\nrcon.password=pw\n");
-        let Ok(Setup::On(on)) = setup(&dir) else {
+        assert!(matches!(setup(&dir, &loaded()), Ok(Setup::Off)));
+        // Exactly 16 characters is accepted.
+        properties(&dir, "enable-rcon=true\nrcon.password=1234567890123456\n");
+        let Ok(Setup::On(on)) = setup(&dir, &loaded()) else {
             panic!("on")
         };
         assert_eq!(
             (on.host.as_str(), on.port, on.password.as_str()),
-            ("0.0.0.0", 25575, "pw")
+            ("0.0.0.0", 25575, "1234567890123456")
         );
         properties(
             &dir,
-            "enable-rcon=true\nrcon.password=pw\nrcon.port=25600\nserver-ip=127.0.0.1\n",
+            "enable-rcon=true\nrcon.password=1234567890123456\nrcon.port=25600\nserver-ip=127.0.0.1\n",
         );
-        let Ok(Setup::On(on)) = setup(&dir) else {
+        let Ok(Setup::On(on)) = setup(&dir, &loaded()) else {
             panic!("on")
         };
         assert_eq!((on.host.as_str(), on.port), ("127.0.0.1", 25600));
         for (text, warning) in [
             (
-                "enable-rcon=true\nrcon.password=pw\nrcon.port=0\n",
+                "enable-rcon=true\nrcon.password=1234567890123456\nrcon.port=0\n",
                 "Invalid rcon port 0 found in server.properties, rcon disabled!",
             ),
             (
-                "enable-rcon=true\nrcon.password=pw\nrcon.port=65536\n",
+                "enable-rcon=true\nrcon.password=1234567890123456\nrcon.port=65536\n",
                 "Invalid rcon port 65536 found in server.properties, rcon disabled!",
             ),
             (
                 "enable-rcon=true\n",
                 "No rcon password set in server.properties, rcon disabled!",
             ),
+            // Shorter than 16 characters (an existing weak password included): refused, but the
+            // `Refused` is only RCON off with this warning, so the server itself still starts.
+            (
+                "enable-rcon=true\nrcon.password=pw\n",
+                "rcon.password must be 16 characters or more (it is 2), set a longer one in \
+                 server.properties or as \"rcon.password\" in server.toml, rcon disabled!",
+            ),
+            (
+                "enable-rcon=true\nrcon.password=123456789012345\n",
+                "rcon.password must be 16 characters or more (it is 15), set a longer one in \
+                 server.properties or as \"rcon.password\" in server.toml, rcon disabled!",
+            ),
         ] {
             properties(&dir, text);
-            let Ok(Setup::Refused(why)) = setup(&dir) else {
+            let Ok(Setup::Refused(why)) = setup(&dir, &loaded()) else {
                 panic!("refused: {text}")
             };
             assert_eq!(why, warning);
@@ -593,12 +866,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The game's control endpoint, as far as `console` goes: it answers `say hi` and fails on `fail`.
+    /// While `[proxy]` is on, `server.properties` holds the game's loopback
+    /// rewrite; RCON still listens where `[server] bind` says.
+    #[test]
+    fn a_proxy_keeps_rcon_on_the_public_address() {
+        let dir = scratch("proxy");
+        properties(&dir, "enable-rcon=true\nrcon.password=1234567890123456\n");
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        let mut config = config::Config::load(&dir).unwrap();
+        config.server.bind = "0.0.0.0".into();
+        config.proxy.enabled = true;
+        config.proxy.game_port = 25599;
+        config.write_properties(&dir).unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join(config::PROPERTIES))
+                .unwrap()
+                .contains("server-ip=127.0.0.1"),
+            "the game's file holds the private rewrite"
+        );
+        let Ok(Setup::On(on)) = setup(&dir, &config) else {
+            panic!("on")
+        };
+        assert_eq!(on.host, "0.0.0.0", "the public bind, not the loopback");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The game's control endpoint, as far as `rcon` goes: it answers `say hi` and fails on `fail`.
     fn game(dir: &Path) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::fs::write(
-            engine::control_path(dir),
+            horizon_server_launch::control_path(dir),
             format!("{{\"port\":{port},\"token\":\"t\"}}"),
         )
         .unwrap();
@@ -609,7 +907,7 @@ mod tests {
                 while let Some(Ok(line)) = lines.next() {
                     let answer = match line.as_str() {
                         "auth t" => "{\"ok\":true}",
-                        "console say hi" => "{\"output\":[\"[Server] \",\"hi\"]}",
+                        "rcon say hi" => "{\"output\":[\"[Server] \",\"hi\"]}",
                         _ => "{\"error\":\"unknown request\"}",
                     };
                     let _ = writeln!(stream, "{answer}");
@@ -619,7 +917,8 @@ mod tests {
     }
 
     #[test]
-    fn a_command_goes_to_the_game_as_cmd_sends_it() {
+    #[ignore = "daily"]
+    fn a_command_goes_to_the_game_as_an_rcon_request_that_says_what_the_console_says() {
         let dir = scratch("game");
         game(&dir);
         let shared = Shared::with_install(&dir, None);
@@ -648,6 +947,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn server_toml_starts_it() {
         let dir = scratch("start");
         game(&dir);
@@ -658,7 +958,7 @@ mod tests {
             .port();
         // The dotted keys are quoted in TOML.
         // `[server] bind` is `server-ip`, the address RCON listens on too.
-        let toml = crate::config::TEMPLATE
+        let toml = config::TEMPLATE
             .replacen("bind = \"\"", "bind = \"127.0.0.1\"", 1)
             .replace(
                 "[properties]
@@ -667,17 +967,17 @@ mod tests {
                     "[properties]
 enable-rcon = true
 \"rcon.port\" = {port}
-\"rcon.password\" = \"hunter2\"
+\"rcon.password\" = \"{PASSWORD}\"
 "
                 ),
             );
-        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        std::fs::write(dir.join(config::FILE), toml).unwrap();
         let shared = Shared::with_install(&dir, None);
         shared.set_phase(Phase::Running);
         let address = start(shared.clone()).unwrap().expect("RCON is on");
         assert_eq!(address, SocketAddr::from(([127, 0, 0, 1], port)));
         let mut rcon = connect(address);
-        rcon.write_all(&encode(1, AUTH, "hunter2")).unwrap();
+        rcon.write_all(&encode(1, AUTH, PASSWORD)).unwrap();
         assert_eq!(reply(&mut rcon), (1, AUTH_RESPONSE, String::new()));
         rcon.write_all(&encode(2, EXEC, "say hi")).unwrap();
         assert_eq!(reply(&mut rcon), (2, RESPONSE, "[Server] hi".into()));

@@ -5,12 +5,9 @@
 //! process's memory: it is never logged, printed or written anywhere.
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex, OnceLock, TryLockError},
+    time::{Duration, Instant, SystemTime},
 };
-
-#[cfg(not(target_os = "android"))]
-use std::sync::OnceLock;
 
 /// MinecraftServicesEnvironment.PROD.
 pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
@@ -23,7 +20,6 @@ pub struct AuthSession {
     pub uuid: u128,
     pub xuid: Option<String>,
     access_token: String,
-    ely: bool,
 }
 impl std::fmt::Debug for AuthSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,8 +47,11 @@ impl AuthSession {
             uuid,
             xuid: None,
             access_token: access_token.to_owned(),
-            ely: false,
         }
+    }
+
+    pub fn access_token(&self) -> &str {
+        &self.access_token
     }
     /// The session file's JSON: {"name", "uuid", "access_token", "user_type": "msa", "xuid"}.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -69,15 +68,14 @@ impl AuthSession {
         let access_token = field("access_token")
             .filter(|t| !t.is_empty())
             .ok_or("the session has no access token")?;
-        if field("user_type").is_some_and(|t| t != "msa" && t != "ely") {
-            return Err("the session has an unsupported account provider".into());
+        if field("user_type").is_some_and(|t| t != "msa") {
+            return Err("the session is not a Microsoft account session".into());
         }
         Ok(Self {
             name: name.to_owned(),
             uuid,
             xuid: field("xuid").map(str::to_owned),
             access_token: access_token.to_owned(),
-            ely: field("user_type") == Some("ely"),
         })
     }
     /// Read the session file the launcher wrote and delete it at once. It
@@ -107,38 +105,38 @@ impl AuthSession {
         let _ = std::fs::remove_file(path);
         Self::parse(&text.map_err(|e| format!("{}: {e}", path.display()))?)
     }
+    /// The access token's expiry (its JWT `exp`) has passed, or is a minute away: the session
+    /// service would refuse it. A token that doesn't read as a JWT counts as good: the server
+    /// says.
+    pub fn expired(&self) -> bool {
+        let exp = self
+            .access_token
+            .split('.')
+            .nth(1)
+            .and_then(|p| crate::skins::base64_decode(&p.replace('-', "+").replace('_', "/")))
+            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+            .and_then(|v| v.get("exp")?.as_u64());
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        exp.is_some_and(|exp| exp <= now + 60)
+    }
 }
 
-#[cfg(not(target_os = "android"))]
 static CURRENT: OnceLock<Arc<AuthSession>> = OnceLock::new();
-#[cfg(target_os = "android")]
-static CURRENT: std::sync::RwLock<Option<Arc<AuthSession>>> = std::sync::RwLock::new(None);
 
-/// The account this game was started with. Android can launch another game in
-/// the same process, so it replaces the previous game's session.
+/// The account this game was started with (set once at start).
 pub fn set_current(session: AuthSession) {
-    #[cfg(not(target_os = "android"))]
     let _ = CURRENT.set(Arc::new(session));
-    #[cfg(target_os = "android")]
-    {
-        *CURRENT.write().unwrap() = Some(Arc::new(session));
-    }
 }
 pub fn current() -> Option<Arc<AuthSession>> {
-    #[cfg(not(target_os = "android"))]
-    {
-        CURRENT.get().cloned()
-    }
-    #[cfg(target_os = "android")]
-    {
-        CURRENT.read().unwrap().clone()
-    }
+    CURRENT.get().cloned()
 }
-/// End the previous Android game's identity before parsing a new launch.
-#[cfg(target_os = "android")]
-pub fn clear_current() {
-    *CURRENT.write().unwrap() = None;
-}
+
+/// The longest wait a `Retry-After` header may ask for: enough for the
+/// session service's rate limit to pass, short enough that a huge or
+/// malformed header cannot hold the connecting screen for ever.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 
 /// Why joining a server through the session service failed, like the
 /// AuthenticationException subclasses authlib throws.
@@ -152,12 +150,37 @@ pub enum JoinError {
     InsufficientPrivileges,
     /// multiplayer.access.banned or FORCED_USERNAME_CHANGE.
     Banned,
+    /// HTTP 429, with the service's message and its `Retry-After` wait, when
+    /// it sent a readable one.
+    RateLimited {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     /// Anything else, with the service's message.
     Other(String),
 }
 impl JoinError {
+    /// The wait a 429 asked for, clamped to [`MAX_RETRY_AFTER`]; None for
+    /// every other failure and for a 429 that sent no readable header.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimited { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     /// MinecraftClientHttpException.toAuthenticationException.
     pub fn from_response(status: u16, body: &str) -> Self {
+        Self::from_response_with_retry_after(status, body, None)
+    }
+
+    /// [`Self::from_response`] with the response's `Retry-After` header
+    /// value, when there was one (only a 429 reads it).
+    fn from_response_with_retry_after(
+        status: u16,
+        body: &str,
+        retry_after_header: Option<&str>,
+    ) -> Self {
         let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let error = v.get("error").and_then(|e| e.as_str()).unwrap_or("");
         match error {
@@ -169,11 +192,21 @@ impl JoinError {
         match status {
             401 => Self::InvalidSession,
             500.. => Self::Unavailable,
-            _ => Self::Other(
-                v.get("errorMessage")
+            _ => {
+                let message = v
+                    .get("errorMessage")
                     .and_then(|m| m.as_str())
-                    .map_or_else(|| format!("Status: {status}"), str::to_owned),
-            ),
+                    .map_or_else(|| format!("Status: {status}"), str::to_owned);
+                if status == 429 {
+                    Self::RateLimited {
+                        message,
+                        retry_after: retry_after_header
+                            .and_then(|value| parse_retry_after(value, now_unix_secs())),
+                    }
+                } else {
+                    Self::Other(message)
+                }
+            }
         }
     }
     /// ClientHandshakePacketListenerImpl.authenticateServer's message: the
@@ -184,9 +217,65 @@ impl JoinError {
             Self::InvalidSession => Ok("disconnect.loginFailedInfo.invalidSession"),
             Self::InsufficientPrivileges => Ok("disconnect.loginFailedInfo.insufficientPrivileges"),
             Self::Banned => Ok("disconnect.loginFailedInfo.userBanned"),
-            Self::Other(message) => Err(message),
+            Self::RateLimited { message, .. } | Self::Other(message) => Err(message),
         }
     }
+}
+
+/// Epoch seconds now.
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A `Retry-After` header value: delta-seconds, or an HTTP-date
+/// (IMF-fixdate, RFC 850 or asctime) measured from `now_unix_secs`.
+/// The wait is clamped to [`MAX_RETRY_AFTER`]; a zero or already-past ask
+/// is None, like authlib's `MinecraftClient.parseRetryAfter`, so the caller
+/// falls back to its own back-off instead of retrying at once. Anything
+/// else unreadable is None for the same reason.
+fn parse_retry_after(value: &str, now_unix_secs: i64) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Saturating, so a header of a hundred digits clamps instead of failing.
+        let mut secs: u64 = 0;
+        for b in value.bytes() {
+            secs = secs.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+        }
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER)).filter(|d| !d.is_zero());
+    }
+    let date = http_date_unix_secs(value)?;
+    let delta = date.checked_sub(now_unix_secs)?;
+    if delta <= 0 {
+        return None;
+    }
+    Some(Duration::from_secs(delta as u64).min(MAX_RETRY_AFTER))
+}
+
+/// An HTTP-date in epoch seconds: RFC 7231's IMF-fixdate, the obsolete
+/// RFC 850 and asctime forms included.
+fn http_date_unix_secs(value: &str) -> Option<i64> {
+    use chrono::NaiveDateTime;
+    for format in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%A, %d-%b-%Y %H:%M:%S GMT",
+    ] {
+        if let Ok(date) = NaiveDateTime::parse_from_str(value, format) {
+            return Some(date.and_utc().timestamp());
+        }
+    }
+    // asctime ("Sun Nov  6 08:49:37 1994") pads a one-digit day with a
+    // space; joining the fields keeps one format for both paddings.
+    let fields: Vec<&str> = value.split_whitespace().collect();
+    if fields.len() == 5 {
+        let joined = fields.join(" ");
+        if let Ok(date) = NaiveDateTime::parse_from_str(&joined, "%a %b %d %H:%M:%S %Y") {
+            return Some(date.and_utc().timestamp());
+        }
+    }
+    None
 }
 
 /// The services discovery document URL: `HORIZON_API_DISCOVERY` overrides
@@ -198,11 +287,67 @@ pub fn discovery_url() -> String {
         .unwrap_or_else(|| DEFAULT_DISCOVERY.to_owned())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+/// How long one agent's connections are kept: a NAT or load balancer may drop an idle one
+/// without saying, and the request would wait out its timeout. Counted from the agent's start,
+/// so requests to other hosts cannot stretch it.
+const POOL_LIFE: Duration = Duration::from_secs(60);
+
+/// The shared agent, so connections (and their TLS handshakes) are reused.
+pub(crate) fn agent() -> ureq::Agent {
+    static AGENT: Mutex<Option<(ureq::Agent, Instant)>> = Mutex::new(None);
+    let mut shared = AGENT.lock().unwrap();
+    if let Some((agent, made)) = shared.as_ref()
+        && made.elapsed() < POOL_LIFE
+    {
+        return agent.clone();
+    }
+    let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
+        .max_idle_connections_per_host(8)
         .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build()
+        .build();
+    *shared = Some((agent.clone(), Instant::now()));
+    agent
+}
+
+/// Held while [`warm_session`] opens the session service's connection, so the
+/// join waits for it instead of opening a second one.
+static WARMING: Mutex<()> = Mutex::new(());
+
+/// Open the session service's connection ahead of [`join_server`], in the
+/// background: a join starting means one is likely.
+pub fn warm_session() {
+    let _ = std::thread::Builder::new()
+        .name("Session connect".into())
+        .spawn(|| {
+            // Outside the lock: a discovery that fails must not hold the join up too.
+            let Some(url) = discovery()
+                .ok()
+                .and_then(|doc| endpoint(&doc, "session", "join"))
+            else {
+                return;
+            };
+            // One warm-up at a time is enough.
+            let _warming = match WARMING.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            // The origin only: nothing is asked of the join endpoint itself.
+            let origin_end = url
+                .find("://")
+                .and_then(|i| url[i + 3..].find('/').map(|j| i + 3 + j))
+                .unwrap_or(url.len());
+            let _ = agent()
+                .head(&format!("{}/", &url[..origin_end]))
+                .timeout(Duration::from_secs(5))
+                .call();
+        });
+}
+
+/// Whether `HORIZON_API_DISCOVERY` names another services environment.
+pub fn discovery_overridden() -> bool {
+    discovery_url() != DEFAULT_DISCOVERY
 }
 
 /// The discovery document, fetched once per game (a failure is retried next time).
@@ -214,6 +359,7 @@ pub(crate) fn discovery() -> Result<Arc<serde_json::Value>, JoinError> {
     let doc: serde_json::Value = agent()
         .get(&discovery_url())
         .call()
+        .inspect_err(|e| log::warn!("The services discovery document: {e}"))
         .ok()
         .and_then(|r| r.into_string().ok())
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -237,9 +383,6 @@ pub fn endpoint(doc: &serde_json::Value, service: &str, name: &str) -> Option<St
 /// to no actions, as vanilla does. Blocks: call it off the main thread.
 pub fn fetch_account_status(session: &AuthSession) -> crate::ban_notice::AccountStatus {
     use crate::ban_notice::{AccountStatus, parse_profile_actions, parse_properties};
-    if session.ely {
-        return AccountStatus::default();
-    }
     let Ok(doc) = discovery() else {
         return AccountStatus::default();
     };
@@ -283,26 +426,57 @@ pub fn join_request(session: &AuthSession, server_hash: &str) -> String {
     .to_string()
 }
 
+/// A join that got no answer is worth one more try, as leaving and joining
+/// again would be: `join` is safe to repeat, it only records the server's
+/// hash. Any other answer is the service's own and stands.
+fn with_one_retry(
+    mut join: impl FnMut() -> Result<(), JoinError>,
+    pause: Duration,
+) -> Result<(), JoinError> {
+    match join() {
+        Err(JoinError::Unavailable) => {
+            std::thread::sleep(pause);
+            join()
+        }
+        result => result,
+    }
+}
+
 /// MinecraftServicesSessionService.joinServer: tell the session service this
-/// account is joining the server whose hash is `server_hash`.
+/// account is joining the server whose hash is `server_hash`. Horizon tries
+/// twice when the service doesn't answer; vanilla asks the player to.
 pub fn join_server(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
-    let url = if session.ely {
-        "https://authserver.ely.by/session/join".into()
-    } else {
-        let doc = discovery()?;
-        endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?
-    };
+    with_one_retry(
+        || join_server_once(session, server_hash),
+        Duration::from_millis(500),
+    )
+}
+
+fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
+    drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
+    let doc = discovery()?;
+    let url = endpoint(&doc, "session", "join").ok_or(JoinError::Unavailable)?;
     match agent()
         .post(&url)
         .set("Content-Type", "application/json; charset=utf-8")
         .send_string(&join_request(session, server_hash))
     {
         Ok(_) => Ok(()),
-        Err(ureq::Error::Status(status, response)) => Err(JoinError::from_response(
-            status,
-            &response.into_string().unwrap_or_default(),
-        )),
-        Err(ureq::Error::Transport(_)) => Err(JoinError::Unavailable),
+        Err(ureq::Error::Status(status, response)) => {
+            if status >= 500 {
+                log::warn!("The session service's join answered {status}");
+            }
+            let retry_after = response.header("Retry-After").map(str::to_owned);
+            Err(JoinError::from_response_with_retry_after(
+                status,
+                &response.into_string().unwrap_or_default(),
+                retry_after.as_deref(),
+            ))
+        }
+        Err(ureq::Error::Transport(e)) => {
+            log::warn!("The session service's join: {e}");
+            Err(JoinError::Unavailable)
+        }
     }
 }
 
@@ -404,9 +578,6 @@ pub fn parse_certificates(body: &str) -> Option<ChatKeyPair> {
 /// UserApiService.getKeyPair: the certificates endpoint, POSTed with the
 /// access token.
 pub fn fetch_chat_keys(session: &AuthSession) -> Result<ChatKeyPair, JoinError> {
-    if session.ely {
-        return Err(JoinError::Unavailable);
-    }
     let doc = discovery()?;
     let url = endpoint(&doc, "player", "getCertificates").ok_or(JoinError::Unavailable)?;
     let body = match agent()
@@ -440,11 +611,8 @@ struct ChatKeys {
     fetching: bool,
     next_try: Option<std::time::Instant>,
 }
-static CHAT_KEYS: Mutex<ChatKeys> = Mutex::new(ChatKeys {
-    current: None,
-    fetching: false,
-    next_try: None,
-});
+static CHAT_KEYS: std::sync::LazyLock<Mutex<std::collections::HashMap<u128, ChatKeys>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// prepareKeyPair (`now`: on a join) or, from a tick, shouldRefreshKeyPair
 /// then prepareKeyPair: start fetching when there is no key pair or it is
@@ -453,7 +621,14 @@ pub fn prepare_chat_keys(now: bool) {
     let Some(session) = current() else {
         return;
     };
-    let mut keys = CHAT_KEYS.lock().unwrap();
+    prepare_chat_keys_for(session, now);
+}
+
+/// Prepare keys for this player, independently of the other local accounts.
+pub fn prepare_chat_keys_for(session: Arc<AuthSession>, now: bool) {
+    let uuid = session.uuid;
+    let mut accounts = CHAT_KEYS.lock().unwrap();
+    let keys = accounts.entry(uuid).or_default();
     let instant = std::time::Instant::now();
     if keys.fetching || !now && keys.next_try.is_some_and(|t| instant < t) {
         return;
@@ -467,12 +642,13 @@ pub fn prepare_chat_keys(now: bool) {
         return;
     }
     keys.fetching = true;
-    drop(keys);
+    drop(accounts);
     let spawned = std::thread::Builder::new()
         .name("Profile key fetch".into())
         .spawn(move || {
             let result = fetch_chat_keys(&session);
-            let mut keys = CHAT_KEYS.lock().unwrap();
+            let mut accounts = CHAT_KEYS.lock().unwrap();
+            let keys = accounts.entry(uuid).or_default();
             keys.fetching = false;
             match result {
                 Ok(pair) => keys.current = Some(Arc::new(pair)),
@@ -480,19 +656,37 @@ pub fn prepare_chat_keys(now: bool) {
             }
         });
     if spawned.is_err() {
-        CHAT_KEYS.lock().unwrap().fetching = false;
+        CHAT_KEYS.lock().unwrap().entry(uuid).or_default().fetching = false;
     }
 }
 
 /// The chat key pair fetched so far, unless it has expired.
 pub fn chat_keys() -> Option<Arc<ChatKeyPair>> {
-    let now = now_millis();
+    chat_keys_for(current()?.uuid)
+}
+
+/// This account's key pair; another local player's keys can never be returned.
+pub fn chat_keys_for(uuid: u128) -> Option<Arc<ChatKeyPair>> {
     CHAT_KEYS
         .lock()
         .unwrap()
+        .get(&uuid)?
         .current
         .clone()
-        .filter(|k| !k.public.has_expired(now))
+        .filter(|k| !k.public.has_expired(now_millis()))
+}
+
+/// Replace or clear the cached chat key pair for `uuid` (used by tests).
+pub fn set_chat_keys_for(uuid: u128, pair: Option<Arc<ChatKeyPair>>) {
+    let mut accounts = CHAT_KEYS.lock().unwrap();
+    match pair {
+        Some(pair) => {
+            accounts.entry(uuid).or_default().current = Some(pair);
+        }
+        None => {
+            accounts.remove(&uuid);
+        }
+    }
 }
 
 const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/profile";
@@ -501,9 +695,6 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
 /// Single-player and integrated servers often send no `textures` property, or
 /// one without the equipped cape; the client asks the profile endpoint once.
 pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
-    if session.ely {
-        return None;
-    }
     let response = agent()
         .get(MINECRAFT_PROFILE)
         .set("Authorization", &format!("Bearer {}", session.access_token))
@@ -604,6 +795,106 @@ mod tests {
 
     const UUID: u128 = 0x069a79f444e94726a5befca90e38aaf5;
 
+    /// Runs `with_one_retry` over these answers, in order: the result and how
+    /// many it asked for.
+    fn joined(answers: &[Result<(), JoinError>]) -> (Result<(), JoinError>, usize) {
+        let mut asked = 0;
+        let result = with_one_retry(
+            || {
+                asked += 1;
+                answers[asked - 1].clone()
+            },
+            Duration::ZERO,
+        );
+        (result, asked)
+    }
+
+    #[test]
+    fn requests_share_a_kept_alive_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        // Serves one connection only: a second one is never answered.
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if line.is_empty() {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            }
+        });
+        for _ in 0..2 {
+            let answer = agent().get(&url).timeout(Duration::from_secs(5)).call();
+            assert_eq!(answer.unwrap().into_string().unwrap(), "ok");
+        }
+    }
+
+    #[test]
+    fn a_join_with_no_answer_is_tried_once_more() {
+        let none = Err(JoinError::Unavailable);
+        assert_eq!(joined(&[none.clone(), Ok(())]), (Ok(()), 2));
+        // Twice without an answer: the message the player knows.
+        assert_eq!(joined(&[none.clone(), none.clone()]), (none, 2));
+    }
+
+    #[test]
+    fn a_join_the_service_answered_is_not_tried_again() {
+        assert_eq!(joined(&[Ok(())]), (Ok(()), 1));
+        for refused in [
+            JoinError::InvalidSession,
+            JoinError::Banned,
+            JoinError::InsufficientPrivileges,
+            JoinError::RateLimited {
+                message: "Status: 429".into(),
+                retry_after: None,
+            },
+            // A 429 with a wait is the connecting screen's to retry, not this one.
+            JoinError::RateLimited {
+                message: "Status: 429".into(),
+                retry_after: Some(Duration::from_secs(30)),
+            },
+        ] {
+            assert_eq!(joined(&[Err(refused.clone())]), (Err(refused), 1));
+        }
+    }
+
+    /// base64url without padding, as a JWT's parts are.
+    fn base64url(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+            for k in 0..=chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * k) & 63) as usize]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_token_past_its_exp_is_expired() {
+        // header.payload.signature, the payload base64url without padding.
+        let token = |exp: u64| {
+            let json = format!(r#"{{"exp":{exp}}}"#);
+            let payload = base64url(json.as_bytes());
+            AuthSession::new("Ann", UUID, &format!("e30.{payload}.sig"))
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(token(now - 10).expired());
+        assert!(
+            token(now + 30).expired(),
+            "a minute from its end: as good as gone"
+        );
+        assert!(!token(now + 3600).expired());
+        assert!(!AuthSession::new("Ann", UUID, "not-a-jwt").expired());
+    }
+
     fn write(dir: &Path, text: &str, mode: u32) -> std::path::PathBuf {
         let path = dir.join("session.json");
         std::fs::write(&path, text).unwrap();
@@ -670,18 +961,6 @@ mod tests {
         let s = AuthSession::parse(r#"{"name":"A","uuid":"069a79f444e94726a5befca90e38aaf5","access_token":"t","xuid":"25"}"#).unwrap();
         assert_eq!(s.xuid.as_deref(), Some("25"));
     }
-    #[test]
-    fn ely_session_is_explicit_and_never_requests_microsoft_credentials() {
-        let session=AuthSession::parse(r#"{"name":"Player","uuid":"0123456789abcdef0123456789abcdef","access_token":"ely-private","user_type":"ely"}"#).unwrap();
-        assert!(session.ely);
-        assert!(!format!("{session:?}").contains("ely-private"));
-        assert!(own_textures(&session).is_none());
-        assert!(matches!(
-            fetch_chat_keys(&session),
-            Err(JoinError::Unavailable)
-        ));
-        assert_eq!(join_request(&session,"hash"),serde_json::json!({"accessToken":"ely-private","selectedProfile":"0123456789abcdef0123456789abcdef","serverId":"hash"}).to_string());
-    }
 
     #[test]
     fn join_request_like_authlib() {
@@ -715,12 +994,89 @@ mod tests {
         assert_eq!(e(503, "down"), JoinError::Unavailable);
         assert_eq!(
             e(429, r#"{"errorMessage":"Too many"}"#),
-            JoinError::Other("Too many".into())
+            JoinError::RateLimited {
+                message: "Too many".into(),
+                retry_after: None,
+            }
+        );
+        // A 429's Retry-After rides along (clamped in parse_retry_after);
+        // other statuses ignore the header.
+        assert_eq!(
+            JoinError::from_response_with_retry_after(429, "", Some("30")).retry_after(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            JoinError::from_response_with_retry_after(403, "", Some("30")).retry_after(),
+            None
         );
         assert_eq!(
             JoinError::InvalidSession.reason(),
             Ok("disconnect.loginFailedInfo.invalidSession")
         );
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_with_a_cap() {
+        // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT.
+        let now = 1_700_000_000;
+        assert_eq!(parse_retry_after("30", now), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(" 5 ", now), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after("0", now),
+            None,
+            "zero asks for no wait: the caller falls back to its back-off"
+        );
+        assert_eq!(
+            parse_retry_after("3600", now),
+            Some(MAX_RETRY_AFTER),
+            "a huge wait clamps instead of holding the screen"
+        );
+        assert_eq!(
+            parse_retry_after("99999999999999999999999999", now),
+            Some(MAX_RETRY_AFTER),
+            "and one too long to parse clamps the same way"
+        );
+        for unreadable in ["", "-5", "+5", "later", "5.5", "30 s"] {
+            assert_eq!(parse_retry_after(unreadable, now), None, "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_reads_http_dates() {
+        // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT.
+        let now = 1_700_000_000;
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:13:50 GMT", now),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_retry_after("Tuesday, 14-Nov-23 22:13:50 GMT", now),
+            Some(Duration::from_secs(30)),
+            "RFC 850"
+        );
+        assert_eq!(
+            parse_retry_after("Tue Nov 14 22:13:50 2023", now),
+            Some(Duration::from_secs(30)),
+            "asctime"
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 14 Nov 2023 22:12:50 GMT", now),
+            None,
+            "a date already past asks for no wait: the caller falls back to its back-off"
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 15 Nov 2023 01:00:00 GMT", now),
+            Some(MAX_RETRY_AFTER),
+            "a date far ahead clamps"
+        );
+        for unreadable in [
+            "Tue, 32 Nov 2023 22:13:50 GMT",
+            "Tue, 14 Foo 2023 22:13:50 GMT",
+            "Tue 14 Nov 2023 22:13:50",
+            "2023-11-14T22:13:50Z",
+        ] {
+            assert_eq!(parse_retry_after(unreadable, now), None, "{unreadable:?}");
+        }
     }
 
     #[test]
@@ -780,6 +1136,38 @@ mod tests {
     }
 
     #[test]
+    fn local_accounts_use_their_own_chat_keys() {
+        let pair = |signature: &[u8]| {
+            let mut keys = parse_certificates(&certificates(PRIVATE_B64, PUBLIC_B64)).unwrap();
+            keys.public.expires_at = i64::MAX;
+            keys.refreshed_after = i64::MAX;
+            keys.public.signature = signature.to_vec();
+            Arc::new(keys)
+        };
+        let ann = pair(b"ann");
+        let bea = pair(b"bea");
+        {
+            let mut accounts = CHAT_KEYS.lock().unwrap();
+            for (uuid, keys) in [(101, ann.clone()), (102, bea.clone())] {
+                accounts.insert(
+                    uuid,
+                    ChatKeys {
+                        current: Some(keys),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        prepare_chat_keys_for(Arc::new(AuthSession::new("Ann", 101, "unused")), true);
+        assert!(Arc::ptr_eq(&chat_keys_for(101).unwrap(), &ann));
+        assert!(Arc::ptr_eq(&chat_keys_for(102).unwrap(), &bea));
+        assert!(chat_keys_for(103).is_none());
+        CHAT_KEYS.lock().unwrap().remove(&101);
+        CHAT_KEYS.lock().unwrap().remove(&102);
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn certificates_response() {
         let pair = parse_certificates(&certificates(PRIVATE_B64, PUBLIC_B64)).unwrap();
         assert_eq!(

@@ -50,10 +50,10 @@ fn dump(out: &mut dyn Write, slots: &[Effect], ids: &mut Vec<Effect>) {
             .as_ref()
             .map(|v| id(ids, v).to_string())
             .unwrap_or("none".into());
-        if let Some(v) = &d.hidden {
-            if !visit.iter().any(|e| e.same_reference(v)) {
-                visit.push(v.clone());
-            }
+        if let Some(v) = &d.hidden
+            && !visit.iter().any(|e| e.same_reference(v))
+        {
+            visit.push(v.clone());
         }
         writeln!(
             out,
@@ -157,6 +157,9 @@ impl BlendWorld<u8> for World<'_> {
             self.config(),
             if blending_in { "blend_in" } else { "blend_out" },
         ))
+    }
+    fn invalid_blend_clamp(&mut self) -> Self::Error {
+        "clamp"
     }
 }
 fn run(f: Value, out: &mut dyn Write) {

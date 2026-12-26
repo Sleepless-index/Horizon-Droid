@@ -1,16 +1,18 @@
 //! The methods of vanilla's management protocol (`management.rs`), as vanilla 26.3's `methods/*Service` answer
-//! them: the players, the server's state, and the lists. Kicks, saves and messages go through the game's
-//! console, so they log and save as an operator's command would; the lists change through the game's
-//! `management` request (game/dedicated/management.rs), which finds the players and sends the shut-out away as
+//! them: the players, the server's state, and the lists. Saves and messages go through the game's
+//! console, so they log and save as an operator's command would; kicks and the lists change through the game's
+//! `management` request (game/interface/dedicated/management.rs), which finds the players and sends the shut-out away as
 //! vanilla's services do.
 
 use crate::{
     api::{Phase, Shared},
     engine,
-    management::{Failure, INTERNAL_ERROR, invalid_params},
+    management::{self, Failure, INTERNAL_ERROR, invalid_params},
 };
+use horizon_platform::server_files::properties::{ServerProperties, SystemEntropy};
+use horizon_server_launch::config;
 use serde_json::{Value, json};
-use std::{path::Path, sync::atomic::Ordering};
+use std::path::Path;
 
 /// A method's result (`short`: its name without `minecraft:`).
 pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Result<Value, Failure> {
@@ -18,7 +20,7 @@ pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Resu
     let edit = |entries: Vec<Value>| game.edit(client, short, entries);
     match short {
         "players" => Ok(Value::Array(game.online()?)),
-        "players/kick" => game.kick(argument),
+        "players/kick" => game.kick(client, argument),
         "server/status" => Ok(game.status()),
         "server/save" => {
             let flush = argument
@@ -27,11 +29,42 @@ pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Resu
             game.console(if flush { "save-all flush" } else { "save-all" })?;
             Ok(json!(true))
         }
+        // `ServerStateService.stop` submits `MinecraftServer.halt(false)`: the server stops and its process exits.
         "server/stop" => {
-            shared.stop.store(true, Ordering::SeqCst);
+            shared.shut_down();
             Ok(json!(true))
         }
         "server/system_message" => game.system_message(argument),
+        "serversettings/autosave" => game.autosave(client, None),
+        "serversettings/autosave/set" => game.autosave(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/pause_when_empty_seconds" => game.pause_when_empty_seconds(client, None),
+        "serversettings/pause_when_empty_seconds/set" => game.pause_when_empty_seconds(
+            client,
+            Some(
+                argument
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| invalid_params(format!("Not a number: {argument}")))?,
+            ),
+        ),
+        "gamerules" => game.gamerules(client, None),
+        "gamerules/update" => game.gamerules(client, Some(argument)),
+        "serversettings/motd" => game.motd(client, None),
+        "serversettings/motd/set" => game.motd(
+            client,
+            Some(
+                argument
+                    .as_str()
+                    .ok_or_else(|| invalid_params("Not a string"))?,
+            ),
+        ),
         "serversettings/difficulty" => game.difficulty(client, None),
         "serversettings/difficulty/set" => game.difficulty(
             client,
@@ -39,6 +72,124 @@ pub fn call(shared: &Shared, client: u32, short: &str, argument: &Value) -> Resu
                 argument
                     .as_str()
                     .ok_or_else(|| invalid_params("Not a string"))?,
+            ),
+        ),
+        "serversettings/game_mode" => game.game_mode(client, None),
+        "serversettings/game_mode/set" => game.game_mode(
+            client,
+            Some(
+                argument
+                    .as_str()
+                    .ok_or_else(|| invalid_params("Not a string"))?,
+            ),
+        ),
+        "serversettings/view_distance" => game.view_distance(client, None),
+        "serversettings/view_distance/set" => {
+            game.view_distance(client, Some(management_int(argument)?))
+        }
+        "serversettings/simulation_distance" => game.simulation_distance(client, None),
+        "serversettings/simulation_distance/set" => {
+            game.simulation_distance(client, Some(management_int(argument)?))
+        }
+        "serversettings/entity_broadcast_range" => game.entity_broadcast_range(client, None),
+        "serversettings/entity_broadcast_range/set" => {
+            game.entity_broadcast_range(client, Some(management_int(argument)?))
+        }
+        "serversettings/operator_user_permission_level" => {
+            game.operator_user_permission_level(client, None)
+        }
+        "serversettings/operator_user_permission_level/set" => {
+            game.operator_user_permission_level(client, Some(permission_level(argument)?))
+        }
+        "serversettings/force_game_mode" => game.force_game_mode(client, None),
+        "serversettings/force_game_mode/set" => game.force_game_mode(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/spawn_protection_radius" => game.spawn_protection_radius(client, None),
+        "serversettings/spawn_protection_radius/set" => {
+            game.spawn_protection_radius(client, Some(management_int(argument)?))
+        }
+        "serversettings/allow_flight" => game.allow_flight(client, None),
+        "serversettings/allow_flight/set" => game.allow_flight(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/hide_online_players" => game.hide_online_players(client, None),
+        "serversettings/hide_online_players/set" => game.hide_online_players(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/status_heartbeat_interval" => {
+            Ok(json!(management::heartbeat_seconds(shared)))
+        }
+        "serversettings/status_heartbeat_interval/set" => {
+            status_heartbeat_interval(shared, management_int(argument)?)
+        }
+        "serversettings/status_replies" => game.status_replies(client, None),
+        "serversettings/status_replies/set" => game.status_replies(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/accept_transfers" => game.accepts_transfers(client, None),
+        "serversettings/accept_transfers/set" => game.accepts_transfers(
+            client,
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/player_idle_timeout" => game.player_idle_timeout(client, None),
+        "serversettings/player_idle_timeout/set" => {
+            game.player_idle_timeout(client, Some(management_int(argument)?))
+        }
+        "serversettings/max_players" => game.max_players(client, None),
+        "serversettings/max_players/set" => game.max_players(
+            client,
+            Some(
+                argument
+                    .as_i64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| invalid_params(format!("Not a number: {argument}")))?,
+            ),
+        ),
+        "serversettings/use_allowlist" => game.allowlist_setting(client, "use_allowlist", None),
+        "serversettings/use_allowlist/set" => game.allowlist_setting(
+            client,
+            "use_allowlist",
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
+            ),
+        ),
+        "serversettings/enforce_allowlist" => {
+            game.allowlist_setting(client, "enforce_allowlist", None)
+        }
+        "serversettings/enforce_allowlist/set" => game.allowlist_setting(
+            client,
+            "enforce_allowlist",
+            Some(
+                argument
+                    .as_bool()
+                    .ok_or_else(|| invalid_params(format!("Not a boolean: {argument}")))?,
             ),
         ),
         "allowlist" => Ok(lists.allowlist()),
@@ -119,6 +270,26 @@ fn uuid(id: u128) -> String {
     )
 }
 
+/// A UUID as `PlayerDto`'s codec, `UUIDUtil.STRING_CODEC` (`UUID.fromString`), takes it: 8-4-4-4-12 hex
+/// digits. 32 undashed digits are no UUID there (nor in `UUIDUtil.LENIENT_CODEC`), and neither is a short id,
+/// a sign or dashes anywhere else here.
+fn parse_uuid(text: &str) -> Option<u128> {
+    if text.len() != 36 {
+        return None;
+    }
+    let parts: Vec<&str> = text.split('-').collect();
+    let lengths: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+    if lengths != [8, 4, 4, 4, 12] {
+        return None;
+    }
+    let digits = parts.concat();
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| u128::from_str_radix(&digits, 16).ok())
+        .flatten()
+}
+
 /// A `PlayerDto` from a request: an id, a name, or both.
 fn player_dto(value: &Value) -> Result<(Option<u128>, Option<String>), Failure> {
     let Some(object) = value.as_object() else {
@@ -128,7 +299,7 @@ fn player_dto(value: &Value) -> Result<(Option<u128>, Option<String>), Failure> 
         None => None,
         Some(id) => Some(
             id.as_str()
-                .and_then(|s| u128::from_str_radix(&s.replace('-', ""), 16).ok())
+                .and_then(parse_uuid)
                 .ok_or_else(|| invalid_params(format!("Invalid UUID: {id}")))?,
         ),
     };
@@ -228,19 +399,14 @@ fn ip(value: &Value) -> Result<Value, Failure> {
     Ok(json!({ "ip": ip }))
 }
 
-/// An `OperatorDto`: the player, and the permission level (0 to 4) and bypass when given.
+/// An `OperatorDto`: the player, and the permission level (clamped to 0 to 4) and bypass when given.
 fn operator(value: &Value) -> Result<Value, Failure> {
     let Some(dto) = value.get("player") else {
         return Err(invalid_params("No key player"));
     };
     let level = match value.get("permissionLevel") {
         None => None,
-        Some(level) => Some(
-            level
-                .as_i64()
-                .filter(|l| (0..=4).contains(l))
-                .ok_or_else(|| invalid_params(format!("Not a valid permission level: {level}")))?,
-        ),
+        Some(level) => Some(permission_level(level)?),
     };
     let bypass = match value.get("bypassesPlayerLimit") {
         None => None,
@@ -256,8 +422,17 @@ fn operator(value: &Value) -> Result<Value, Failure> {
 fn component(message: &Value) -> Option<Value> {
     if let Some(key) = message["translatable"].as_str() {
         let mut c = json!({ "translate": key });
-        if let Some(with) = message["translatableParams"].as_array() {
-            c["with"] = Value::Array(with.clone());
+        // Vanilla's Message takes its parameters as strings: plain text here too, never a
+        // selector, score or nbt component that tellraw would resolve with the console's rights.
+        // Its codec reads them leniently (`lenientOptionalFieldOf`): one entry that is not a string
+        // and the message has no parameters at all.
+        let params = message["translatableParams"].as_array().and_then(|with| {
+            with.iter()
+                .map(|p| p.as_str().map(|text| json!({ "text": text })))
+                .collect::<Option<Vec<_>>>()
+        });
+        if let Some(with) = params {
+            c["with"] = Value::Array(with);
         }
         return Some(c);
     }
@@ -266,17 +441,150 @@ fn component(message: &Value) -> Option<Value> {
         .map(|text| json!({ "text": text }))
 }
 
+/// The request the game answers for one `PlayerService.kick` entry: the player as the
+/// game takes it (`player()`: the id in 32 hex digits, so a dashed UUID parses there
+/// instead of falling back to the name or to nobody), and its `Message.asComponent`
+/// (null when the message has neither a translatable key nor a literal, so the game
+/// sends vanilla's default kicked component).
+fn kick_request(kick: &Value) -> Result<Value, Failure> {
+    Ok(json!({
+        "method": "players/kick",
+        "player": player(&kick["player"])?,
+        "message": kick.get("message").and_then(component),
+    }))
+}
+
+/// `MinecraftServerSettingsServiceImpl.setStatusHeartbeatInterval`: the supervisor owns the heartbeat, so
+/// the new interval takes effect here, and is kept in server.properties and server.toml's `[properties]`
+/// (which writes server.properties again at the next start). The answer is the interval now in force: the
+/// old one when the heartbeat cannot be rescheduled (`management::set_heartbeat_seconds`), which keeps
+/// nothing.
+fn status_heartbeat_interval(shared: &Shared, seconds: i32) -> Result<Value, Failure> {
+    let path = shared.dir.join(crate::config::PROPERTIES);
+    // Vanilla's `DedicatedServer.setStatusHeartbeatInterval` schedules the
+    // heartbeat first and stores the property only when that succeeded
+    // (`Settings.update` -> `Settings.store`, which logs a failure instead of
+    // failing): an unreadable server.properties cannot keep the old interval.
+    if !management::set_heartbeat_seconds(shared, seconds) {
+        crate::supervisor::note(
+            shared,
+            "WARN",
+            &format!(
+                "The existing heartbeat was not canceled and the new heartbeat of {seconds} seconds has not been applied."
+            ),
+        );
+        crate::supervisor::note(
+            shared,
+            "INFO",
+            &format!(
+                "The heartbeat interval was not updated to the new value of {seconds} seconds as the json rpc server is null or a pre-existing heartbeat failed to get canceled"
+            ),
+        );
+        return Ok(json!(management::heartbeat_seconds(shared)));
+    }
+    // The store is log-only, as `Settings.store` is: the new interval is already in force.
+    let stored = ServerProperties::from_file(&path, &mut SystemEntropy::default())
+        .and_then(|p| p.update("status-heartbeat-interval", seconds.to_string()))
+        .and_then(|stored| stored.store(&path).map_err(|e| e.to_string()));
+    match stored {
+        Ok(()) => {
+            if let Err(e) = crate::config::update(
+                &shared.dir,
+                "properties",
+                "status-heartbeat-interval",
+                toml::Value::Integer(i64::from(seconds)),
+            ) {
+                crate::supervisor::note(
+                    shared,
+                    "WARN",
+                    &format!("Could not keep the status heartbeat interval in server.toml: {e}"),
+                );
+            }
+        }
+        Err(e) => crate::supervisor::note(
+            shared,
+            "WARN",
+            &format!(
+                "Could not store the status heartbeat interval in {}: {e}",
+                path.display()
+            ),
+        ),
+    }
+    // Vanilla reads the interval for its log line after setting it, so both numbers are the new one.
+    let now = management::heartbeat_seconds(shared);
+    crate::supervisor::note(
+        shared,
+        "INFO",
+        &format!("Updated status heartbeat interval from {now} to {seconds}"),
+    );
+    Ok(json!(seconds))
+}
+
+/// Vanilla's `Codec.INT`: numeric input narrows through `Number.intValue`, including fractions and overflow.
+fn management_int(value: &Value) -> Result<i32, Failure> {
+    let parsed = if let Some(number) = value.as_i64() {
+        Some(number as i32)
+    } else if let Some(number) = value.as_u64() {
+        Some(number as i32)
+    } else {
+        value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(|number| {
+                // Gson's LazilyParsedNumber falls back to BigDecimal.intValue: truncate, then keep 32 bits.
+                number.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
+            })
+    };
+    parsed.ok_or_else(|| invalid_params(format!("Not a number: {value}")))
+}
+
+/// `PermissionLevel.INT_CODEC`: `Codec.INT` ([`management_int`]), then `PermissionLevel.byId`, whose `ByIdMap`
+/// clamps to 0 (`ALL`) through 4 (`OWNERS`). Any number is a level; anything else is not.
+fn permission_level(value: &Value) -> Result<i32, Failure> {
+    Ok(management_int(value)?.clamp(0, 4))
+}
+
 /// The running game, through its control endpoint.
 struct Game<'a> {
     shared: &'a Shared,
 }
 
+/// Stores a panel allowlist toggle in the typed `[server]` setting the panel
+/// reads back (`whitelist`, which becomes vanilla's `white-list`). `[properties]`
+/// only holds extra keys, so a toggle written there reached neither this
+/// launcher nor the game.
+fn mirror_allowlist(dir: &std::path::Path, setting: &str, value: bool) -> Result<(), String> {
+    config::update(
+        dir,
+        "server",
+        allowlist_field(setting),
+        toml::Value::Boolean(value),
+    )
+}
+
+/// The `server.toml` field a panel allowlist toggle stores.
+fn allowlist_field(setting: &str) -> &'static str {
+    match setting {
+        "use_allowlist" => "whitelist",
+        "enforce_allowlist" => "enforce_whitelist",
+        _ => unreachable!("allowlist setting is validated by its callers"),
+    }
+}
+
 impl Game<'_> {
-    /// `MinecraftServerSettingsServiceImpl.getDifficulty` and `setDifficulty`.
-    fn difficulty(&self, client: u32, value: Option<&str>) -> Result<Value, Failure> {
-        let mut request = json!({ "method": "serversettings/difficulty" });
+    /// `MinecraftServerSettingsServiceImpl.isUsingWhitelist`, `setUsingWhitelist`,
+    /// `isEnforceWhitelist` and `setEnforceWhitelist`.
+    fn allowlist_setting(
+        &self,
+        client: u32,
+        setting: &str,
+        value: Option<bool>,
+    ) -> Result<Value, Failure> {
+        let mut request = json!({
+            "method": format!("serversettings/{setting}")
+        });
         if let Some(value) = value {
-            request["method"] = json!("serversettings/difficulty/set");
+            request["method"] = json!(format!("serversettings/{setting}/set"));
             request["value"] = json!(value);
         }
         let reply = self.ask(&format!("management {client} {request}"))?;
@@ -284,7 +592,248 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
+            mirror_allowlist(&self.shared.dir, setting, value)
+                .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply["value"].clone())
+    }
+
+    /// `GameRulesService.get` and `update`: the game's rules as typed rules, or the one `update` set.
+    fn gamerules(&self, client: u32, update: Option<&Value>) -> Result<Value, Failure> {
+        let mut request = json!({ "method": "gamerules" });
+        if let Some(update) = update {
+            request["method"] = json!("gamerules/update");
+            request["value"] = update.clone();
+        }
+        let reply = self.ask(&format!("management {client} {request}"))?;
+        if let Some(invalid) = reply["invalid"].as_str() {
+            return Err(invalid_params(invalid));
+        }
+        if let Some(error) = reply["error"].as_str() {
+            return Err((INTERNAL_ERROR, Some(error.to_owned())));
+        }
+        Ok(reply["value"].clone())
+    }
+
+    fn setting(
+        &self,
+        client: u32,
+        method: &str,
+        value: Option<impl serde::Serialize>,
+    ) -> Result<Value, Failure> {
+        let request = match value {
+            Some(value) => json!({ "method": format!("{method}/set"), "value": value }),
+            None => json!({ "method": method }),
+        };
+        let reply = self.ask(&format!("management {client} {request}"))?;
+        if let Some(error) = reply["error"].as_str() {
+            return Err((INTERNAL_ERROR, Some(error.to_owned())));
+        }
+        Ok(reply["value"].clone())
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.isAutoSave`: read the game's live save flag.
+    /// `MinecraftServerSettingsServiceImpl.setAutoSave`: update that flag and return its new value.
+    fn autosave(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        self.setting(client, "serversettings/autosave", value)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getPauseWhenEmptySeconds` and `setPauseWhenEmptySeconds`.
+    fn pause_when_empty_seconds(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/pause_when_empty_seconds", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "pause-when-empty-seconds",
+                toml::Value::Integer(i64::from(value)),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.forceGameMode` and `setForceGameMode`.
+    fn force_game_mode(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/force_game_mode", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "force-gamemode",
+                toml::Value::Boolean(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getSpawnProtectionRadius` and `setSpawnProtectionRadius`.
+    fn spawn_protection_radius(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/spawn_protection_radius", value)?;
+        if let Some(value) = value {
             crate::config::update(
+                &self.shared.dir,
+                "properties",
+                "spawn-protection",
+                toml::Value::Integer(i64::from(value)),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.allowFlight` and `setAllowFlight`.
+    fn allow_flight(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/allow_flight", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "allow-flight",
+                toml::Value::Boolean(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.hidesOnlinePlayers` and `setHidesOnlinePlayers`.
+    fn hide_online_players(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/hide_online_players", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "hide-online-players",
+                toml::Value::Boolean(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.repliesToStatus` and `setRepliesToStatus`.
+    fn status_replies(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/status_replies", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "enable-status",
+                toml::Value::Boolean(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.acceptsTransfers` and `setAcceptsTransfers`.
+    fn accepts_transfers(&self, client: u32, value: Option<bool>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/accept_transfers", value)?;
+        if let Some(value) = value {
+            crate::config::update(
+                &self.shared.dir,
+                "properties",
+                "accepts-transfers",
+                toml::Value::Boolean(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getPlayerIdleTimeout` and `setPlayerIdleTimeout`.
+    fn player_idle_timeout(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/player_idle_timeout", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "player-idle-timeout",
+                toml::Value::Integer(i64::from(value)),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getMaxPlayers` and `setMaxPlayers`.
+    fn max_players(&self, client: u32, value: Option<usize>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/max_players", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "server",
+                "max_players",
+                toml::Value::Integer(value as i64),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getGameMode` and `setGameMode`.
+    fn game_mode(&self, client: u32, value: Option<&str>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/game_mode", value)?;
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "world",
+                "game_mode",
+                toml::Value::String(value.into()),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getOperatorUserPermissions` and
+    /// `setOperatorUserPermissionLevel`.
+    fn operator_user_permission_level(
+        &self,
+        client: u32,
+        value: Option<i32>,
+    ) -> Result<Value, Failure> {
+        let reply = self.setting(
+            client,
+            "serversettings/operator_user_permission_level",
+            value,
+        )?;
+        if let Some(value) = value {
+            let value = reply.as_i64().unwrap_or(i64::from(value));
+            config::update(
+                &self.shared.dir,
+                "properties",
+                "op-permission-level",
+                toml::Value::Integer(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getMotd` and `setMotd`: the live server-list message.
+    fn motd(&self, client: u32, value: Option<&str>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/motd", value)?;
+        // server.toml's `motd` writes server.properties' at each start: keep the new one there too.
+        if let Some(value) = value {
+            config::update(
+                &self.shared.dir,
+                "server",
+                "motd",
+                toml::Value::String(value.into()),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getDifficulty` and `setDifficulty`.
+    fn difficulty(&self, client: u32, value: Option<&str>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/difficulty", value)?;
+        if let Some(value) = value {
+            config::update(
                 &self.shared.dir,
                 "world",
                 "difficulty",
@@ -292,7 +841,54 @@ impl Game<'_> {
             )
             .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
         }
-        Ok(reply["value"].clone())
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getViewDistance` and `setViewDistance`.
+    fn view_distance(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/view_distance", value)?;
+        if let Some(value) = value {
+            crate::config::update(
+                &self.shared.dir,
+                "server",
+                "view_distance",
+                toml::Value::Integer(i64::from(value)),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getSimulationDistance` and `setSimulationDistance`.
+    fn simulation_distance(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/simulation_distance", value)?;
+        if let Some(value) = value {
+            crate::config::update(
+                &self.shared.dir,
+                "server",
+                "simulation_distance",
+                toml::Value::Integer(i64::from(value)),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
+    }
+
+    /// `MinecraftServerSettingsServiceImpl.getEntityBroadcastRangePercentage` and
+    /// `setEntityBroadcastRangePercentage`.
+    fn entity_broadcast_range(&self, client: u32, value: Option<i32>) -> Result<Value, Failure> {
+        let reply = self.setting(client, "serversettings/entity_broadcast_range", value)?;
+        if let Some(value) = value {
+            let value = reply.as_i64().unwrap_or(i64::from(value));
+            crate::config::update(
+                &self.shared.dir,
+                "properties",
+                "entity-broadcast-range-percentage",
+                toml::Value::Integer(value),
+            )
+            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+        }
+        Ok(reply)
     }
 
     fn running(&self) -> bool {
@@ -346,8 +942,8 @@ impl Game<'_> {
     /// `ServerStateService.status`.
     fn status(&self) -> Value {
         let version = json!({
-            "name": horizon_core::version::VERSION_ID,
-            "protocol": horizon_core::version::PROTOCOL_VERSION,
+            "name": horizon_platform::version::VERSION_ID,
+            "protocol": horizon_platform::version::PROTOCOL_VERSION,
         });
         let players = if self.running() {
             self.online().ok()
@@ -366,28 +962,25 @@ impl Game<'_> {
     }
 
     /// `PlayerService.kick`: the players found, as they were asked for.
-    fn kick(&self, argument: &Value) -> Result<Value, Failure> {
+    fn kick(&self, client: u32, argument: &Value) -> Result<Value, Failure> {
         let kicks = argument
             .as_array()
             .ok_or_else(|| invalid_params("Not a list"))?;
         let online = self.online()?;
         let mut kicked = Vec::new();
         for kick in kicks {
-            let Some(name) = self.find(&online, &kick["player"])? else {
+            if self.find(&online, &kick["player"])?.is_none() {
                 continue;
-            };
-            let reason = kick.get("message").and_then(component).map(|c| {
-                c["text"]
-                    .as_str()
-                    .or(c["translate"].as_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            });
-            let line = match reason {
-                Some(reason) if !reason.is_empty() => format!("kick {name} {reason}"),
-                _ => format!("kick {name}"),
-            };
-            self.console(&line)?;
+            }
+            // The converted component goes to the game as JSON, as vanilla disconnects
+            // with it: its translatable key and parameters (or its literal text, empty
+            // or with a selector in it) reach the player unexpanded, which a console
+            // `kick` line could not carry.
+            let request = kick_request(kick)?;
+            let reply = self.ask(&format!("management {client} {request}"))?;
+            if let Some(error) = reply["error"].as_str() {
+                return Err((INTERNAL_ERROR, Some(error.to_owned())));
+            }
             kicked.push(kick["player"].clone());
         }
         Ok(Value::Array(kicked))
@@ -428,17 +1021,18 @@ impl Game<'_> {
 struct Lists<'a>(&'a Path);
 
 impl Lists<'_> {
-    fn load<E: horizon_server_files::user_lists::Entry>(
+    fn load<E: horizon_platform::server_files::user_lists::Entry>(
         &self,
         file: &str,
-    ) -> horizon_server_files::user_lists::UserList<E> {
-        let mut list = horizon_server_files::user_lists::UserList::new(self.0.join(file));
+    ) -> horizon_platform::server_files::user_lists::UserList<E> {
+        let mut list = horizon_platform::server_files::user_lists::UserList::new(self.0.join(file));
         let _ = list.load();
         list
     }
 
     fn allowlist(&self) -> Value {
-        let list: horizon_server_files::user_lists::WhiteList = self.load("whitelist.json");
+        let list: horizon_platform::server_files::user_lists::WhiteList =
+            self.load("whitelist.json");
         list.entries()
             .iter()
             .map(|e| json!({ "id": uuid(e.user.id), "name": e.user.name }))
@@ -446,7 +1040,7 @@ impl Lists<'_> {
     }
 
     fn operators(&self) -> Value {
-        let list: horizon_server_files::user_lists::OpList = self.load("ops.json");
+        let list: horizon_platform::server_files::user_lists::OpList = self.load("ops.json");
         list.entries()
             .iter()
             .map(|e| {
@@ -460,7 +1054,8 @@ impl Lists<'_> {
     }
 
     fn bans(&self) -> Value {
-        let list: horizon_server_files::user_lists::BanList = self.load("banned-players.json");
+        let list: horizon_platform::server_files::user_lists::BanList =
+            self.load("banned-players.json");
         list.entries()
             .iter()
             .map(|b| {
@@ -471,12 +1066,58 @@ impl Lists<'_> {
     }
 
     fn ip_bans(&self) -> Value {
-        let list: horizon_server_files::user_lists::IpBanList = self.load("banned-ips.json");
+        let list: horizon_platform::server_files::user_lists::IpBanList =
+            self.load("banned-ips.json");
         list.entries()
             .iter()
             .map(|b| ban(("ip", json!(b.user)), &b.reason, &b.source, b.expires))
             .collect()
     }
+}
+
+/// `ServerStateService.status`, as `server/status` answers it (and the heartbeat carries it).
+pub fn status(shared: &Shared) -> Value {
+    Game { shared }.status()
+}
+
+/// The notification a change of one of the lists is, from the game's typed event (`operators_added`,
+/// `bans_removed`...): `JsonRpcNotificationService`'s `playerOped`/`playerDeoped` (an `OperatorDto`),
+/// `playerAddedToAllowlist`/`playerRemovedFromAllowlist` and `playerUnbanned` (a `PlayerDto`), `playerBanned`
+/// (a `UserBanDto`), `ipBanned` (an `IpBanDto`) and `ipUnbanned` (the address).
+pub fn list_notification(kind: &str, event: &Value) -> Option<(&'static str, Value)> {
+    let player = || json!({ "id": event["uuid"], "name": event["name"] });
+    let operator = || {
+        json!({
+            "player": player(),
+            "permissionLevel": event["level"],
+            "bypassesPlayerLimit": event["bypassesPlayerLimit"],
+        })
+    };
+    let reason = event["reason"].as_str().map(str::to_owned);
+    let source = event["source"].as_str().unwrap_or_default();
+    let expires = event["expires"].as_i64();
+    Some(match kind {
+        "operators_added" => ("notification/operators/added", operator()),
+        "operators_removed" => ("notification/operators/removed", operator()),
+        "allowlist_added" => ("notification/allowlist/added", player()),
+        "allowlist_removed" => ("notification/allowlist/removed", player()),
+        "bans_added" => (
+            "notification/bans/added",
+            ban(("player", player()), &reason, source, expires),
+        ),
+        // `MinecraftServer.onGameRuleChanged`: the rule as a typed rule (the event's own `type` is its kind).
+        "gamerule" => (
+            "notification/gamerules/updated",
+            json!({ "key": event["key"], "type": event["valueType"], "value": event["value"] }),
+        ),
+        "bans_removed" => ("notification/bans/removed", player()),
+        "ip_bans_added" => (
+            "notification/ip_bans/added",
+            ban(("ip", event["ip"].clone()), &reason, source, expires),
+        ),
+        "ip_bans_removed" => ("notification/ip_bans/removed", event["ip"].clone()),
+        _ => return None,
+    })
 }
 
 /// A `UserBanDto` or `IpBanDto`: the reason when there is one, the end as an ISO-8601 instant.
@@ -493,88 +1134,4 @@ fn ban(who: (&str, Value), reason: &Option<String>, source: &str, expires: Optio
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn shared() -> std::sync::Arc<Shared> {
-        let dir = std::env::temp_dir().join(format!(
-            "horizon-management-methods-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Shared::with_install(&dir, None)
-    }
-
-    #[test]
-    fn the_lists_read_as_vanillas_dtos() {
-        let shared = shared();
-        let dir = &shared.dir;
-        std::fs::write(
-            dir.join("banned-players.json"),
-            r#"[{"uuid":"93e029a5-04a0-349d-90b2-f7e145b2644f","name":"Kim0","created":"2026-10-31 14:00:00 +0000",
-                "source":"Management server","expires":"2026-11-01 00:00:00 +0000","reason":"griefing"}]"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("ops.json"),
-            r#"[{"uuid":"93e029a5-04a0-349d-90b2-f7e145b2644f","name":"Kim0","level":3,"bypassesPlayerLimit":true}]"#,
-        )
-        .unwrap();
-        let lists = Lists(dir);
-        assert_eq!(
-            lists.bans(),
-            json!([{ "player": { "id": "93e029a5-04a0-349d-90b2-f7e145b2644f", "name": "Kim0" },
-                     "source": "Management server", "reason": "griefing", "expires": "2026-11-01T00:00:00Z" }])
-        );
-        assert_eq!(lists.operators()[0]["permissionLevel"], 3);
-        assert_eq!(lists.operators()[0]["bypassesPlayerLimit"], true);
-        assert_eq!(lists.allowlist(), json!([]));
-        assert_eq!(lists.ip_bans(), json!([]));
-    }
-
-    #[test]
-    fn list_edits_reach_the_game_checked_and_normalized() {
-        let kim = json!({ "id": "93e029a5-04a0-349d-90b2-f7e145b2644f" });
-        assert_eq!(
-            user_ban(&json!({ "player": kim, "expires": "2027-01-01T00:00:00Z" })).unwrap(),
-            json!({ "player": { "id": "93e029a504a0349d90b2f7e145b2644f", "name": null },
-                    "reason": null, "source": null, "expires": 1798761600000i64 })
-        );
-        assert!(user_ban(&json!({ "reason": "x" })).is_err());
-        assert!(user_ban(&json!({ "player": kim, "expires": "tomorrow" })).is_err());
-        assert_eq!(
-            ip_ban(&json!({ "ip": "203.0.113.7", "source": "Bot" })).unwrap(),
-            json!({ "ip": "203.0.113.7", "reason": null, "source": "Bot", "expires": null })
-        );
-        assert!(ip_ban(&json!({ "reason": "x" })).is_err());
-        assert_eq!(
-            incoming_ip_ban(&json!({ "player": { "name": "Kim0" } })).unwrap()["player"]["name"],
-            "Kim0"
-        );
-        assert_eq!(
-            operator(&json!({ "player": { "name": "Kim0" }, "permissionLevel": 2 })).unwrap(),
-            json!({ "player": { "id": null, "name": "Kim0" }, "permissionLevel": 2, "bypassesPlayerLimit": null })
-        );
-        assert!(operator(&json!({ "player": { "name": "Kim0" }, "permissionLevel": 5 })).is_err());
-        assert!(
-            operator(&json!({ "player": { "name": "Kim0" }, "bypassesPlayerLimit": 1 })).is_err()
-        );
-        assert_eq!(list_or_none(&Value::Null).unwrap(), Vec::<Value>::new());
-    }
-
-    #[test]
-    fn the_status_says_when_the_game_isnt_up() {
-        let shared = shared();
-        let reply = crate::management::receive(
-            &shared,
-            1,
-            r#"{"jsonrpc":"2.0","id":null,"method":"server/status"}"#,
-        );
-        assert_eq!(
-            reply.unwrap().unwrap(),
-            json!({ "jsonrpc": "2.0", "id": null, "result": {
-                "started": false, "version": { "name": "26.3", "protocol": 777 } } })
-        );
-    }
-}
+mod tests;

@@ -6,7 +6,10 @@ use super::{
     classes::Class,
     update::{above, below, rel},
 };
-use crate::{fluid::FluidState, registry::BlockStateId};
+use crate::{
+    fluid::{FluidKind, FluidState},
+    registry::BlockStateId,
+};
 use horizon_core::{geometry::Direction, position::BlockPos, random::RandomSource};
 
 /// `SculkSensorBlock.ACTIVE_TICKS` (calibrated sensors use 10).
@@ -56,8 +59,10 @@ pub struct SculkSpreader {
 }
 impl SculkSpreader {
     /// `addCursors`: charge in chunks of at most 1000, at most 32 cursors.
+    /// Once full, the remaining charge is discarded as before, without looping
+    /// over it.
     pub fn add_cursors(&mut self, start: BlockPos, mut charge: i32) {
-        while charge > 0 {
+        while charge > 0 && self.cursors.len() < MAX_CURSORS {
             let current = charge.min(MAX_CHARGE);
             self.add_cursor(ChargeCursor::new(start, current));
             charge -= current;
@@ -94,6 +99,13 @@ pub fn unpack_faces(data: i32) -> Vec<Direction> {
         .into_iter()
         .filter(|d| data & (1 << *d as i32) != 0)
         .collect()
+}
+
+/// `FluidState.is(Fluids.WATER)`: the source water fluid, which every
+/// waterlogged state holds (`Fluids.WATER.getSource(...)`), but neither
+/// flowing water nor another fluid.
+fn is_water(fluid: FluidState) -> bool {
+    fluid.kind() == FluidKind::Water
 }
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
@@ -326,8 +338,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     /// `ChargeCursor.update`.
     fn sculk_cursor_update(&mut self, cursor: &mut ChargeCursor, origin: BlockPos, veins: bool) {
-        // shouldUpdate: charge left and the origin's chunk is ticking.
-        if cursor.charge <= 0 || !self.level.is_ticking_chunk(origin.chunk()) {
+        // shouldUpdate: charge left and the origin is in block-ticking ticket range.
+        if cursor.charge <= 0 || !self.level.should_tick_blocks_at(origin.chunk()) {
             return;
         }
         if cursor.update_delay > 0 {
@@ -382,8 +394,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 Some(faces) if !faces.is_empty() => {
                     let b = self.b;
-                    let water = b.is_block(state, b.named.water) && b.fluid(state).is_source();
-                    if !b.is_air(state) && !water {
+                    if !b.is_air(state) && !is_water(b.fluid(state)) {
                         return false;
                     }
                     return self.sculk_regrow(pos, state, faces);
@@ -478,7 +489,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let b = self.b;
         let base = if self.is_vein(old) {
             old
-        } else if b.fluid(old) == FluidState::WATER {
+        } else if is_water(b.fluid(old)) {
             b.table
                 .set_bool(b.default_of(b.named.sculk_vein), b.props.waterlogged, true)
         } else {
@@ -507,8 +518,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
         }
         let fluid = b.fluid(existing);
-        if fluid != FluidState::EMPTY && !(b.is_block(existing, b.named.water) && fluid.is_source())
-        {
+        if fluid != FluidState::EMPTY && !is_water(fluid) {
             return false;
         }
         if self.sculk_in_tag(existing, "minecraft:fire") {
@@ -646,6 +656,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 continue;
             }
             let default_sculk = self.b.default_of(self.b.named.sculk);
+            self.emit(LevelEvent::BlockEvent {
+                pos: support_pos,
+                state: support_state,
+                kind: "push_entities_up",
+            });
             self.set_block_and_update(support_pos, default_sculk);
             self.sculk_sound(support_pos, "minecraft:block.sculk.spread", 1.0, 1.0);
             self.sculk_spread_all(default_sculk, support_pos, &ALL_SPREADS);
@@ -788,14 +803,19 @@ impl Behaviours {
         ticks: &mut Ticks,
         pos: BlockPos,
         power: i32,
+        active_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
-        let active_ticks = if self.block(state) == self.named.calibrated_sculk_sensor {
-            CALIBRATED_ACTIVE_TICKS
-        } else {
-            SENSOR_ACTIVE_TICKS
-        };
+        let active_ticks = active_ticks
+            .map(|ticks| ticks.clamp(1, 200))
+            .unwrap_or_else(|| {
+                if self.block(state) == self.named.calibrated_sculk_sensor {
+                    CALIBRATED_ACTIVE_TICKS
+                } else {
+                    SENSOR_ACTIVE_TICKS
+                }
+            });
         sim.sculk_sensor_activate(pos, state, power, active_ticks);
     }
     /// The click sound after an activation.
@@ -827,6 +847,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        bloom_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -836,7 +857,11 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.bloom, true);
         sim.set_block_and_update(pos, next);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, PULSE_TICKS);
+        sim.schedule_tick(
+            pos,
+            block,
+            bloom_ticks.map_or(PULSE_TICKS, |ticks| ticks.clamp(1, 200)),
+        );
     }
     /// `SculkShriekerBlockEntity.shriek`'s block half: `shrieking` for 90 ticks.
     pub fn sculk_shrieker_shriek<L: LevelAccess + ?Sized>(
@@ -844,6 +869,7 @@ impl Behaviours {
         level: &mut L,
         ticks: &mut Ticks,
         pos: BlockPos,
+        shriek_ticks: Option<i32>,
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
@@ -853,7 +879,11 @@ impl Behaviours {
         let next = self.table.set_bool(state, self.props.shrieking, true);
         sim.set_block(pos, next, 2);
         let block = self.block(state);
-        sim.schedule_tick(pos, block, SHRIEKING_TICKS);
+        sim.schedule_tick(
+            pos,
+            block,
+            shriek_ticks.map_or(SHRIEKING_TICKS, |ticks| ticks.clamp(1, 200)),
+        );
         sim.level_event(3007, pos, 0);
     }
     /// `SculkSpreader.updateCursors` for a catalyst at `origin`.
@@ -867,5 +897,27 @@ impl Behaviours {
     ) {
         self.sim(level, ticks)
             .sculk_update_cursors(spreader, origin, spread_veins);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_cursors_stops_when_the_cursor_list_is_full() {
+        let mut spreader = SculkSpreader::default();
+        spreader.add_cursors(BlockPos::new(0, 0, 0), i32::MAX);
+        assert_eq!(spreader.cursors.len(), MAX_CURSORS);
+        assert!(spreader.cursors.iter().all(|c| c.charge == MAX_CHARGE));
+
+        let mut partial = SculkSpreader::default();
+        for _ in 1..MAX_CURSORS {
+            partial.add_cursor(ChargeCursor::new(BlockPos::new(0, 0, 0), 1));
+        }
+        partial.add_cursors(BlockPos::new(1, 2, 3), 40);
+        assert_eq!(partial.cursors.len(), MAX_CURSORS);
+        assert_eq!(partial.cursors[MAX_CURSORS - 1].charge, 40);
+        assert_eq!(partial.cursors[MAX_CURSORS - 1].pos, BlockPos::new(1, 2, 3));
     }
 }

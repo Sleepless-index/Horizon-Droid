@@ -7,13 +7,34 @@
 //!   comparisons and logic read the first component; a value takes its declared type at the
 //!   end (`int` truncates toward zero, `bool` is "not zero"). Unknown names read 0 and are
 //!   reported once.
-//! - OQ-26: `smooth` runs per frame with the frame time; its fade times are seconds (1 by
-//!   default) to cover half of the remaining distance, `fadeIn` while rising, `fadeOut` while
-//!   falling. Each call keeps its own state, so the optional id is not needed.
+//! - OQ-26: `smooth` runs per frame with the frame time; its fade times (1 by default) are
+//!   half-lives counted in tenths of a second (`FADE_UNIT`), `fadeIn` while rising, `fadeOut`
+//!   while falling. Each call keeps its own state, so the optional id is not needed. As in Iris
+//!   1.11.7, the first argument is that id when it is written as a number and more follow.
+//!   A `smooth` in an `if` branch not taken keeps its value until the branch is taken again:
+//!   `if` evaluates only the conditions up to the first true one and that branch (#9371).
+//! - Unknown names, as in Iris 1.11.7 (#8995): an expression naming something the custom
+//!   uniforms can't see (an unknown name, or one of [`HIDDEN`]) reads 0 as a whole, even when
+//!   the name is in an `if` branch not taken, and so does every expression using its uniform or
+//!   variable. Only the names of [`NOT_GIVEN_YET`] read 0 alone.
+//! - Types, as in Iris 1.11.7 (#9086, #9126): an expression without its declared type (an
+//!   `int` given a float, a `float` given a vector or a bool...), joining a vector and a scalar,
+//!   or calling a function Iris's custom uniforms don't have, reads 0 as a whole, and so does
+//!   everything using it. The rules ([`Ty`]) are a fit to our probe packs.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::Properties;
+
+/// The seconds one unit of a `smooth` fade time lasts. Fitted to Iris 1.11.7 with a probe pack of
+/// our own (`smoothprobe`: `smooth(rainStrength, f, f)` for several fades, read across the scene
+/// suite's weather changes): a half-life of a tenth of the fade time's seconds gives every
+/// measured value within 0.016. A second probe pack of ours (#9371: a square wave from `if`,
+/// `eyeBrightness`, `worldTime`; fades 0.5 to 100, the default 1, rising and falling) fits the
+/// same unit: half-life / fade between 0.085 and 0.100 over 63 readings. These are fits to our
+/// probes' Iris values, not Iris's rule. Horizon's built-in smoothed uniforms use the same 0.1 s
+/// unit (`pack_uniforms.rs` `SECONDS_A_TICK`).
+const FADE_UNIT: f64 = 0.1;
 
 /// A value: up to 16 components (matrices only as names, for `m.column.row`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,9 +81,91 @@ impl Val {
     }
 }
 
+/// Built-in names Iris 1.11.7's custom uniforms can't see, though the game may give them (most
+/// are frame uniforms here). Our probe packs (#8995) read 0 from `(<name>) * 0.0 + 2.0` for
+/// these, and 2 for 29 others (`skyColor.x`, `entityColor.x`, `blockEntityId`, `frameTime`...);
+/// for `centerDepthSmooth`, Iris warns `Unknown variable` (#9126's probe).
+const HIDDEN: [&str; 13] = [
+    "alphaTestRef",
+    "atlasSize",
+    "blendFunc",
+    "centerDepthSmooth",
+    "dimension",
+    "entityId",
+    "fogColor",
+    "fogDensity",
+    "fogEnd",
+    "fogMode",
+    "fogShape",
+    "fogStart",
+    "renderStage",
+];
+
+/// Names Iris 1.11.7's custom uniforms see (our probe of #8995) that the game doesn't give yet:
+/// such a name alone reads 0, and the expression keeps the rest.
+const NOT_GIVEN_YET: [&str; 1] = ["currentRenderedItemId"];
+
+/// The `int` built-ins of Iris 1.11.7's custom uniforms (an int vector for `eyeBrightness`,
+/// `eyeBrightnessSmooth` and the `...PositionInt`s). Our probe packs of #9126 wrote each name
+/// alone into an `int`, a `float` and a `bool` uniform: Iris kept these in `int` and `float`.
+const INT_NAMES: [&str; 22] = [
+    "bedrockLevel",
+    "biome",
+    "biome_category",
+    "biome_precipitation",
+    "blockEntityId",
+    "bossBattle",
+    "cameraPositionInt",
+    "currentRenderedItemId",
+    "eyeBrightness",
+    "eyeBrightnessSmooth",
+    "frameCounter",
+    "heightLimit",
+    "heldBlockLightValue",
+    "heldBlockLightValue2",
+    "heldItemId",
+    "heldItemId2",
+    "isEyeInWater",
+    "logicalHeightLimit",
+    "moonPhase",
+    "previousCameraPositionInt",
+    "worldDay",
+    "worldTime",
+];
+
+/// The `bool` built-ins (the same probes: Iris kept these only in `bool`). Every other built-in
+/// is a float there, kept only in `float`.
+const BOOL_NAMES: [&str; 16] = [
+    "feetInWater",
+    "firstPersonCamera",
+    "hasCeiling",
+    "hasSkylight",
+    "hideGUI",
+    "inSwimmingAnimation",
+    "isElytraFlying",
+    "isRiding",
+    "isRightHanded",
+    "isSpectator",
+    "is_burning",
+    "is_hurt",
+    "is_invisible",
+    "is_on_ground",
+    "is_sneaking",
+    "is_sprinting",
+];
+
+/// The functions of Iris 1.11.7's custom uniforms that give a float whatever numbers they take
+/// (our probe: into an `int` uniform, Iris refused each with numbers alone).
+const FLOAT_FUNCTIONS: [&str; 25] = [
+    "acos", "asin", "atan", "atan2", "cos", "degrees", "exp", "exp10", "exp2", "frac", "log",
+    "log10", "log2", "mix", "pow", "radians", "random", "sign", "signum", "sin", "smooth", "sqrt",
+    "tan", "todeg", "torad",
+];
+
 #[derive(Clone, Debug)]
 enum Expr {
-    Num(f64),
+    /// A number, and whether it is written as a float (`2.0`, not `2`).
+    Num(f64, bool),
     /// A name and its component (`x`, `2`, `2.1` as column 2, row 1).
     Name(String, Option<(usize, Option<usize>)>),
     Call(String, Vec<Expr>, usize),
@@ -71,7 +174,7 @@ enum Expr {
     Bin(&'static str, Box<Expr>, Box<Expr>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Item {
     name: String,
     ty: String,
@@ -80,18 +183,23 @@ struct Item {
 }
 
 /// The pack's custom uniforms and variables, with the state `smooth` and `random` keep.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Custom {
     items: Vec<Item>,
     /// `smooth` state per call site.
     smooth: HashMap<usize, f64>,
     seed: u64,
     unknown: HashSet<String>,
+    /// Per item, whether it reads 0 because it names something unknown (directly or through
+    /// another item); worked out on the first `eval`.
+    broken: Option<Vec<bool>>,
     /// `BIOME_*`, `CAT_*` and `PPT_*` (crate::biomes).
     constants: HashMap<String, f64>,
     /// Expressions that did not parse, and unknown names, as `key: message`.
     pub notes: Vec<String>,
     calls: usize,
+    /// Whether `smooth` has started on a frame of the world (see [`Custom::world_frame`]).
+    world_seen: bool,
 }
 
 impl Custom {
@@ -139,6 +247,34 @@ impl Custom {
         self.smooth.clear();
     }
 
+    /// Called before each frame's [`Custom::eval`], with whether the camera's biome is known (its
+    /// chunk loaded). Until the first frame that knows it, `smooth` restarts every frame, so it
+    /// starts from that frame's values rather than from the frames before it (the biome reads
+    /// -1 there). From then on it keeps going for as long as the pack runs, through teleports
+    /// and the frames whose chunk isn't loaded yet: in Iris 1.11.7, our probe pack's
+    /// `smooth(cameraPosition.y + 200.0, 1000, 1000)` kept smoothing across teleports within a
+    /// dimension, and started again when the player entered the Nether.
+    pub fn world_frame(&mut self, biome_known: bool) {
+        if !self.world_seen {
+            self.restart_smoothing();
+            self.world_seen = biome_known;
+        }
+    }
+
+    /// Forgets the world's frames, as a pack just loaded has seen none: `smooth` restarts every
+    /// frame again until one knows the camera's biome (`Renderer::reset_shader_pack_history`).
+    pub fn forget_world(&mut self) {
+        self.restart_smoothing();
+        self.world_seen = false;
+    }
+
+    /// Restarts `smooth` and `random` for a frame of the world's tick `tick`, so a frame drawn
+    /// again at that tick evaluates the same (`HORIZON_STILL`).
+    pub fn restart_at(&mut self, tick: u64) {
+        self.restart_smoothing();
+        self.seed = (0x9e37_79b9_7f4a_7c15 ^ tick.wrapping_mul(0xbf58_476d_1ce4_e5b9)).max(1);
+    }
+
     /// Names the game's biomes (registry identifiers, in id order) for `BIOME_*`.
     pub fn set_biomes(&mut self, biomes: &[&str]) {
         self.constants = crate::biomes::constants(biomes);
@@ -156,11 +292,19 @@ impl Custom {
     /// values of the game's uniforms and constants (`BIOME_*`...). Returns the uniforms'
     /// values, in the order of `uniforms`.
     pub fn eval(&mut self, dt: f64, builtin: &dyn Fn(&str) -> Option<Val>) -> Vec<Val> {
+        if self.broken.is_none() {
+            self.broken = Some(self.resolve(builtin));
+        }
+        let broken = self.broken.take().unwrap_or_default();
         let mut vars: HashMap<String, Val> = HashMap::new();
         let mut out = Vec::new();
         let items = std::mem::take(&mut self.items);
-        for item in &items {
-            let v = self.value(&item.expr, dt, &vars, builtin);
+        for (item, &broken) in items.iter().zip(&broken) {
+            let v = if broken {
+                Val::scalar(0.0)
+            } else {
+                self.value(&item.expr, dt, &vars, builtin)
+            };
             let v = match item.ty.as_str() {
                 "int" => Val::scalar(v.x().trunc()),
                 "bool" => Val::scalar(f64::from(u8::from(v.truth()))),
@@ -182,7 +326,84 @@ impl Custom {
             }
         }
         self.items = items;
+        self.broken = Some(broken);
         out
+    }
+
+    /// Which items read 0: those naming something neither an item, the game (outside
+    /// [`HIDDEN`]) nor a constant gives, and then those naming such an item. Notes each once.
+    fn resolve(&mut self, builtin: &dyn Fn(&str) -> Option<Val>) -> Vec<bool> {
+        let items: HashSet<&str> = self.items.iter().map(|i| i.name.as_str()).collect();
+        let known = |n: &str| {
+            n == "pi"
+                || n.starts_with("BIOME_")
+                || self.constants.contains_key(n)
+                || NOT_GIVEN_YET.contains(&n)
+                || (!HIDDEN.contains(&n) && builtin(n).is_some())
+        };
+        let mut broken = vec![false; self.items.len()];
+        let mut uses: Vec<Vec<&str>> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let mut names = Vec::new();
+            names_in(&item.expr, &mut names);
+            if let Some(n) = names.iter().find(|n| !items.contains(*n) && !known(n)) {
+                self.notes.push(format!(
+                    "`{}` reads 0: `{n}` is unknown to custom uniforms",
+                    item.name
+                ));
+                broken[i] = true;
+            } else if let Err(why) = self.typed(item, builtin) {
+                self.notes.push(format!("`{}` reads 0: {why}", item.name));
+                broken[i] = true;
+            }
+            uses.push(names.into_iter().filter(|n| items.contains(n)).collect());
+        }
+        loop {
+            let dead: HashSet<&str> = (self.items.iter().zip(&broken))
+                .filter(|(_, b)| **b)
+                .map(|(i, _)| i.name.as_str())
+                .collect();
+            let mut changed = false;
+            for (i, item) in self.items.iter().enumerate() {
+                if let Some(n) = uses[i].iter().find(|n| !broken[i] && dead.contains(*n)) {
+                    self.notes.push(format!(
+                        "`{}` reads 0: it uses `{n}`, which does",
+                        item.name
+                    ));
+                    broken[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return broken;
+            }
+        }
+    }
+
+    /// Whether `item`'s expression has its declared type, by the rules of [`Ty`].
+    fn typed(&self, item: &Item, builtin: &dyn Fn(&str) -> Option<Val>) -> Result<(), String> {
+        let name_ty = |n: &str| {
+            if let Some(other) = self.items.iter().find(|i| i.name == n) {
+                return Ty::declared(&other.ty);
+            }
+            let int = INT_NAMES.contains(&n);
+            match builtin(n) {
+                _ if n == "pi" => Ty::Float,
+                _ if self.constants.contains_key(n) || n.starts_with("BIOME_") => Ty::Int,
+                None | Some(Val { n: 1, .. }) if int => Ty::Int,
+                None | Some(Val { n: 1, .. }) if BOOL_NAMES.contains(&n) => Ty::Bool,
+                None | Some(Val { n: 1, .. }) => Ty::Float,
+                Some(Val { n: c @ 2..=4, .. }) => Ty::Vector(c, int),
+                Some(_) => Ty::Matrix,
+            }
+        };
+        let got = ty(&item.expr, &name_ty)?;
+        let want = Ty::declared(&item.ty);
+        if got.fits(want) {
+            Ok(())
+        } else {
+            Err(format!("it gives {got} where `{}` is declared", item.ty))
+        }
     }
 
     fn random(&mut self) -> f64 {
@@ -201,15 +422,10 @@ impl Custom {
     ) -> Val {
         let ev = |e: &Expr, s: &mut Self| s.value(e, dt, vars, builtin);
         match e {
-            Expr::Num(x) => Val::scalar(*x),
+            Expr::Num(x, _) => Val::scalar(*x),
             Expr::Name(name, component) => {
                 let v = match name.as_str() {
                     "pi" => Some(Val::scalar(std::f64::consts::PI)),
-                    "true" | "isRightHanded" | "is_on_ground" | "hasSkylight" => Some(Val::scalar(1.0)),
-                    "false" | "isNether" | "hasCeiling" => Some(Val::scalar(0.0)),
-                    "bedrockLevel" => Some(Val::scalar(-64.0)),
-                    "heightLimit" | "logicalHeightLimit" => Some(Val::scalar(384.0)),
-                    "lightningBoltPosition" => Some(Val::vector(&[0.0, 10000.0, 0.0, 0.0])),
                     n => vars
                         .get(n)
                         .copied()
@@ -258,6 +474,18 @@ impl Custom {
                     _ => bool_(a.truth() || b.truth()),
                 }
             }
+            Expr::Call(f, args, _) if f == "if" => {
+                // Only the conditions up to the first true one and its branch are evaluated: a
+                // `smooth` in a branch not taken keeps its value and doesn't advance.
+                let mut i = 0;
+                while i + 1 < args.len() {
+                    if ev(&args[i], self).truth() {
+                        return ev(&args[i + 1], self);
+                    }
+                    i += 2;
+                }
+                args.last().map_or(Val::scalar(0.0), |e| ev(e, self))
+            }
             Expr::Call(f, args, site) => {
                 let a: Vec<Val> = args.iter().map(|e| ev(e, self)).collect();
                 let arg = |i: usize| a.get(i).copied().unwrap_or(Val::scalar(0.0));
@@ -284,7 +512,9 @@ impl Custom {
                         .copied()
                         .reduce(|p, q| p.zip(q, f64::max))
                         .unwrap_or(arg(0)),
-                    "clamp" => arg(0).zip(arg(1), f64::max).zip(arg(2), f64::min),
+                    // The upper bound first, then the lower: with min > max the lower wins, as
+                    // our probes read in Iris 1.11.7 (`clamp(5.0, 3.0, 1.0)` gives 3, #9307).
+                    "clamp" => arg(0).zip(arg(2), f64::min).zip(arg(1), f64::max),
                     "abs" => one(f64::abs),
                     "floor" => one(f64::floor),
                     "ceil" => one(f64::ceil),
@@ -297,11 +527,9 @@ impl Custom {
                     "log2" => one(f64::log2),
                     "log10" => one(f64::log10),
                     "sqrt" => one(f64::sqrt),
-                    "round" => one(f64::round),
                     "signum" | "sign" => one(|v| if v == 0.0 { 0.0 } else { v.signum() }),
                     "pow" => arg(0).zip(arg(1), f64::powf),
                     "fmod" => arg(0).zip(arg(1), |p, q| p - q * (p / q).floor()),
-                    "lerp" => arg(1).zip(arg(2), |p, q| p + (q - p) * x),
                     "mix" => arg(0).zip(arg(1), |p, q| p + (q - p) * arg(2).x()),
                     "edge" => Val::scalar(if arg(1).x() < x { 0.0 } else { 1.0 }),
                     "random" if a.len() == 2 => Val::scalar(x + (arg(1).x() - x) * self.random()),
@@ -310,33 +538,27 @@ impl Custom {
                         Val::scalar((x + (arg(1).x() - x) * self.random()).floor())
                     }
                     "randomInt" => Val::scalar((self.random() * f64::from(i32::MAX)).floor()),
-                    "if" | "ifb" => {
-                        let mut i = 0;
-                        while i + 1 < a.len() {
-                            if a[i].truth() {
-                                return a[i + 1];
-                            }
-                            i += 2;
-                        }
-                        a.last().copied().unwrap_or(Val::scalar(0.0))
-                    }
                     "smooth" => {
-                        let (val, fade_in, fade_out) = match a.len() {
-                            4 => (arg(1).x(), arg(2).x(), arg(3).x()),
-                            3 => (x, arg(1).x(), arg(2).x()),
-                            2 => (x, arg(1).x(), arg(1).x()),
-                            _ => (x, 1.0, 1.0),
-                        };
+                        // A first argument written as a number names the call when more
+                        // follow (`smooth(1, x, 2)`); any other is the value (`smooth(x, 2)`).
+                        let named = a.len() > 1 && matches!(args[0], Expr::Num(..));
+                        let rest = &a[usize::from(named)..];
+                        let at = |i: usize| rest.get(i).map(Val::x);
+                        let val = at(0).unwrap_or(0.0);
+                        let fade_in = at(1).unwrap_or(1.0);
+                        let fade_out = at(2).unwrap_or(fade_in);
                         let state = self.smooth.entry(*site).or_insert(val);
                         let fade = if val > *state { fade_in } else { fade_out };
-                        if fade > 0.0 {
-                            *state = val + (*state - val) * 0.5f64.powf(dt / fade);
+                        // A value it already holds stays as it is: an infinite one too, which
+                        // the step below would turn into NaN (inf - inf). Our probe read
+                        // `smooth(1.0 / 0.0, 5, 5)` as +inf in Iris 1.11.7.
+                        if fade > 0.0 && *state != val {
+                            *state = val + (*state - val) * 0.5f64.powf(dt / (fade * FADE_UNIT));
                         } else {
                             *state = val;
                         }
                         Val::scalar(*state)
                     }
-                    "print" => arg(2),
                     "between" => {
                         Val::scalar(f64::from(u8::from(x >= arg(1).x() && x <= arg(2).x())))
                     }
@@ -369,7 +591,15 @@ struct Parser<'a> {
     tokens: Vec<String>,
     at: usize,
     calls: &'a mut usize,
+    nesting: usize,
 }
+
+/// Deepest nesting of brackets, unary operators and call arguments, so that a pack can't
+/// overflow the stack while its expression parses.
+const NESTING: usize = 64;
+/// Most tokens an expression may have. A run like `1+1+1+...` builds a tree as deep as it is
+/// long without nesting, and every walk of the tree (`eval`, `clone`, drop) recurses per level.
+const TOKENS: usize = 512;
 
 const OPERATORS: [&str; 18] = [
     "||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", "(", ")", ",", ".",
@@ -419,6 +649,7 @@ impl<'a> Parser<'a> {
             tokens,
             at: 0,
             calls,
+            nesting: 0,
         }
     }
     fn peek(&self) -> Option<&str> {
@@ -430,8 +661,11 @@ impl<'a> Parser<'a> {
         hit
     }
     fn expr_all(&mut self) -> Result<Expr, String> {
-        while self.tokens.last().is_some_and(|t| t == ";") {
-            self.tokens.pop();
+        if self.tokens.len() > TOKENS {
+            return Err(format!(
+                "the expression is too long: {} tokens",
+                self.tokens.len()
+            ));
         }
         let e = self.binary(0)?;
         match self.peek() {
@@ -464,6 +698,16 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
     fn unary(&mut self) -> Result<Expr, String> {
+        // Every nesting (brackets, arguments, repeated operators) passes through here.
+        self.nesting += 1;
+        if self.nesting > NESTING {
+            return Err("the expression is nested too deeply".into());
+        }
+        let e = self.unary_inner();
+        self.nesting -= 1;
+        e
+    }
+    fn unary_inner(&mut self) -> Result<Expr, String> {
         if self.eat("-") {
             return Ok(Expr::Neg(Box::new(self.unary()?)));
         }
@@ -490,7 +734,7 @@ impl<'a> Parser<'a> {
             return t
                 .trim_end_matches(['f', 'F'])
                 .parse()
-                .map(Expr::Num)
+                .map(|x| Expr::Num(x, t.contains(['.', 'e', 'E', 'f', 'F'])))
                 .map_err(|_| format!("bad number `{t}`"));
         }
         if !is_name(&t) {
@@ -508,6 +752,9 @@ impl<'a> Parser<'a> {
                         return Err(format!("missing `)` after the arguments of `{t}`"));
                     }
                 }
+            }
+            if t == "smooth" {
+                smooth_arguments(&args)?;
             }
             *self.calls += 1;
             return Ok(Expr::Call(t, args, *self.calls));
@@ -536,130 +783,248 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The `smooth` calls Iris 1.11.7 resolves: `smooth(val)`, `smooth(val, fade)`,
+/// `smooth(val, fadeIn, fadeOut)`, and the same with a number written first as the call's id
+/// (`smooth(1, val, fadeIn, fadeOut)`). It drops a uniform with any other, which then reads 0.
+fn smooth_arguments(args: &[Expr]) -> Result<(), String> {
+    let named = args.len() > 1 && matches!(args[0], Expr::Num(..));
+    if (1..=3).contains(&(args.len() - usize::from(named))) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`smooth` with {} arguments{} (Iris reads it as 0)",
+            args.len(),
+            if named {
+                ""
+            } else {
+                ", the first not a number"
+            }
+        ))
+    }
+}
+
+/// The type of an expression, for the check Iris 1.11.7 makes before it keeps a custom uniform
+/// or variable (#9086, #9126). The rules are a fit to our probe packs' values and warnings in
+/// Iris, not a rule Iris documents:
+/// - A number is an `int` (`2`) or a `float` (`2.0`). `pi` is a float, `BIOME_*`, `CAT_*` and
+///   `PPT_*` are ints, and the built-ins have the types of [`INT_NAMES`] and [`BOOL_NAMES`].
+///   `true` and `false` aren't names there at all.
+/// - The only conversion is an `int` taken as a `float`: `float = 2` and `sin(0)` work, while
+///   `int = 2.0`, `float = 1 > 0`, `bool = 1` and `vec2 = eyeBrightness` (an int vector) read 0.
+/// - `+ - * %` of two ints give an int, with a float a float; `/` always gives a float
+///   (`int = 7 / 2` reads 0). They take no bool. A vector meets only the same vector type:
+///   `vec3 * 2.0`, `vec3 + vec2` and `eyeBrightness + vec2(...)` read 0. Unary minus keeps the
+///   type and takes no bool.
+/// - `< <= > >=` take numbers, `== !=` two numbers or two bools, `&& || !` bools; all give a
+///   bool.
+/// - `vecN(...)` takes exactly N numbers. `floor` and `ceil` give an int, and so does
+///   `randomInt`, which takes ints only; `abs`, `min`, `max`, `clamp`, `fmod` and `edge` the
+///   type of their numbers; [`FLOAT_FUNCTIONS`] a
+///   float; `between`, `equals` and `in` a bool; `if` takes bool conditions and values of one
+///   type (an int and a float give a float). `abs`, `floor`, `ceil`, `min`/`max` of two,
+///   `clamp` and three-argument `if` also take vectors of one type; every other function only
+///   scalars. `round`, `ifb`, `lerp` and `print` are no functions there (Iris warns "No such
+///   function"), nor is any other name.
+/// - A matrix counts only through a component (`m.0.1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ty {
+    /// A name whose type we don't know: it fits anything.
+    Any,
+    Int,
+    Float,
+    Bool,
+    /// A vector of N components, of ints when `true` (`eyeBrightness`).
+    Vector(usize, bool),
+    Matrix,
+}
+
+impl Ty {
+    fn declared(ty: &str) -> Self {
+        match ty {
+            "int" => Ty::Int,
+            "bool" => Ty::Bool,
+            "vec2" | "vec3" | "vec4" => Ty::Vector((ty.as_bytes()[3] - b'0') as usize, false),
+            _ => Ty::Float,
+        }
+    }
+    /// Whether a value of this type may stand where `want` is expected.
+    fn fits(self, want: Ty) -> bool {
+        self == want || self == Ty::Any || want == Ty::Any || (self, want) == (Ty::Int, Ty::Float)
+    }
+    fn vector(self) -> bool {
+        matches!(self, Ty::Vector(..))
+    }
+    /// The type `types` share, `Any` aside, for vectors and bools.
+    fn same(types: &[Ty]) -> Option<Ty> {
+        let mut out = Ty::Any;
+        for &t in types {
+            if t != Ty::Any && out != Ty::Any && t != out {
+                return None;
+            }
+            if t != Ty::Any {
+                out = t;
+            }
+        }
+        Some(out)
+    }
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Ty::Any => write!(f, "unknown"),
+            Ty::Int => write!(f, "an int"),
+            Ty::Float => write!(f, "a float"),
+            Ty::Bool => write!(f, "a bool"),
+            Ty::Vector(n, false) => write!(f, "a vec{n}"),
+            Ty::Vector(n, true) => write!(f, "an ivec{n}"),
+            Ty::Matrix => write!(f, "a matrix"),
+        }
+    }
+}
+
+/// Numbers only: a float when one of `types` is, else an int.
+fn numbers(types: &[Ty], what: &str) -> Result<Ty, String> {
+    let mut out = Ty::Any;
+    for &t in types {
+        match t {
+            Ty::Any => {}
+            Ty::Int if out != Ty::Float => out = Ty::Int,
+            Ty::Int => {}
+            Ty::Float => out = Ty::Float,
+            _ => return Err(format!("{what} is given {t}")),
+        }
+    }
+    Ok(out)
+}
+
+fn boolean(t: Ty, what: &str) -> Result<Ty, String> {
+    if t.fits(Ty::Bool) {
+        Ok(Ty::Bool)
+    } else {
+        Err(format!("{what} is given {t}"))
+    }
+}
+
+/// The type of `e` (rules on [`Ty`]), or why it has none.
+fn ty(e: &Expr, name: &dyn Fn(&str) -> Ty) -> Result<Ty, String> {
+    match e {
+        Expr::Num(_, float) => Ok(if *float { Ty::Float } else { Ty::Int }),
+        Expr::Name(n, Some(_)) => Ok(match name(n) {
+            Ty::Vector(_, true) => Ty::Int,
+            Ty::Vector(_, false) | Ty::Matrix => Ty::Float,
+            t => t,
+        }),
+        Expr::Name(n, None) => match name(n) {
+            Ty::Matrix => Err(format!("the matrix `{n}` is used without a component")),
+            t => Ok(t),
+        },
+        Expr::Neg(a) => match ty(a, name)? {
+            Ty::Bool => Err("`-` is given a bool".into()),
+            t => Ok(t),
+        },
+        Expr::Not(a) => boolean(ty(a, name)?, "`!`"),
+        Expr::Bin(op, a, b) => {
+            let (a, b) = (ty(a, name)?, ty(b, name)?);
+            let what = format!("`{op}`");
+            match *op {
+                "+" | "-" | "*" | "/" | "%" if a.vector() || b.vector() => {
+                    Ty::same(&[a, b]).ok_or_else(|| format!("`{op}` joins {a} and {b}"))
+                }
+                "+" | "-" | "*" | "%" => numbers(&[a, b], &what),
+                "/" => numbers(&[a, b], &what).map(|_| Ty::Float),
+                "&&" | "||" => boolean(a, &what).and(boolean(b, &what)),
+                "==" | "!=" if a.fits(Ty::Bool) && b.fits(Ty::Bool) => Ok(Ty::Bool),
+                _ => numbers(&[a, b], &what).map(|_| Ty::Bool),
+            }
+        }
+        Expr::Call(f, args, _) => {
+            let a = args
+                .iter()
+                .map(|e| ty(e, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            let what = format!("`{f}`");
+            let same = || Ty::same(&a).ok_or_else(|| format!("`{f}` mixes types"));
+            let scalars = !a.iter().any(|t| t.vector());
+            const OTHERS: [&str; 15] = [
+                "vec2",
+                "vec3",
+                "vec4",
+                "abs",
+                "floor",
+                "ceil",
+                "min",
+                "max",
+                "clamp",
+                "fmod",
+                "edge",
+                "randomInt",
+                "between",
+                "equals",
+                "in",
+            ];
+            if !(OTHERS.contains(&f.as_str()) || f == "if" || FLOAT_FUNCTIONS.contains(&f.as_str()))
+            {
+                return Err(format!("`{f}()` is no function of custom uniforms"));
+            }
+            match f.as_str() {
+                "vec2" | "vec3" | "vec4" => {
+                    let n = (f.as_bytes()[3] - b'0') as usize;
+                    match numbers(&a, &what) {
+                        Ok(_) if a.len() == n => Ok(Ty::Vector(n, false)),
+                        _ => Err(format!("`{f}` takes {n} numbers")),
+                    }
+                }
+                "abs" | "floor" | "ceil" if a.len() == 1 && !scalars => Ok(a[0]),
+                "min" | "max" if a.len() == 2 && !scalars => same(),
+                "clamp" if a.len() == 3 && !scalars => same(),
+                "if" if a.len() == 3 && !scalars => {
+                    boolean(a[0], "the condition of `if`")?;
+                    Ty::same(&a[1..]).ok_or_else(|| format!("`{f}` mixes types"))
+                }
+                _ if !scalars => Err(format!("`{f}` takes scalars only")),
+                "floor" | "ceil" => numbers(&a, &what).map(|_| Ty::Int),
+                "abs" | "min" | "max" | "clamp" | "fmod" | "edge" => numbers(&a, &what),
+                "randomInt" if a.iter().all(|t| t.fits(Ty::Int)) => Ok(Ty::Int),
+                "randomInt" => Err("`randomInt` takes ints only".into()),
+                "between" | "equals" | "in" => numbers(&a, &what).map(|_| Ty::Bool),
+                "if" => {
+                    let mut values = Vec::new();
+                    for (i, &t) in a.iter().enumerate() {
+                        if i % 2 == 0 && i + 1 < a.len() {
+                            boolean(t, "a condition of `if`")?;
+                        } else {
+                            values.push(t);
+                        }
+                    }
+                    match Ty::same(&values) {
+                        Some(Ty::Bool) => Ok(Ty::Bool),
+                        _ => numbers(&values, &what),
+                    }
+                }
+                _ => numbers(&a, &what).map(|_| Ty::Float),
+            }
+        }
+    }
+}
+
+/// The names `e` reads, calls left out, in order.
+fn names_in<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+    match e {
+        Expr::Num(..) => {}
+        Expr::Name(n, _) => out.push(n),
+        Expr::Call(_, args, _) => args.iter().for_each(|a| names_in(a, out)),
+        Expr::Neg(a) | Expr::Not(a) => names_in(a, out),
+        Expr::Bin(_, a, b) => {
+            names_in(a, out);
+            names_in(b, out);
+        }
+    }
+}
+
 fn is_name(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Macros;
-
-    fn custom(text: &str) -> Custom {
-        Custom::parse(&Properties::parse(text, &Macros::standard()))
-    }
-
-    #[test]
-    fn one_trailing_terminator_preserves_variable_and_uniform_values() {
-        for text in [
-            "variable.float.base = 0.25;\nuniform.float.answer = base * 2;\n",
-            "variable.float.base = 0.25;  \nuniform.float.answer = base * 2;  \n",
-            "variable.float.base = 0.25\nuniform.float.answer = base * 2\n",
-        ] {
-            let mut parsed = custom(text);
-            assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
-            assert_eq!(parsed.eval(0.016, &|_| None), [Val::scalar(0.5)]);
-            assert!(parsed.notes.is_empty(), "{:?}", parsed.notes);
-        }
-    }
-
-    #[test]
-    fn terminator_does_not_allow_extra_statements_or_empty_expressions() {
-        for expression in ["0.5; 0.1", "0.5;;", ";"] {
-            let parsed = custom(&format!("uniform.float.answer = {expression}\n"));
-            assert!(!parsed.notes.is_empty(), "{expression}");
-            assert_eq!(parsed.uniforms().count(), 0);
-        }
-    }
-
-    #[test]
-    fn expressions_follow_c_precedence_and_file_order() {
-        let mut c = custom(
-            "variable.float.a = 1 + 2 * 3 - 4 % 3\n\
-             uniform.float.b = a / 2\n\
-             uniform.bool.c = a > 5 && !(b < 1) || false\n\
-             uniform.int.d = -7 / 2\n\
-             uniform.vec3.e = vec3(a, cameraPosition.y, 2) * 2\n\
-             uniform.float.f = if(a < 0, 1, a < 7, 2, 3) + clamp(fmod(-1, 4), 0, 2.5) + min(4, 2, 3)\n\
-             uniform.float.g = gbufferModelView.0.1 + frac(sunAngle - 0.25) + pi * 0\n\
-             uniform.float.h = unknownThing + in(biome, 3, BIOME_DESERT)\n\
-             uniform.int.i = biome == BIOME_PALE_GARDEN || biome == BIOME_OLD\n\
-             uniform.int.j = CAT_OCEAN + PPT_RAIN\n",
-        );
-        c.set_biomes(&["minecraft:beach", "minecraft:desert"]);
-        assert!(c.notes.is_empty(), "{:?}", c.notes);
-        let names: Vec<_> = c.uniforms().map(|u| u.0).collect();
-        assert_eq!(names, ["b", "c", "d", "e", "f", "g", "h", "i", "j"]);
-        let builtin = |n: &str| match n {
-            "cameraPosition" => Some(Val::vector(&[1.0, 64.0, 2.0])),
-            "sunAngle" => Some(Val::scalar(0.125)),
-            "biome" => Some(Val::scalar(1.0)),
-            "gbufferModelView" => {
-                let mut m = Val::scalar(0.0);
-                m.v[1] = 9.0; // column 0, row 1
-                m.n = 16;
-                Some(m)
-            }
-            _ => None,
-        };
-        let v = c.eval(0.016, &builtin);
-        let x: Vec<f64> = v.iter().map(|v| v.v[0]).collect();
-        assert_eq!(
-            x,
-            [
-                3.0,
-                1.0,
-                -3.0,
-                12.0,
-                2.0 + 2.5 + 2.0,
-                9.0 + 0.875,
-                1.0,
-                0.0,
-                12.0
-            ]
-        );
-        assert_eq!(&v[3].v[..3], &[12.0, 128.0, 4.0]);
-        assert_eq!(
-            c.notes,
-            [
-                "`unknownThing` is unknown; it reads 0",
-                "`BIOME_PALE_GARDEN` names no biome; it reads -1",
-                "`BIOME_OLD` names no biome; it reads -1"
-            ]
-        );
-    }
-
-    #[test]
-    fn smooth_halves_the_distance_per_fade_time() {
-        let mut c = custom("uniform.float.s = smooth(1, target, 2, 0.5)\n");
-        let mut target = 0.0;
-        let mut run = |t: f64, dt: f64| {
-            target = t;
-            c.eval(dt, &|n: &str| (n == "target").then(|| Val::scalar(target)))[0].v[0]
-        };
-        assert_eq!(run(0.0, 0.0), 0.0);
-        assert!((run(1.0, 2.0) - 0.5).abs() < 1e-9, "rising: fadeIn");
-        assert!((run(0.0, 0.5) - 0.25).abs() < 1e-9, "falling: fadeOut");
-    }
-
-    /// After a restart `smooth` starts from its next value, as on the first frame, instead of
-    /// fading from the old one (a 1000-second fade from a dry run's zero).
-    #[test]
-    fn smooth_starts_again_from_its_next_value_after_a_restart() {
-        let mut c = custom("uniform.float.s = smooth(target, 1000, 1000)\n");
-        let eval = |c: &mut Custom, t: f64| {
-            c.eval(0.05, &|n: &str| (n == "target").then(|| Val::scalar(t)))[0].v[0]
-        };
-        assert_eq!(eval(&mut c, 0.0), 0.0);
-        assert!(eval(&mut c, 0.6) < 0.01, "the fade holds the old value");
-        c.restart_smoothing();
-        assert_eq!(eval(&mut c, 0.6), 0.6);
-    }
-
-    #[test]
-    fn bad_expressions_are_reported() {
-        let c = custom("uniform.float.a = (1 + \nuniform.mat4.m = 1\nuniform.float.ok = 2\n");
-        assert_eq!(c.uniforms().count(), 1);
-        assert_eq!(c.notes.len(), 2, "{:?}", c.notes);
-    }
-}
+mod tests;

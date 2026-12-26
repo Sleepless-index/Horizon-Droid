@@ -19,6 +19,11 @@ pub trait Store: Sync {
     fn file(&self) -> &'static str;
     /// Whether a line's key is this store's.
     fn owns(&self, key: &str) -> bool;
+    /// Puts its settings back to their defaults, for the player whose turn it is: the engine calls
+    /// it on every store before each load, so a key missing from the file (another splitscreen
+    /// profile's, an older file, no file at all) reads as its default, as the engine's own extras
+    /// do. Nothing by default.
+    fn defaults(&self) {}
     /// One of its lines (key and value trimmed), as the game loads the settings. A value it can't
     /// read keeps the setting as it was.
     fn load(&self, key: &str, value: &str);
@@ -57,9 +62,10 @@ pub mod engine {
     }
 
     /// Writes the stores' own files in `dir`: every file of a store but `engine_files`, the ones
-    /// the engine writes with [`append`]. A line of the file that no store owns is kept.
-    pub fn save_own(dir: &Path, engine_files: &[&str]) {
-        save_files(all(), dir, engine_files);
+    /// the engine writes with [`append`]. A line of the file that no store owns is kept. The engine
+    /// saves a file's text with `write(path, text)`, as it does its own.
+    pub fn save_own(dir: &Path, engine_files: &[&str], write: &mut dyn FnMut(&Path, &str)) {
+        save_files(all(), dir, engine_files, write);
     }
 }
 
@@ -83,6 +89,9 @@ fn lines(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 }
 
 fn load_into(stores: &[&dyn Store], read: &mut dyn FnMut(&str) -> Option<String>) {
+    for store in stores {
+        store.defaults();
+    }
     for file in files(stores) {
         let Some(text) = read(file) else {
             continue;
@@ -109,7 +118,12 @@ fn append_lines(stores: &[&dyn Store], file: &str, text: &mut String) -> bool {
     default
 }
 
-fn save_files(stores: &[&dyn Store], dir: &Path, engine_files: &[&str]) {
+fn save_files(
+    stores: &[&dyn Store],
+    dir: &Path,
+    engine_files: &[&str],
+    write: &mut dyn FnMut(&Path, &str),
+) {
     for file in files(stores) {
         if engine_files.contains(&file) {
             continue;
@@ -120,7 +134,7 @@ fn save_files(stores: &[&dyn Store], dir: &Path, engine_files: &[&str]) {
         let default = append_lines(stores, file, &mut text);
         let Some(existing) = existing else {
             if !default {
-                let _ = fs::write(&path, text);
+                write(&path, &text);
             }
             continue;
         };
@@ -131,7 +145,7 @@ fn save_files(stores: &[&dyn Store], dir: &Path, engine_files: &[&str]) {
                 text.push('\n');
             }
         }
-        let _ = fs::write(&path, text);
+        write(&path, &text);
     }
 }
 
@@ -169,6 +183,9 @@ mod tests {
         }
         fn owns(&self, key: &str) -> bool {
             key == self.key
+        }
+        fn defaults(&self) {
+            self.set(false);
         }
         fn load(&self, _key: &str, value: &str) {
             match value {
@@ -216,6 +233,22 @@ mod tests {
         );
     }
 
+    /// A load starts from the defaults: a key the file doesn't have (another profile's file, or
+    /// no file) doesn't keep the value the last load gave it.
+    #[test]
+    fn a_key_missing_from_the_file_loads_as_its_default() {
+        let zoom = Switch::new("horizon-extras.txt", "zoom");
+        let pad = Switch::new("horizon-pad.txt", "rumble");
+        let stores: [&dyn Store; 2] = [&zoom, &pad];
+        load_into(&stores, &mut |_| Some("zoom:true\nrumble:true\n".into()));
+        assert!(zoom.on() && pad.on());
+        load_into(&stores, &mut |file| {
+            (file == "horizon-extras.txt").then(|| "fps:true\n".into())
+        });
+        assert!(!zoom.on(), "its key isn't in this file");
+        assert!(!pad.on(), "its file doesn't exist");
+    }
+
     #[test]
     fn a_shared_file_gets_the_stores_lines_after_the_engines() {
         let zoom = Switch::new("horizon-extras.txt", "zoom");
@@ -236,7 +269,12 @@ mod tests {
         let pad = Switch::new("horizon-pad.txt", "rumble");
         let zoom = Switch::new("horizon-extras.txt", "zoom");
         let stores: [&dyn Store; 2] = [&pad, &zoom];
-        save_files(&stores, &dir, &["horizon-extras.txt"]);
+        let save = || {
+            save_files(&stores, &dir, &["horizon-extras.txt"], &mut |path, text| {
+                fs::write(path, text).unwrap()
+            })
+        };
+        save();
         assert!(
             !dir.join("horizon-pad.txt").exists(),
             "defaults make no file"
@@ -246,7 +284,7 @@ mod tests {
             "the engine writes that one"
         );
         pad.set(true);
-        save_files(&stores, &dir, &["horizon-extras.txt"]);
+        save();
         assert_eq!(
             fs::read_to_string(dir.join("horizon-pad.txt")).unwrap(),
             "rumble:true\n"
@@ -254,7 +292,7 @@ mod tests {
         // Another build's line stays; the store's own line is rewritten, not repeated.
         fs::write(dir.join("horizon-pad.txt"), "rumble:true\ndeadzone:0.2\n").unwrap();
         pad.set(false);
-        save_files(&stores, &dir, &["horizon-extras.txt"]);
+        save();
         assert_eq!(
             fs::read_to_string(dir.join("horizon-pad.txt")).unwrap(),
             "rumble:false\ndeadzone:0.2\n"

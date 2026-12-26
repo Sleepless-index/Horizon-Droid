@@ -30,15 +30,30 @@ pub fn buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
 /// What `gbuffers_entities` and `gbuffers_block` read from an entity vertex: camera-relative
 /// position, the shared atlas's UV, colour, light (block, sky in 16ths) and the world-oriented
 /// normal. The quad's corners, read from the same vertices at set 1, give the face normal where
-/// the vertex has none (block entities) and `at_tangent` along the texture's u, as for terrain.
+/// the vertex has none (custom geometry) and `at_tangent` along the texture's u, as for terrain.
 pub fn inputs() -> horizon_shaders::GbuffersInputs {
-    let declarations = "layout(location = 0) in vec3 hz_v_pos;\nlayout(location = 1) in vec2 hz_v_uv;\n\
+    let words = std::mem::size_of::<Vertex>() / 4;
+    let mut declarations = "layout(location = 0) in vec3 hz_v_pos;\nlayout(location = 1) in vec2 hz_v_uv;\n\
          layout(location = 2) in uint hz_v_overlay;\nlayout(location = 3) in vec4 hz_v_color;\n\
          layout(location = 4) in uvec4 hz_v_light;\nlayout(location = 5) in vec4 hz_v_normal;\n\
          layout(set = 1, binding = 0) readonly buffer HzEntityVertices { uint hz_entity_vertices[]; };\n\
          vec4 hz_tangent; vec2 hz_mid;\n"
         .to_owned();
-    let words = std::mem::size_of::<Vertex>() / 4;
+    // `at_velocity`: the vertex's offset from last frame in view space, this frame's view
+    // position less last frame's. Last frame's vertices stay at binding 2, relative to last
+    // frame's camera, and binding 3 gives each vertex its index there (none: no velocity).
+    declarations.push_str(&format!(
+        "layout(set = 1, binding = 2) readonly buffer HzEntityPrevious {{ uint hz_entity_previous[]; }};\n\
+         layout(set = 1, binding = 3) readonly buffer HzEntityPreviousIndex {{ uint hz_previous_index[]; }};\n\
+         uint hz_vi;\n\
+         vec3 hz_velocity(mat4 view, mat4 previous_view) {{\n    \
+             uint p = hz_previous_index[hz_vi];\n    \
+             if (p == 0xffffffffu) return vec3(0.0);\n    \
+             uint w = p * {words}u;\n    \
+             vec3 then = uintBitsToFloat(uvec3(hz_entity_previous[w], hz_entity_previous[w + 1u], hz_entity_previous[w + 2u]));\n    \
+             return (view * vec4(hz_v_pos, 1.0)).xyz - (previous_view * vec4(then, 1.0)).xyz;\n\
+         }}\n"
+    ));
     let corner = |k: usize, field: &str| {
         let at = |o: usize| format!("hz_entity_vertices[hz_q + {}u]", k * words + o);
         match field {
@@ -47,7 +62,8 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         }
     };
     let body = format!(
-        "    uint hz_q = (uint(gl_VertexIndex) & ~3u) * {words}u;\n    \
+        "    hz_vi = uint(gl_VertexIndex);\n    \
+         uint hz_q = (uint(gl_VertexIndex) & ~3u) * {words}u;\n    \
          vec3 hz_e1 = {p1} - {p0};\n    \
          vec3 hz_e2 = {p2} - {p0};\n    \
          vec2 hz_t0 = {t0};\n    \
@@ -78,30 +94,74 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         t1 = corner(1, "uv"),
         t2 = corner(2, "uv"),
     );
-    let attributes = [
-        ("at_tangent", "hz_tangent"),
-        ("mc_midTexCoord", "vec4(hz_mid, 0.0, 1.0)"),
-        ("vaPosition", "hz_Vertex.xyz"),
-        ("vaUV0", "hz_v_uv"),
-        ("vaUV1", "ivec2(0, 10)"),
-        ("vaUV2", "ivec2(hz_MultiTexCoord1.xy)"),
-        ("vaColor", "hz_Color"),
-        ("vaNormal", "hz_Normal"),
+    let attributes = vec![
+        ("at_tangent", "vec4", "hz_tangent"),
+        ("mc_midTexCoord", "vec2", "vec4(hz_mid, 0.0, 1.0)"),
+        ("vaPosition", "vec3", "hz_Vertex.xyz"),
+        ("vaUV0", "vec2", "hz_v_uv"),
+        ("vaUV1", "ivec2", "ivec2(0, 10)"),
+        ("vaUV2", "ivec2", "ivec2(hz_MultiTexCoord1.xy)"),
+        ("vaColor", "vec4", "hz_Color"),
+        ("vaNormal", "vec3", "hz_Normal"),
+        (
+            "at_velocity",
+            "vec3",
+            "hz_velocity(gbufferModelView, gbufferPreviousModelView)",
+        ),
+        // Horizon's own, as for terrain: the HDR tier of a light-giving item, particle or glowing
+        // text (`mesher::hdr_tier`, the overlay's high bits), 0 for none, 1 to 4 for low to very
+        // bright.
+        (
+            "horizonTier",
+            "float",
+            "float((hz_v_overlay >> 16u) & 255u)",
+        ),
     ];
     horizon_shaders::GbuffersInputs {
         declarations,
         body,
-        attributes: attributes
-            .iter()
-            .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-            .collect(),
+        attributes,
         after: String::new(),
         // Cutout, as vanilla's entity types mostly are (OQ-23): the loader's test at 0.1.
         alpha_test: Some(horizon_shaders::AlphaTest {
             op: ">",
             reference: 0.1,
         }),
-        ..Default::default()
+        parts: None,
+        item_id_declared: false,
+        far_depth: false,
+        // Entities, items and block entities read the shared atlas: its own maps (paged_maps.rs).
+        paged_maps: true,
+        water_mask: false,
+        water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
+    }
+}
+
+/// What a shadow program with a geometry stage reads of entities and block entities: the
+/// inputs of [`inputs`], each vertex read from set 1 (`hz_entity_vertices`), as `Vertex` lays
+/// it out. The draw's corners walk its quads two triangles each, as `quad_indices` does: corner
+/// `c` of a draw from vertex `first` (a whole quad) is drawn as vertex `first / 4 * 6 + c`.
+pub fn geometry_inputs() -> horizon_shaders::GeometryInputs {
+    let words = std::mem::size_of::<Vertex>() / 4;
+    let pull = format!(
+        "        uint hz_pw = hz_vertex_index * {words}u;\n        \
+         hz_v_pos = uintBitsToFloat(uvec3(hz_entity_vertices[hz_pw], hz_entity_vertices[hz_pw + 1u], hz_entity_vertices[hz_pw + 2u]));\n        \
+         hz_v_uv = uintBitsToFloat(uvec2(hz_entity_vertices[hz_pw + 3u], hz_entity_vertices[hz_pw + 4u]));\n        \
+         hz_v_overlay = hz_entity_vertices[hz_pw + 5u];\n        \
+         hz_v_color = unpackUnorm4x8(hz_entity_vertices[hz_pw + 6u]);\n        \
+         uint hz_pl = hz_entity_vertices[hz_pw + 7u];\n        \
+         hz_v_light = uvec4(hz_pl & 255u, (hz_pl >> 8u) & 255u, (hz_pl >> 16u) & 255u, hz_pl >> 24u);\n        \
+         hz_v_normal = unpackSnorm4x8(hz_entity_vertices[hz_pw + 8u]);\n"
+    );
+    horizon_shaders::GeometryInputs {
+        inputs: inputs(),
+        pull,
+        // Quad `c / 6`, corner 0, 1, 2, 0, 2, 3 of it.
+        index:
+            "((@) / 6u * 4u + ((@) % 6u < 3u ? (@) % 6u : ((@) % 6u == 3u ? 0u : (@) % 6u - 2u)))"
+                .to_owned(),
     }
 }
 
@@ -121,23 +181,27 @@ pub fn cloud_inputs() -> horizon_shaders::GbuffersInputs {
          hz_Color = hz_cloud_colors[min(hz_v_light.x, 3u)];\n    \
          hz_Normal = dot(hz_v_normal.xyz, hz_v_normal.xyz) > 0.01 ? normalize(hz_v_normal.xyz) : vec3(0.0, 1.0, 0.0);\n"
         .to_owned();
-    let attributes = [
-        ("vaPosition", "hz_Vertex.xyz"),
-        ("vaUV0", "hz_v_uv"),
-        ("vaUV2", "ivec2(240, 240)"),
-        ("vaColor", "hz_Color"),
-        ("vaNormal", "hz_Normal"),
+    let attributes = vec![
+        ("vaPosition", "vec3", "hz_Vertex.xyz"),
+        ("vaUV0", "vec2", "hz_v_uv"),
+        ("vaUV2", "ivec2", "ivec2(240, 240)"),
+        ("vaColor", "vec4", "hz_Color"),
+        ("vaNormal", "vec3", "hz_Normal"),
     ];
     horizon_shaders::GbuffersInputs {
         declarations,
         body,
-        attributes: attributes
-            .iter()
-            .map(|&(n, v)| (n.to_owned(), v.to_owned()))
-            .collect(),
+        attributes,
         after: String::new(),
         alpha_test: None,
-        ..Default::default()
+        parts: None,
+        item_id_declared: false,
+        far_depth: false,
+        paged_maps: false,
+        water_mask: false,
+        water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -170,6 +234,17 @@ pub(super) struct Draw {
     /// The pack's shadow program draws it into the shadow map too.
     pub shadow: bool,
     pub slot: u32,
+    /// End portal or gateway faces: drawn with `end_portal.png` bound as the atlas.
+    pub portal: bool,
+    /// A boat's water patch (`WATER_MASK_OVERLAY`): depth only, with the program's pipeline that
+    /// writes no colour.
+    pub water_mask: bool,
+    /// A translucent part drawn after the program's other runs, with its pipeline that writes no
+    /// depth: a beam's glow (`RenderTypes.beaconBeam(true)`) after the cores, or banner patterns
+    /// (`RenderTypes.bannerPattern`) after the flags, which that pipeline of `gbuffers_block` also
+    /// blends.
+    pub no_depth_write: bool,
+    pub text_offset: bool,
 }
 
 /// Which entity runs a pack's shadow pass draws (2.4, 3.2).
@@ -189,8 +264,11 @@ impl Casters {
     /// Whether the shadow pass draws `span`'s run, of kind `program`.
     pub fn cast(&self, span: &EntitySpan, program: usize) -> bool {
         match program {
-            ENTITY => self.entities && (!self.only_player || span.player),
-            BLOCK => self.blocks && (!self.only_lit || span.emissive),
+            // An entity's blended layers cast as the rest of it does; name tags and shadows don't.
+            ENTITY | TRANSLUCENT => {
+                !span.translucent && self.entities && (!self.only_player || span.player)
+            }
+            BLOCK | BLOCK_TRANSLUCENT => self.blocks && (!self.only_lit || span.emissive),
             _ => false,
         }
     }
@@ -199,7 +277,15 @@ impl Casters {
 /// The vertices and per-draw uniforms of the runs a pack draws, rebuilt each frame.
 pub(super) struct PackEntities {
     vertices: wgpu::Buffer,
-    /// Set 1: the vertices again, for the quads' corners.
+    /// Last frame's `vertices` (the two swap each frame), for `at_velocity`.
+    previous: wgpu::Buffer,
+    /// For each of `vertices`, its index in `previous` (`NO_PREVIOUS`: none).
+    previous_index: wgpu::Buffer,
+    /// This frame's entities (`Frame::entity_motion`) and last frame's.
+    motion: Motion,
+    previous_motion: Motion,
+    index_scratch: Vec<u32>,
+    /// Set 1: the vertices again, for the quads' corners; last frame's and the indices into them.
     pub table: wgpu::BindGroupLayout,
     pub table_group: wgpu::BindGroup,
     slots: wgpu::Buffer,
@@ -218,23 +304,32 @@ impl PackEntities {
         let stride = SLOT.max(u64::from(
             device.limits().min_uniform_buffer_offset_alignment,
         ));
+        let entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let table = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Shader pack entity vertices"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[entry(0), entry(2), entry(3)],
         });
-        let (vertices, table_group) = Self::vertex_buffer(device, &table, 4096);
+        let vertices = Self::vertex_buffer(device, 4096);
+        let previous = Self::vertex_buffer(device, 4096);
+        let previous_index = Self::index_buffer(device, 4096);
+        let table_group = Self::table_group(device, &table, &vertices, &previous, &previous_index);
         let (slots, group) = Self::slot_buffer(device, layout, 64, stride);
         Self {
             vertices,
+            previous,
+            previous_index,
+            motion: Motion::default(),
+            previous_motion: Motion::default(),
+            index_scratch: Vec::new(),
             table,
             table_group,
             slots,
@@ -248,28 +343,51 @@ impl PackEntities {
         }
     }
 
-    fn vertex_buffer(
-        device: &wgpu::Device,
-        table: &wgpu::BindGroupLayout,
-        vertices: u64,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    fn vertex_buffer(device: &wgpu::Device, vertices: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Shader pack entity vertices"),
             size: vertices * std::mem::size_of::<Vertex>() as u64,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        })
+    }
+
+    fn index_buffer(device: &wgpu::Device, vertices: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Shader pack entity previous indices"),
+            size: vertices * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn table_group(
+        device: &wgpu::Device,
+        table: &wgpu::BindGroupLayout,
+        vertices: &wgpu::Buffer,
+        previous: &wgpu::Buffer,
+        index: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Shader pack entity vertices"),
             layout: table,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        (buffer, group)
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: vertices.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: previous.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: index.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     fn slot_buffer(
@@ -299,6 +417,10 @@ impl PackEntities {
         (buffer, group)
     }
 
+    pub fn skin_target(&self) -> &wgpu::Buffer {
+        &self.vertices
+    }
+
     pub fn vertices(&self) -> wgpu::BufferSlice<'_> {
         self.vertices.slice(..)
     }
@@ -312,7 +434,6 @@ impl PackEntities {
     /// (`drawn`: whether it has `gbuffers_entities`, `gbuffers_block` or their fallbacks), and
     /// Horizon, which draws the rest (`rest`). Uploads the pack's part, and the runs its shadow
     /// programs draw (`shadow`). Runs hidden from the camera only ever cast shadows.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -321,63 +442,231 @@ impl PackEntities {
         entities: &[Vertex],
         spans: &[EntitySpan],
         drawn: [bool; PROGRAMS],
+        crack: ([f32; 4], [u32; 2]),
         shadow: Casters,
         rest: &mut Vec<Vertex>,
+        skin: Option<&super::entity_skin::SkinFrame>,
+        motion: (&[(u32, u64)], &[u32]),
     ) {
         self.draws.clear();
         self.scratch.clear();
         self.uniforms.clear();
         rest.clear();
-        let first = spans.first().map_or(entities.len(), |s| s.start as usize);
-        rest.extend_from_slice(&entities[..first.min(entities.len())]);
-        for (span, range) in runs(entities.len(), spans) {
-            let run = &entities[range];
-            let program = program_of(&span).filter(|_| plain(run));
-            let pack = program.is_some_and(|p| drawn[p]) && !span.hidden;
-            let casts = program.is_some_and(|p| shadow.cast(&span, p));
-            if !pack && !span.hidden {
-                rest.extend_from_slice(run);
+        // Last frame's vertices stay for `at_velocity`; this frame's go to the other buffer.
+        std::mem::swap(&mut self.vertices, &mut self.previous);
+        std::mem::swap(&mut self.motion, &mut self.previous_motion);
+        self.motion.clear();
+        let mut copied = Vec::new();
+        let posed = skin.map_or(0, |s| s.vertices);
+        if let Some(skin) = skin {
+            for (span, range, overlay) in skin_runs(skin) {
+                let program = material_program(&span, overlay, drawn).expect("tagged skin stage");
+                let pack = drawn[program] && !span.hidden;
+                let casts = shadow.cast(&span, program);
+                if !pack && !casts {
+                    continue;
+                }
+                self.push_draw(
+                    span,
+                    range.start,
+                    range.len() as u32,
+                    program,
+                    pack,
+                    casts,
+                    overlay,
+                    Part::Plain,
+                );
             }
-            let Some(program) = program.filter(|_| (pack || casts) && !run.is_empty()) else {
-                continue;
-            };
-            let start = self.scratch.len() as u32;
-            self.scratch.extend_from_slice(run);
-            let (entity_id, block_id) = match program {
-                BLOCK => (0, span.id),
-                _ => (span.id, 0),
-            };
-            let mut bytes = [0u8; SLOT as usize];
-            bytes[0..4].copy_from_slice(&(span.stage as i32).to_le_bytes());
-            bytes[4..8].copy_from_slice(&entity_id.to_le_bytes());
-            bytes[8..12].copy_from_slice(&block_id.to_le_bytes());
-            // The overlay: the layer's low 16 bits (HDR output's tier rides in the high ones).
-            for (i, c) in entity_color(run[0].layer & 0xffff).iter().enumerate() {
-                bytes[16 + 4 * i..20 + 4 * i].copy_from_slice(&c.to_le_bytes());
-            }
-            self.uniforms.extend_from_slice(&bytes);
-            self.uniforms
-                .resize(self.uniforms.len() + (self.stride - SLOT) as usize, 0);
-            self.draws.push(Draw {
-                base: start,
-                quads: run.len() as u32 / 4,
-                program,
-                pack,
-                shadow: casts,
-                slot: self.draws.len() as u32,
-            });
         }
-        if self.draws.is_empty() {
+        let first = spans.first().map_or(entities.len(), |s| s.start as usize);
+        extend_without_portals(rest, &entities[..first.min(entities.len())]);
+        let (mut other, mut portal_faces) = (Vec::new(), Vec::new());
+        let (mut beam_faces, mut beam_glow) = (Vec::new(), Vec::new());
+        let mut water_patches = Vec::new();
+        let mut patterns = Vec::new();
+        let mut without_fluids = Vec::new();
+        for (span, range, material) in material_runs(entities, spans, drawn) {
+            let run_start = range.start as u32;
+            let whole = &entities[range];
+            // A native fluid carries sprite-array UVs, not shared-atlas UVs.
+            // Keep it in its own material even when a shader pack draws the
+            // model in the same block-entity run. Do not corrupt either UV space.
+            let whole: &[Vertex] = if whole.chunks(4).any(|q| {
+                super::is_native_terrain(q[0].layer) || super::is_dynamic_overlay(q[0].layer)
+            }) {
+                without_fluids.clear();
+                for quad in whole.chunks(4) {
+                    if super::is_native_terrain(quad[0].layer)
+                        || super::is_dynamic_overlay(quad[0].layer)
+                    {
+                        if !span.hidden {
+                            rest.extend_from_slice(quad);
+                        }
+                    } else {
+                        without_fluids.extend_from_slice(quad);
+                    }
+                }
+                &without_fluids
+            } else {
+                whole
+            };
+            // A block entity's run can hold End portal faces and beams beside plain parts (an End
+            // gateway: its cube and its beam): each goes to its own program.
+            // Beacon beams come in a run of their own, at stage NONE (game.rs: no stage of 5.4
+            // is theirs), for gbuffers_beaconbeam.
+            let split = ((matches!(material, Some(BLOCK | BLOCK_TRANSLUCENT))
+                || span.stage == render_stage("NONE"))
+                && whole
+                    .chunks(4)
+                    .any(|q| matches!(q[0].layer & 0xffff, 6 | 9 | 10)))
+                // A boat's water patch: depth only (`Part::WaterMask`).
+                || whole
+                    .chunks(4)
+                    .any(|q| q[0].layer & 0xffff == super::entity_batch::WATER_MASK_OVERLAY)
+                // Banner patterns blend after the flags (`Part::Pattern`).
+                || (material == Some(BLOCK)
+                    && whole
+                        .chunks(4)
+                        .any(|q| q[0].layer & super::BANNER_PATTERN != 0));
+            let parts: [(&[Vertex], Part); 6] = if split {
+                other.clear();
+                portal_faces.clear();
+                beam_faces.clear();
+                beam_glow.clear();
+                water_patches.clear();
+                patterns.clear();
+                for quad in whole.chunks(4) {
+                    match quad[0].layer & 0xffff {
+                        9 | 10 => portal_faces.extend_from_slice(quad),
+                        // The glow carries the OIT tag (`block_entity_render::beam`), the core not.
+                        6 if quad[0].layer & super::OIT_ENTITY != 0 => {
+                            beam_glow.extend_from_slice(quad)
+                        }
+                        6 => beam_faces.extend_from_slice(quad),
+                        super::entity_batch::WATER_MASK_OVERLAY => {
+                            water_patches.extend_from_slice(quad)
+                        }
+                        _ if material == Some(BLOCK)
+                            && quad[0].layer & super::BANNER_PATTERN != 0 =>
+                        {
+                            patterns.extend_from_slice(quad)
+                        }
+                        _ => other.extend_from_slice(quad),
+                    }
+                }
+                [
+                    (&other, Part::Plain),
+                    (&portal_faces, Part::Portal),
+                    (&beam_faces, Part::Beam),
+                    (&beam_glow, Part::BeamGlow),
+                    (&water_patches, Part::WaterMask),
+                    (&patterns, Part::Pattern),
+                ]
+            } else {
+                [
+                    (whole, Part::Plain),
+                    (&[], Part::Plain),
+                    (&[], Part::Plain),
+                    (&[], Part::Plain),
+                    (&[], Part::Plain),
+                    (&[], Part::Plain),
+                ]
+            };
+            for (run, part) in parts {
+                if run.is_empty() {
+                    continue;
+                }
+                let program = match part {
+                    Part::Portal => Some(BLOCK),
+                    Part::Beam | Part::BeamGlow => Some(BEAM),
+                    // Drawn by the entity program, whose depth-only pipeline it takes.
+                    Part::WaterMask => material.filter(|&p| p == ENTITY),
+                    Part::Plain | Part::Pattern => material.filter(|&p| {
+                        plain(run)
+                            || (p == DESTROY && run.iter().all(|v| matches!(v.layer, 11 | 12)))
+                    }),
+                };
+                let pack = program.is_some_and(|p| drawn[p]) && !span.hidden;
+                // Portal faces cast too (a pack's shadow pass sees block entities whole, as Iris
+                // draws them); beams do not.
+                let casts = !matches!(part, Part::Beam | Part::BeamGlow | Part::WaterMask)
+                    && program.is_some_and(|p| shadow.cast(&span, p));
+                if !pack && !span.hidden {
+                    extend_without_portals(rest, run);
+                }
+                let Some(program) = program.filter(|_| pack || casts) else {
+                    continue;
+                };
+                let start = self.scratch.len() as u32;
+                match part {
+                    Part::Beam | Part::BeamGlow => beam_segments(run, &mut self.scratch),
+                    _ => self.scratch.extend_from_slice(run),
+                }
+                // A run copied whole keeps its vertices' order, for `at_velocity`; so does the
+                // start of a split one copied as it is (a boat's hull before its water patch).
+                let in_order = !split
+                    || (part == Part::Plain
+                        && bytemuck::cast_slice::<_, u8>(&whole[..run.len().min(whole.len())])
+                            == bytemuck::cast_slice::<_, u8>(run));
+                if in_order {
+                    copied.push((run_start, posed + start, run.len() as u32));
+                }
+                if program == DESTROY {
+                    project_cracks(&mut self.scratch[start as usize..], crack.0, crack.1);
+                }
+                if part == Part::Portal {
+                    as_portal_texture(&mut self.scratch[start as usize..]);
+                }
+                let vertices = self.scratch.len() as u32 - start;
+                let overlay = self.scratch[start as usize].layer;
+                self.push_draw(
+                    span,
+                    posed + start,
+                    vertices,
+                    program,
+                    pack,
+                    casts,
+                    overlay,
+                    part,
+                );
+            }
+        }
+        if self.draws.is_empty() && posed == 0 {
             return;
         }
+        let total = posed + self.scratch.len() as u32;
+        let posed_marks = if skin.is_some() { motion.1 } else { &[] };
+        self.motion
+            .collect(motion.0, posed_marks, entities.len() as u32, posed, &copied);
+        self.index_scratch.clear();
+        self.index_scratch.resize(total as usize, NO_PREVIOUS);
+        self.motion
+            .link(&self.previous_motion, &mut self.index_scratch);
         let vertex_size = std::mem::size_of::<Vertex>() as u64;
-        let (need_vertices, need_slots) = (self.scratch.len() as u64, self.draws.len() as u64);
+        let (need_vertices, need_slots) = (
+            u64::from(posed) + self.scratch.len() as u64,
+            self.draws.len() as u64,
+        );
         let have_vertices = self.vertices.size() / vertex_size;
         let have_slots = self.slots.size() / self.stride;
         if need_vertices > have_vertices {
-            (self.vertices, self.table_group) =
-                Self::vertex_buffer(device, &self.table, need_vertices.next_power_of_two());
+            self.vertices = Self::vertex_buffer(device, need_vertices.next_power_of_two());
         }
+        if need_vertices * 4 > self.previous_index.size() {
+            self.previous_index = Self::index_buffer(device, need_vertices.next_power_of_two());
+        }
+        queue.write_buffer(
+            &self.previous_index,
+            0,
+            bytemuck::cast_slice(&self.index_scratch),
+        );
+        self.table_group = Self::table_group(
+            device,
+            &self.table,
+            &self.vertices,
+            &self.previous,
+            &self.previous_index,
+        );
         if need_slots > have_slots {
             (self.slots, self.group) =
                 Self::slot_buffer(device, layout, need_slots.next_power_of_two(), self.stride);
@@ -387,8 +676,56 @@ impl PackEntities {
             self.quads = quads.next_power_of_two();
             self.indices = quad_indices(device, self.quads);
         }
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(&self.scratch));
-        queue.write_buffer(&self.slots, 0, &self.uniforms);
+        if !self.scratch.is_empty() {
+            queue.write_buffer(
+                &self.vertices,
+                u64::from(posed) * vertex_size,
+                bytemuck::cast_slice(&self.scratch),
+            );
+        }
+        if !self.uniforms.is_empty() {
+            queue.write_buffer(&self.slots, 0, &self.uniforms);
+        }
+    }
+
+    fn push_draw(
+        &mut self,
+        span: EntitySpan,
+        start: u32,
+        vertices: u32,
+        program: usize,
+        pack: bool,
+        casts: bool,
+        overlay: u32,
+        part: Part,
+    ) {
+        let (entity_id, block_id) = match program {
+            BLOCK | BLOCK_TRANSLUCENT => (0, span.id),
+            _ => (span.id, 0),
+        };
+        let mut bytes = [0u8; SLOT as usize];
+        bytes[0..4].copy_from_slice(&(span.stage as i32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&entity_id.to_le_bytes());
+        bytes[8..12].copy_from_slice(&block_id.to_le_bytes());
+        // The overlay: the layer's low 16 bits (HDR output's tier rides in the high ones).
+        for (i, c) in entity_color(overlay & 0xffff).iter().enumerate() {
+            bytes[16 + 4 * i..20 + 4 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        self.uniforms.extend_from_slice(&bytes);
+        self.uniforms
+            .resize(self.uniforms.len() + (self.stride - SLOT) as usize, 0);
+        self.draws.push(Draw {
+            base: start,
+            quads: vertices / 4,
+            program,
+            pack,
+            shadow: casts,
+            slot: self.draws.len() as u32,
+            portal: part == Part::Portal,
+            water_mask: part == Part::WaterMask,
+            no_depth_write: matches!(part, Part::BeamGlow | Part::Pattern),
+            text_offset: program == BLOCK && text_offset(overlay),
+        });
     }
 }
 
@@ -411,9 +748,116 @@ pub(super) fn quad_indices(device: &wgpu::Device, quads: u32) -> wgpu::Buffer {
 /// celestial body, cloud, beam, End portal, crack or energy swirl (overlay codes Horizon's entity
 /// shader draws in its own way; entity.wgsl).
 fn plain(run: &[Vertex]) -> bool {
-    run.iter()
-        .step_by(4)
-        .all(|v| !matches!(v.layer & 0xffff, 2 | 4 | 6 | 9 | 10 | 11 | 12 | 34))
+    run.iter().step_by(4).all(|v| {
+        !matches!(
+            v.layer & 0xffff,
+            2 | 4
+                | 6
+                | 9
+                | 10
+                | 11
+                | 12
+                | 34
+                | super::entity_batch::DYNAMIC_OPAQUE_OVERLAY
+                | super::entity_batch::DYNAMIC_TRANSLUCENT_OVERLAY
+        )
+    })
+}
+
+/// What part of a block entity's run goes to which program (`prepare`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Plain,
+    Portal,
+    /// A beam's opaque core.
+    Beam,
+    /// A beam's translucent glow (`Draw::no_depth_write`).
+    BeamGlow,
+    /// A boat's water patch: depth only (`Draw::water_mask`).
+    WaterMask,
+    /// Banner patterns under `gbuffers_block` (`Draw::no_depth_write`).
+    Pattern,
+}
+
+/// Beam faces (`block_entity_render::beam`: layer 6, v counting the sprite's repeats up the
+/// beam, the sprite's v range in the light bytes) for a pack: each face cut where its texture
+/// repeats, so every piece holds one copy of the sprite in plain atlas coordinates (at most 64
+/// pieces a face; a taller beam stretches its copies), white light and its colour kept.
+fn beam_segments(run: &[Vertex], out: &mut Vec<Vertex>) {
+    for quad in run.as_chunks::<4>().0 {
+        let wrap = quad[0].light;
+        let (v0, size) = (
+            (wrap & 65535) as f32 / 65535.0,
+            (wrap >> 16) as f32 / 65535.0,
+        );
+        // Corners 0 and 3 at the beam's end (v1), 1 and 2 at its start (v2); 0 and 1 on one
+        // side, 2 and 3 on the other.
+        let (v1, v2) = (quad[0].uv[1], quad[1].uv[1]);
+        if (v1 - v2).abs() < 1e-6 {
+            continue;
+        }
+        let (lo, hi) = (v1.min(v2), v1.max(v2));
+        let first = lo.floor();
+        let repeats = (hi.ceil() - first).max(1.0);
+        let step = (repeats / 64.0).ceil().max(1.0);
+        let pieces = (repeats / step).ceil() as u32;
+        let at = |side: usize, v: f32| {
+            let (a, b) = if side == 0 {
+                (quad[1], quad[0])
+            } else {
+                (quad[2], quad[3])
+            };
+            let t = (v - v2) / (v1 - v2);
+            glam::Vec3::from(a.pos)
+                .lerp(glam::Vec3::from(b.pos), t)
+                .to_array()
+        };
+        for k in 0..pieces {
+            let base = first + k as f32 * step;
+            let (a, b) = (base.max(lo), (base + step).min(hi));
+            if b <= a {
+                continue;
+            }
+            // The end-side corners take the piece's bound nearer v1.
+            let (end_v, start_v) = if v1 > v2 { (b, a) } else { (a, b) };
+            for (i, corner) in quad.iter().enumerate() {
+                let side = usize::from(i >= 2);
+                let v = if i == 0 || i == 3 { end_v } else { start_v };
+                let mut out_v = *corner;
+                out_v.pos = at(side, v);
+                out_v.uv = [corner.uv[0], v0 + (v - base) / step * size];
+                out_v.layer = 0;
+                out_v.light = 0x0000_f0f0;
+                out.push(out_v);
+            }
+        }
+    }
+}
+
+/// `run` added to Horizon's own draw without End portal faces: under a shader pack Horizon's
+/// entity shader would put its screen-projected starfield into the pack's buffers as if they
+/// were its own frame (misplaced where the pack renders at another size), so a portal the pack
+/// does not draw (its programs not there, or not yet) is better left out.
+fn extend_without_portals(rest: &mut Vec<Vertex>, run: &[Vertex]) {
+    for quad in run.chunks(4) {
+        if !quad.iter().all(|v| matches!(v.layer & 0xffff, 6 | 9 | 10)) {
+            rest.extend_from_slice(quad);
+        }
+    }
+}
+
+/// End portal faces for a pack's `gbuffers_block` (block entities): each face textured with the
+/// whole of `end_portal.png`, which the draw binds as the atlas (a texture of its own, so a
+/// pack's own portal effect can wrap it), white, at full light; the pack tells the portal by its
+/// `blockEntityId`.
+fn as_portal_texture(run: &mut [Vertex]) {
+    const CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    for (i, v) in run.iter_mut().enumerate() {
+        v.uv = CORNERS[i % 4];
+        v.layer = 0;
+        v.color = 0xFFFF_FFFF;
+        v.light = 0x0000_f0f0;
+    }
 }
 
 /// The programs of entity runs, in the order they draw.
@@ -421,7 +865,96 @@ pub const ENTITY: usize = 0;
 pub const BLOCK: usize = 1;
 pub const TRANSLUCENT: usize = 2;
 pub const PARTICLE: usize = 3;
-pub const PROGRAMS: usize = 4;
+pub const DESTROY: usize = 4;
+/// Beacon and End gateway beams (`gbuffers_beaconbeam`).
+pub const BEAM: usize = 5;
+pub const BLOCK_TRANSLUCENT: usize = 6;
+pub const PARTICLE_TRANSLUCENT: usize = 7;
+pub const PROGRAMS: usize = 8;
+
+/// Translucent entities and blocks retain the ordinary shadow program and their id.
+pub fn shadow_program(program: usize) -> usize {
+    match program {
+        TRANSLUCENT => ENTITY,
+        BLOCK_TRANSLUCENT => BLOCK,
+        program => program,
+    }
+}
+
+fn material_program(span: &EntitySpan, layer: u32, drawn: [bool; PROGRAMS]) -> Option<usize> {
+    Some(match program_of(span)? {
+        // A layer whose render type blends (`RenderTypes.entityTranslucent`...): a slime's outer
+        // cube, a horse's markings, a player.
+        ENTITY if drawn[TRANSLUCENT] && layer & super::OIT_ENTITY != 0 => TRANSLUCENT,
+        BLOCK
+            if drawn[BLOCK_TRANSLUCENT]
+                && (span.translucent
+                    || layer & super::OIT_ENTITY != 0
+                    || layer & super::BANNER_PATTERN != 0
+                    || matches!(
+                        layer & 0xffff,
+                        super::TRANSLUCENT_ITEM_OVERLAY
+                            | super::TRANSLUCENT_GLINT_ITEM_OVERLAY
+                            | super::FADED_GLINT_ITEM_OVERLAY
+                    )) =>
+        {
+            BLOCK_TRANSLUCENT
+        }
+        PARTICLE
+            if drawn[PARTICLE_TRANSLUCENT]
+                && layer & 0xffff == super::TRANSLUCENT_PARTICLE_OVERLAY =>
+        {
+            PARTICLE_TRANSLUCENT
+        }
+        p => p,
+    })
+}
+
+fn text_offset(layer: u32) -> bool {
+    layer & crate::block_entity_render::SIGN_OFFSET != 0
+        || layer & 0xffff == super::WORLD_TEXT_POLYGON_OFFSET_OVERLAY
+}
+
+/// Split only where an available variant changes a quad's program. Keep contiguous runs,
+/// their vertex order and the original single draw when no material variant is usable.
+fn material_runs<'a>(
+    vertices: &'a [Vertex],
+    spans: &'a [EntitySpan],
+    drawn: [bool; PROGRAMS],
+) -> impl Iterator<Item = (EntitySpan, Range<usize>, Option<usize>)> + 'a {
+    runs(vertices.len(), spans).flat_map(move |(span, range)| {
+        let split = match program_of(&span) {
+            Some(ENTITY) => drawn[TRANSLUCENT],
+            Some(BLOCK) => drawn[BLOCK_TRANSLUCENT] || drawn[BLOCK],
+            Some(PARTICLE) => drawn[PARTICLE_TRANSLUCENT],
+            _ => false,
+        };
+        let mut start = range.start;
+        std::iter::from_fn(move || {
+            if start >= range.end {
+                return None;
+            }
+            let program = material_program(&span, vertices[start].layer, drawn);
+            let end = if split {
+                (start..range.end)
+                    .step_by(4)
+                    .skip(1)
+                    .find(|&i| {
+                        material_program(&span, vertices[i].layer, drawn) != program
+                            || (program == Some(BLOCK)
+                                && text_offset(vertices[i].layer)
+                                    != text_offset(vertices[start].layer))
+                    })
+                    .unwrap_or(range.end)
+            } else {
+                range.end
+            };
+            let run = start..end;
+            start = end;
+            Some((span, run, program))
+        })
+    })
+}
 
 /// Which program draws `span`'s run, given which of them (or their fallbacks) the pack has;
 /// `None`: Horizon draws it.
@@ -431,6 +964,87 @@ fn drawn_by_pack(span: &EntitySpan, drawn: [bool; PROGRAMS]) -> Option<usize> {
 }
 
 /// The kind of program that draws `span`'s run, when a pack may.
+/// A vertex with no copy last frame: `at_velocity` reads zero.
+const NO_PREVIOUS: u32 = u32::MAX;
+
+/// Where each entity's vertices are in a frame's pack buffer, to match them with last frame's
+/// (`at_velocity`): the indices of each one's GPU-posed vertices, then of its CPU ones.
+#[derive(Default)]
+struct Motion {
+    /// Entity id (`Frame::entity_motion`) → (first index in `indices`, posed count, CPU count).
+    entities: std::collections::HashMap<u64, (u32, u32, u32)>,
+    indices: Vec<u32>,
+}
+
+impl Motion {
+    fn clear(&mut self) {
+        self.entities.clear();
+        self.indices.clear();
+    }
+
+    /// Records each marked entity (`marks`: first CPU vertex and id, each run up to the next;
+    /// `posed_marks`: the posed count at each mark, empty without posing). A CPU vertex is in
+    /// the pack buffer where `copied` (first vertex in `Frame::entities`, first index in the
+    /// buffer, count, in order) has it, else `NO_PREVIOUS`.
+    fn collect(
+        &mut self,
+        marks: &[(u32, u64)],
+        posed_marks: &[u32],
+        cpu_total: u32,
+        posed_total: u32,
+        copied: &[(u32, u32, u32)],
+    ) {
+        let at = |e: u32| {
+            let i = copied.partition_point(|c| c.0 <= e);
+            match i.checked_sub(1).map(|i| copied[i]) {
+                Some((first, index, n)) if e < first + n => index + (e - first),
+                _ => NO_PREVIOUS,
+            }
+        };
+        for (i, &(cpu, id)) in marks.iter().enumerate() {
+            if id == 0 {
+                continue;
+            }
+            let cpu_end = marks.get(i + 1).map_or(cpu_total, |m| m.0).max(cpu);
+            let posed = posed_marks.get(i).copied().unwrap_or(0).min(posed_total);
+            let posed_end = posed_marks
+                .get(i + 1)
+                .copied()
+                .unwrap_or(posed_total)
+                .clamp(posed, posed_total);
+            let first = self.indices.len() as u32;
+            self.indices.extend(posed..posed_end);
+            self.indices.extend((cpu..cpu_end).map(at));
+            self.entities
+                .insert(id, (first, posed_end - posed, cpu_end - cpu));
+        }
+    }
+
+    /// For each entity drawn last frame with the same posed and CPU counts, each vertex's index
+    /// last frame, written into `out` (indexed by this frame's buffer).
+    fn link(&self, previous: &Motion, out: &mut [u32]) {
+        for (id, &(first, posed, cpu)) in &self.entities {
+            let Some(&(then, p, c)) = previous.entities.get(id) else {
+                continue;
+            };
+            if (p, c) != (posed, cpu) {
+                continue;
+            }
+            let n = (posed + cpu) as usize;
+            let now = &self.indices[first as usize..][..n];
+            let before = &previous.indices[then as usize..][..n];
+            for (&now, &before) in now.iter().zip(before) {
+                if now != NO_PREVIOUS
+                    && before != NO_PREVIOUS
+                    && let Some(slot) = out.get_mut(now as usize)
+                {
+                    *slot = before;
+                }
+            }
+        }
+    }
+}
+
 pub fn program_of(span: &EntitySpan) -> Option<usize> {
     Some(if span.stage == render_stage("ENTITIES") {
         if span.translucent {
@@ -442,6 +1056,8 @@ pub fn program_of(span: &EntitySpan) -> Option<usize> {
         BLOCK
     } else if span.stage == render_stage("PARTICLES") {
         PARTICLE
+    } else if span.stage == render_stage("DESTROY") {
+        DESTROY
     } else {
         return None;
     })
@@ -460,68 +1076,79 @@ pub fn runs(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn runs_split_the_list_between_pack_and_horizon() {
-        let v = |layer| Vertex {
-            layer,
-            ..bytemuck::Zeroable::zeroed()
-        };
-        let span = |start, stage: &str, id| EntitySpan {
-            start,
-            stage: render_stage(stage),
-            id,
-            ..Default::default()
-        };
-        let spans = [
-            span(2, "ENTITIES", 7),
-            span(5, "PARTICLES", 0),
-            span(6, "BLOCK_ENTITIES", 9),
+/// Decode the destroy-stage origin stored in the light bytes and project one continuous
+/// sprite over each model face. Pack geometry uses ordinary atlas UVs, not Horizon's overlay codes.
+fn project_cracks(vertices: &mut [Vertex], sprite: [f32; 4], atlas: [u32; 2]) {
+    let dims = [atlas[0].max(1) as f32, atlas[1].max(1) as f32];
+    for quad in vertices.as_chunks_mut::<4>().0 {
+        let origin = [
+            (quad[0].light & 65535) as f32 / 65535.0,
+            (quad[0].light >> 16) as f32 / 65535.0,
         ];
-        let ranges: Vec<_> = runs(10, &spans).map(|(_, r)| r).collect();
-        assert_eq!(ranges, [2..5, 5..6, 6..10]);
-        let all = [true; PROGRAMS];
-        assert_eq!(drawn_by_pack(&spans[0], all), Some(ENTITY));
-        assert_eq!(drawn_by_pack(&spans[1], all), Some(PARTICLE));
-        assert_eq!(drawn_by_pack(&spans[1], [true, true, true, false]), None);
-        assert_eq!(drawn_by_pack(&spans[2], [true, false, true, true]), None);
-        assert_eq!(drawn_by_pack(&spans[2], all), Some(BLOCK));
-        let shadow = EntitySpan {
-            translucent: true,
-            ..spans[0]
-        };
-        assert_eq!(drawn_by_pack(&shadow, all), Some(TRANSLUCENT));
-        assert_eq!(drawn_by_pack(&span(0, "DESTROY", 0), all), None);
-        // A beacon beam's quads stay Horizon's.
-        assert!(plain(&[v(0), v(0), v(0), v(0), v(1)]));
-        assert!(!plain(&[v(0), v(0), v(0), v(0), v(6)]));
-        assert_eq!(entity_color(1)[0], 1.0);
-        assert!((entity_color(1)[3] - (1.0 - 178.0 / 255.0)).abs() < 1e-6);
-        assert_eq!(entity_color(0), [0.0; 4]);
-        // The shadow pass: entities, the player alone, block entities, those that emit light.
-        let all = Casters {
-            entities: true,
-            blocks: true,
-            ..Default::default()
-        };
-        let player = EntitySpan {
-            player: true,
-            ..spans[0]
-        };
-        let lit = EntitySpan {
-            emissive: true,
-            ..spans[2]
-        };
-        assert!(all.cast(&spans[0], ENTITY) && all.cast(&spans[2], BLOCK));
-        assert!(!all.cast(&spans[1], PARTICLE));
-        let some = Casters {
-            only_player: true,
-            only_lit: true,
-            ..all
-        };
-        assert!(!some.cast(&spans[0], ENTITY) && some.cast(&player, ENTITY));
-        assert!(!some.cast(&spans[2], BLOCK) && some.cast(&lit, BLOCK));
+        let origin = [0, 1].map(|i| (origin[i] * dims[i]).round() / dims[i]);
+        let min = [0, 1]
+            .map(|i| (quad.iter().map(|v| v.uv[i]).fold(f32::INFINITY, f32::min) + 0.0001).floor());
+        for v in quad {
+            v.uv =
+                [0, 1].map(|i| origin[i] + (v.uv[i] - min[i]).clamp(0.001, 0.999) * sprite[i + 2]);
+            v.layer = 0;
+            v.light = 0x0000_f0f0;
+        }
     }
 }
+
+#[cfg(test)]
+mod portal_beam_tests;
+
+#[cfg(test)]
+mod crack_projection_tests;
+
+/// Intersects shader identities with overlay runs, without reading posed vertices back.
+fn skin_runs(skin: &super::entity_skin::SkinFrame) -> Vec<(EntitySpan, Range<u32>, u32)> {
+    let mut out: Vec<(EntitySpan, Range<u32>, u32)> = Vec::new();
+    let mut span_index = 0;
+    for job in &skin.jobs {
+        let mut at = job.dst;
+        let end = at + job.count;
+        while at < end {
+            while span_index + 1 < skin.spans.len() && skin.spans[span_index + 1].start <= at {
+                span_index += 1;
+            }
+            let Some(&span) = skin.spans.get(span_index) else {
+                break;
+            };
+            let stop = end.min(skin.spans.get(span_index + 1).map_or(end, |s| s.start));
+            if stop <= at {
+                break;
+            }
+            if let Some((old, range, overlay)) = out.last_mut()
+                && (EntitySpan { start: 0, ..*old }) == (EntitySpan { start: 0, ..span })
+                && *overlay == job.overlay
+                && range.end == at
+            {
+                range.end = stop;
+            } else {
+                out.push((span, at..stop, job.overlay));
+            }
+            at = stop;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod gpu_span_tests;
+
+#[cfg(test)]
+mod velocity_tests;
+
+#[cfg(test)]
+mod velocity_translate_tests;
+
+#[cfg(test)]
+mod tier_translate_tests;
+
+#[cfg(test)]
+mod material_route_tests;

@@ -67,6 +67,20 @@ impl Status {
         }
     }
 
+    /// This status from a process that ends now: a renewed sign-in only it has (`unsaved`,
+    /// [`take_unsaved`]) is gone with it, so the account isn't ready.
+    pub fn after_this_process(mut self, unsaved: Option<String>) -> Self {
+        if let Some(said) = unsaved {
+            if self.state == State::Ready {
+                self.state = State::Retry;
+                self.message = said;
+            } else {
+                self.message = format!("{}\n{said}", self.message);
+            }
+        }
+        self
+    }
+
     fn failed(message: &str) -> Self {
         Self {
             state: if message == DAMAGED_SIGN_IN {
@@ -83,7 +97,7 @@ impl Status {
         let state = match secrets {
             None => State::SignInRequired,
             Some(s) if s.sign_in_required => State::SignInRequired,
-            Some(s) if !s.owns && s.provider == Provider::Microsoft => State::OwnershipRequired,
+            Some(s) if !s.owns => State::OwnershipRequired,
             Some(s) if s.minecraft_expires_at <= now() + RENEW_BEFORE => State::NeedsRefresh,
             Some(_) => State::Ready,
         };
@@ -117,7 +131,7 @@ pub(super) struct Operation<'a> {
 /// How long a status read waits behind another account operation (a refresh or a launch check
 /// can hold the lock for a network timeout) before it answers "busy" instead.
 const STATUS_WAIT: Duration = Duration::from_secs(3);
-const BUSY: &str = "Another account operation is running. Try again in a moment.";
+pub(super) const BUSY: &str = "Another account operation is running. Try again in a moment.";
 
 /// Serialize refresh with sign-in, sign-out and launch, before reading any credential.
 /// The file is a lock only: it never contains tokens. Fail closed if locking fails.
@@ -139,17 +153,19 @@ pub(super) fn lock_within(
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    let failed = "Account operation failed. Restart the launcher.";
     let mut process = None;
     match deadline {
-        None => process = Some(store.operations().lock().map_err(|_| failed)?),
+        None => process = Some(store.operations().lock().unwrap_or_else(|e| e.into_inner())),
         Some(_) => wait(&mut || match store.operations().try_lock() {
             Ok(guard) => {
                 process = Some(guard);
                 Ok(Some(()))
             }
             Err(std::sync::TryLockError::WouldBlock) => Ok(None),
-            Err(std::sync::TryLockError::Poisoned(_)) => Err(failed.into()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                process = Some(poisoned.into_inner());
+                Ok(Some(()))
+            }
         })?,
     }
     let file = store
@@ -187,7 +203,13 @@ pub(super) fn lock_within(
 fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> {
     store
         .get(uuid)
-        .map_err(|_| "Could not read the keychain. Unlock it and retry.".to_string())?
+        .map_err(|why| {
+            // This one says what the player can do about it.
+            if why == macos_keychain_refused() {
+                return why;
+            }
+            "Could not read the keychain. Unlock it and retry.".to_string()
+        })?
         .map(|text| serde_json::from_str(&text).map_err(|_| DAMAGED_SIGN_IN.into()))
         .transpose()
 }
@@ -225,37 +247,47 @@ fn status_within(
     result.unwrap_or_else(|e| Status::failed(&e))
 }
 
-/// Prepare the currently selected provider session without selecting an identity or
-/// rewriting accounts.json. A concurrent UI switch cannot be undone by a late refresh.
-#[cfg(any(target_os = "android", test))]
-pub fn selected_session(client_id: &str) -> Result<Option<(Account, Secrets)>, String> {
-    selected_session_with(&Endpoints::live(), client_id, store(), &Accounts::path())
-}
-#[cfg(any(target_os = "android", test))]
-pub(super) fn selected_session_with(
-    ep: &Endpoints,
-    client_id: &str,
-    store: &dyn SecretStore,
-    accounts: &Path,
-) -> Result<Option<(Account, Secrets)>, String> {
-    let _operation = lock(store)?;
-    let Some(account) = Accounts::load_from(accounts).selected().cloned() else {
-        return Ok(None);
-    };
-    let secrets =
-        read(store, &account.key())?.ok_or("Session ended. Sign in again, or use Offline.")?;
-    let (account, secrets) = fresh(ep, client_id, &account, secrets)?;
-    if Accounts::load_from(accounts)
-        .selected()
-        .is_none_or(|current| current.key() != account.key())
-    {
-        return Err("The selected account changed. Try again.".into());
+/// Whether a background renewal is due for an account whose last status is `status`, at `now`:
+/// a usable sign-in whose token has less than [`RENEW_AHEAD`] left. Play renews only below an
+/// hour; renewing earlier, while the launcher waits, keeps the renewal's round trips off Play.
+/// A `Retry` with its expiry kept (a transient network failure) is due on the same terms: the
+/// periodic check re-inspects it every `RENEW_CHECK_EVERY` (its bound), so a recovered network
+/// renews without a wake or an explicit action. A `Retry` with no expiry came from
+/// [`Status::failed`] (an unreadable or locked keychain, or the operations lock failing), not
+/// from the network; re-inspecting it on the periodic check would re-read the keychain every
+/// `RENEW_CHECK_EVERY` and on every wake, repeatedly prompting to unlock it while the launcher
+/// sits idle. `SignInRequired` is never due.
+pub fn renew_ahead(status: &Status, now: u64) -> bool {
+    match status.state {
+        State::Ready | State::NeedsRefresh | State::Retry => {
+            status.expires_at.is_some_and(|at| at <= now + RENEW_AHEAD)
+        }
+        State::SignInRequired | State::OwnershipRequired => false,
     }
-    store.set(
-        &account.key(),
-        &serde_json::to_string(&secrets).map_err(|_| "Could not encode the session.")?,
-    )?;
-    Ok(Some((account, secrets)))
+}
+
+/// The Unix time now, for [`renew_ahead`].
+pub fn now_secs() -> u64 {
+    now()
+}
+
+/// Asks the services again whether `who` owns the game (and for its profile), renewing its token
+/// only when due: after a Play that started on the kept answer. A "no" is kept, and blocks the
+/// next Play.
+pub fn recheck_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Status, String> {
+    let account = Accounts::load()
+        .find(who)
+        .cloned()
+        .ok_or("That account isn't signed in.")?;
+    Ok(refresh_account(
+        &Endpoints::live(),
+        client_id().as_deref(),
+        store(),
+        &account,
+        &Accounts::path(),
+        false,
+        progress,
+    ))
 }
 
 /// Force a renewal even when the access token is fresh. Does not select an account, change
@@ -276,6 +308,7 @@ pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Stat
         store(),
         &account,
         &Accounts::path(),
+        true,
         progress,
     ))
 }
@@ -288,37 +321,39 @@ pub(super) fn refresh_with(
     account: &Account,
     accounts: &Path,
 ) -> Status {
-    refresh_account(ep, client_id, store, account, accounts, &|_| {})
+    refresh_account(ep, client_id, store, account, accounts, true, &|_| {})
 }
 
 /// `accounts`: the accounts.json a renewed name or skin is saved to (`Accounts::path()`).
+/// `renew`: renew the token even when it has time left; else only when it is due.
 pub(super) fn refresh_account(
     ep: &Endpoints,
     client_id: Option<&str>,
     store: &dyn SecretStore,
     account: &Account,
     accounts: &Path,
+    renew: bool,
     progress: &dyn Fn(Phase),
 ) -> Status {
     let result = (|| {
         progress(Phase::Queued);
         let _operation = lock(store)?;
         progress(Phase::Keychain);
-        let Some(secrets) = read(store, &account.key())? else {
+        let Some(secrets) = read(store, &account.uuid)? else {
             return Ok(Status::from_secrets(None));
         };
         let before =
             serde_json::to_string(&secrets).map_err(|_| "Could not read the saved sign-in.")?;
         let (mut status, secrets) =
-            match check_with(ep, client_id, account, secrets, true, progress) {
-                Check::Owns(renewed, s) => {
+            match check_with(ep, client_id, account, secrets, renew, progress) {
+                Check::Owns(renewed, s) | Check::Trusted(renewed, s) => {
                     // A new name or skin goes to accounts.json, as launch() saves it, so the
                     // row and its profile head follow the refresh, not the next Play.
                     let mut saved = Accounts::load_from(accounts);
                     if saved
                         .accounts
                         .iter()
-                        .any(|a| a.key() == renewed.key() && *a != renewed)
+                        .any(|a| a.uuid == renewed.uuid && *a != renewed)
                     {
                         saved.update(renewed);
                         let _ = saved.save_to(accounts);
@@ -340,7 +375,7 @@ pub(super) fn refresh_account(
         if before != after {
             progress(Phase::Saving);
         }
-        if before != after && store.set(&account.key(), &after).is_err() {
+        if before != after && keep_renewed(store, &account.uuid, &account.name, &after).is_err() {
             status.state = State::Retry;
             status.message =
                 "The renewed sign-in could not be saved in the keychain. Unlock it and retry."
@@ -377,13 +412,71 @@ pub(super) fn renew_for_game_with(
     accounts: &Path,
     dir: &Path,
 ) -> Result<PathBuf, Status> {
-    let status = refresh_account(ep, client_id, store, account, accounts, &|_| {});
+    let status = refresh_account(ep, client_id, store, account, accounts, true, &|_| {});
     if status.state != State::Ready {
         return Err(status);
     }
     let _operation = lock(store).map_err(|e| Status::failed(&e))?;
-    let secrets = read(store, &account.key())
+    let secrets = read(store, &account.uuid)
         .map_err(|e| Status::failed(&e))?
         .ok_or_else(|| Status::from_secrets(None))?;
     write_session_file(dir, account, &secrets).map_err(|e| Status::failed(&e))
+}
+
+/// Mojang's session server: what an online-mode server asks to check that a player is who they
+/// say (`hasJoined`), after the client said so (`join`).
+pub const SESSION_SERVER: &str = "https://sessionserver.mojang.com";
+
+/// Prove to a service that `who` owns their Minecraft account the way a client proves it to an
+/// online-mode server: tell Mojang's session server that this account joins `server_id`, a
+/// one-time value the service chose. The service then asks Mojang (`hasJoined`) and never sees
+/// the account's token, which only goes to Mojang.
+pub fn join_server(who: &str, server_id: &str) -> Result<(), String> {
+    let account = Accounts::load()
+        .find(who)
+        .cloned()
+        .ok_or("Sign in with a Minecraft account first.")?;
+    join_server_with(
+        &Endpoints::live(),
+        SESSION_SERVER,
+        client_id().as_deref(),
+        store(),
+        &account,
+        &Accounts::path(),
+        server_id,
+    )
+}
+
+pub(super) fn join_server_with(
+    ep: &Endpoints,
+    session: &str,
+    client_id: Option<&str>,
+    store: &dyn SecretStore,
+    account: &Account,
+    accounts: &Path,
+    server_id: &str,
+) -> Result<(), String> {
+    let status = refresh_account(ep, client_id, store, account, accounts, true, &|_| {});
+    if status.state != State::Ready {
+        return Err(status.message);
+    }
+    let secrets = {
+        let _operation = lock(store)?;
+        read(store, &account.uuid)?.ok_or("Sign in with a Minecraft account first.")?
+    };
+    let body = json!({
+        "accessToken": secrets.minecraft_token,
+        "selectedProfile": account.uuid,
+        "serverId": server_id,
+    });
+    let url = format!("{session}/session/minecraft/join");
+    match send(
+        request_to("POST", &url),
+        Some(Body::Json(body)),
+        "Mojang's session server",
+    )? {
+        (200..=299, _) => Ok(()),
+        (403, _) => Err("Mojang could not confirm your account. Sign in again and retry.".into()),
+        _ => Err("Mojang's session server is not answering. Try again later.".into()),
+    }
 }

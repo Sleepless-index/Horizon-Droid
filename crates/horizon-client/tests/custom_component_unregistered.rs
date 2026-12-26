@@ -1,9 +1,10 @@
+extern crate horizon_client_lib as horizon_client;
 use horizon_protocol::{
     buf::{Codec, Reader, Writer},
     item::Slot,
 };
 
-const FIRST_CUSTOM_ID: i32 = 122;
+const FIRST_CUSTOM_ID: i32 = 123;
 
 #[test]
 fn unregistered_custom_component_id_is_unknown() {

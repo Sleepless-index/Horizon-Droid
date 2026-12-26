@@ -1,27 +1,29 @@
 //! The selected instance's screenshots on Home (`horizon_launcher::screenshots`): the newest as
 //! thumbnails, all of them on request, and a viewer (← and → step through) with Copy, Open,
-//! Show in folder and Delete (to the trash, after a confirmation).
+//! Show in folder and Delete (to the trash, after a confirmation). Pictures are made at their
+//! shown size (`picture_cache`), never decoded whole.
 use super::*;
+use crate::picture_cache::Look;
 use gpui::{ClipboardItem, Image, ImageFormat};
 use horizon_launcher::screenshots::{self, Shot};
 use std::path::PathBuf;
 
 /// Thumbnails shown before "Show all".
-const FIRST: usize = 8;
+pub(super) const FIRST: usize = 8;
 const THUMB_W: f32 = 196.;
 const THUMB_H: f32 = THUMB_W * 9. / 16.;
 
 #[derive(Default)]
 pub(super) struct Screenshots {
     home: Option<PathBuf>,
-    list: Vec<Shot>,
+    pub(super) list: Vec<Shot>,
     fresh: bool,
-    all: bool,
+    pub(super) all: bool,
     /// The picture open in the viewer, by its place in `list`.
-    viewing: Option<usize>,
-    confirm_delete: bool,
+    pub(super) viewing: Option<usize>,
+    pub(super) confirm_delete: bool,
     /// What the last action did, or why it failed.
-    note: Option<Result<String, String>>,
+    pub(super) note: Option<Result<String, String>>,
 }
 
 impl Screenshots {
@@ -32,7 +34,7 @@ impl Screenshots {
 }
 
 impl Launcher {
-    fn load_screenshots(&mut self, home: PathBuf) {
+    pub(super) fn load_screenshots(&mut self, home: PathBuf) {
         if self.screenshots.home.as_ref() != Some(&home) {
             self.screenshots = Screenshots {
                 home: Some(home.clone()),
@@ -129,13 +131,13 @@ impl Launcher {
             FIRST
         };
         let folder = screenshots::folder(&home);
-        let mut buttons = div().flex().items_center().gap(px(6.));
+        let mut buttons = div().flex().items_center().gap(px(8.));
         if list.len() > FIRST {
             let label = match self.screenshots.all {
                 true => tr("Show fewer").to_string(),
                 false => trf("Show all {count}", &[("count", &list.len().to_string())]),
             };
-            buttons = buttons.child(button("screenshots-all", label, Kind::Ghost, &t).on_click(
+            buttons = buttons.child(tab_action("screenshots-all", label, &t).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.screenshots.all = !this.screenshots.all;
                     cx.notify();
@@ -143,34 +145,40 @@ impl Launcher {
             ));
         }
         buttons = buttons.child(
-            button("screenshots-folder", "Open folder", Kind::Ghost, &t)
-                .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+            tab_action("screenshots-folder", "Open folder", &t)
+                .on_click(move |_, _, cx| crate::glass_toast::open(cx, &folder)),
         );
-        let grid = div().flex().flex_wrap().gap(px(10.)).children(
-            list.into_iter().take(shown).enumerate().map(|(i, shot)| {
-                div()
-                    .id(SharedString::from(format!("screenshot-{i}")))
-                    .flex_none()
-                    .w(px(THUMB_W))
-                    .h(px(THUMB_H))
-                    .border_2()
-                    .border_color(t.outline)
-                    .bg(t.well)
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(t.accent))
-                    .child(
-                        gpui::img(shot.path.clone())
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.screenshots.viewing = Some(i);
-                        this.screenshots.confirm_delete = false;
-                        this.screenshots.note = None;
-                        cx.notify();
-                    }))
-            }),
-        );
+        let thumb = Look::Fit(self.thumb_side());
+        let pictures: Vec<_> = list
+            .iter()
+            .take(shown)
+            .map(|shot| self.picture(&shot.path, thumb, cx))
+            .collect();
+        let grid =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.))
+                .children(pictures.into_iter().enumerate().map(|(i, picture)| {
+                    div()
+                        .id(SharedString::from(format!("screenshot-{i}")))
+                        .flex_none()
+                        .w(px(THUMB_W))
+                        .h(px(THUMB_H))
+                        .bg(t.well)
+                        .cursor_pointer()
+                        .children(picture.map(|image| {
+                            gpui::img(image)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                        }))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.screenshots.viewing = Some(i);
+                            this.screenshots.confirm_delete = false;
+                            this.screenshots.note = None;
+                            cx.notify();
+                        }))
+                }));
         let mut section = div().flex().flex_col().gap(px(8.));
         if self.screenshots.viewing.is_none() {
             if let Some(Err(e)) = &self.screenshots.note {
@@ -186,6 +194,11 @@ impl Launcher {
         let i = self.screenshots.viewing?;
         let shot = self.screenshots.list.get(i)?.clone();
         let count = self.screenshots.list.len();
+        // Every pixel the window can show; its tile stands in while it is made.
+        let (full, thumb) = (Look::Fit(self.window_side()), Look::Fit(self.thumb_side()));
+        let picture = self
+            .picture(&shot.path, full, cx)
+            .or_else(|| self.pictures.made(&shot.path, thumb));
         let taken: chrono::DateTime<chrono::Local> = shot.taken.into();
         let step = |id: &'static str, label: &'static str, older: bool, can: bool| {
             let b = button(id, label, Kind::Ghost, &t);
@@ -234,7 +247,7 @@ impl Launcher {
                     ))
                     .child(
                         button("screenshot-open", "Open", Kind::Ghost, &t)
-                            .on_click(move |_, _, cx| cx.open_with_system(&open)),
+                            .on_click(move |_, _, cx| crate::glass_toast::open(cx, &open)),
                     )
                     .child(
                         button("screenshot-show", "Show in folder", Kind::Ghost, &t)
@@ -315,6 +328,9 @@ impl Launcher {
                 .bg(t.page.opacity(0.96))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .occlude()
+                // Sibling overlay outside `content`: acknowledge paint so non-glass themes
+                // still free evicted screenshot atlas images when only the viewer repaints.
+                .child(crate::glass::content_paint_ack())
                 .child(top)
                 .child(
                     // The picture fills what the bars leave, whatever its own size.
@@ -322,19 +338,103 @@ impl Launcher {
                         .relative()
                         .flex_1()
                         .min_h_0()
-                        .border_2()
-                        .border_color(t.outline)
                         .bg(t.well)
-                        .child(
-                            gpui::img(shot.path.clone())
+                        .children(picture.map(|image| {
+                            gpui::img(image)
                                 .absolute()
                                 .top_0()
                                 .left_0()
                                 .size_full()
-                                .object_fit(gpui::ObjectFit::Contain),
-                        ),
+                                .object_fit(gpui::ObjectFit::Contain)
+                        })),
                 )
                 .child(bottom),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glass;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Harness {
+        ack_on_viewer: bool,
+        painted_before_build: Rc<Cell<Option<bool>>>,
+        retired: Vec<std::sync::Arc<gpui::RenderImage>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let painted = glass::begin_build(window);
+            self.painted_before_build.set(Some(painted));
+            if painted {
+                for image in self.retired.drain(..) {
+                    let _ = window.drop_image(image);
+                }
+            }
+
+            // `content` is the main scroll/content tree; the screenshot viewer is a sibling overlay.
+            let content = div().relative().size_full().child(div().size_full());
+            let viewer = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .when(self.ack_on_viewer, |d| d.child(glass::content_paint_ack()));
+
+            div()
+                .relative()
+                .size(px(200.))
+                .h(px(120.))
+                .child(content)
+                .child(viewer)
+        }
+    }
+
+    // Screenshot viewer is a sibling overlay outside `content`. In non-glass themes (e.g. Blocks),
+    // stepping full-size screenshots can evict older images while only the viewer repaints.
+    // The viewer must ack paint so retired atlas images are actually freed.
+    #[gpui::test]
+    fn screenshot_viewer_overlay_ack_allows_retired_cleanup(cx: &mut gpui::TestAppContext) {
+        let seen = Rc::new(Cell::new(None));
+        let seen_for_view = seen.clone();
+        let retired = vec![std::sync::Arc::new(gpui::RenderImage::new([
+            image::Frame::new(image::RgbaImage::new(2, 2)),
+        ]))];
+
+        // Start with no viewer ack and drain any stale ack left by other tests.
+        let (view, cx) = cx.add_window_view(|_, _| Harness {
+            ack_on_viewer: false,
+            painted_before_build: seen_for_view,
+            retired,
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(false));
+        cx.read(|app| assert_eq!(view.read(app).retired.len(), 1));
+
+        // Viewer overlay paints its ack (as screenshot viewer does), but cleanup happens on the
+        // next build after that painted frame.
+        cx.update(|window, app| {
+            view.update(app, |this, cx| {
+                this.ack_on_viewer = true;
+                cx.notify();
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(false));
+        cx.read(|app| assert_eq!(view.read(app).retired.len(), 1));
+
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(true));
+        cx.read(|app| assert!(view.read(app).retired.is_empty()));
     }
 }

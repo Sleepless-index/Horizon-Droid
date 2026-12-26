@@ -32,6 +32,8 @@ struct Uniform {
     brightness: f32,
     mode: u32,
     pad: [u32; 2],
+    hdr_settings: [f32; 4],
+    hdr_light: [f32; 4],
 }
 
 #[repr(C)]
@@ -44,6 +46,8 @@ struct Vertex {
 
 pub(super) struct CustomSky {
     pipelines: Vec<wgpu::RenderPipeline>,
+    /// HORIZON_HDR_DEBUG on the float frame: the layers' light turns grey, as the sky's does.
+    written_debug: bool,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
@@ -169,8 +173,12 @@ fn mesh() -> Vec<Vertex> {
 }
 
 impl CustomSky {
-    /// The layers' pipelines for a frame of `format`.
-    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    /// The layers' pipelines for a frame of `format`, holding linear light where `linear`
+    /// (`linear_blend`).
+    pub(super) fn new(
+        device: &wgpu::Device,
+        (format, linear): (wgpu::TextureFormat, bool),
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Custom sky bindings"),
             entries: &[
@@ -206,7 +214,9 @@ impl CustomSky {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Custom sky shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("custom_sky.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                (super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("custom_sky.wgsl")).into(),
+            ),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Custom sky layout"),
@@ -217,7 +227,9 @@ impl CustomSky {
         let pipelines = MODES
             .iter()
             .copied()
-            .map(|mode| {
+            .map(|mode| (mode, false))
+            .chain((format == super::LINEAR_FRAME).then_some((Blend::Add, true)))
+            .map(|(mode, debug_add)| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("Custom sky layer"),
                     layout: Some(&pipeline_layout),
@@ -245,11 +257,18 @@ impl CustomSky {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: Some("fs_custom_sky"),
-                        compilation_options: Default::default(),
+                        entry_point: Some(if debug_add {
+                            "fs_custom_sky_screen_light"
+                        } else {
+                            "fs_custom_sky"
+                        }),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &super::linear_blend::frame_constants(format, linear),
+                            ..Default::default()
+                        },
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
-                            // The sky under the layers keeps its own alpha.
+                            // The sky under the layers keeps its alpha.
                             blend: Some(wgpu::BlendState {
                                 color: blend(mode),
                                 alpha: wgpu::BlendComponent {
@@ -285,6 +304,7 @@ impl CustomSky {
         });
         Self {
             pipelines,
+            written_debug: false,
             layout,
             sampler,
             uniform,
@@ -332,6 +352,7 @@ impl CustomSky {
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
                     rgba,
@@ -370,7 +391,11 @@ impl CustomSky {
         encoder: &mut wgpu::CommandEncoder,
         clip: Mat4,
         draws: &[Draw],
+        globals: &super::Globals,
     ) {
+        self.written_debug = globals.hdr_light[3] != 0.0
+            && globals.hdr_settings[3] > 0.5
+            && globals.hdr_settings[2] > 0.5;
         self.frame.clear();
         for draw in draws.iter().take(MAX_DRAWS) {
             if usize::from(draw.image) >= self.groups.len() {
@@ -382,6 +407,8 @@ impl CustomSky {
                 brightness: draw.brightness.clamp(0.0, 1.0),
                 mode: mode as u32,
                 pad: [0; 2],
+                hdr_settings: globals.hdr_settings,
+                hdr_light: globals.hdr_light,
             };
             let offset = STRIDE * self.frame.len() as u64;
             uploads.buffer(encoder, &self.uniform, offset, bytemuck::bytes_of(&uniform));
@@ -398,7 +425,20 @@ impl CustomSky {
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         for (i, &(image, mode)) in self.frame.iter().enumerate() {
-            pass.set_pipeline(&self.pipelines[usize::from(mode)]);
+            let screen_debug = usize::from(mode) == 5 && self.written_debug;
+            if screen_debug {
+                // Greyscale debug is not a uniform RGB gain. Attenuate with the original
+                // source first, then add its converted light, without changing the factor.
+                pass.set_pipeline(&self.pipelines[4]);
+                pass.set_bind_group(
+                    0,
+                    &self.groups[usize::from(image)],
+                    &[(STRIDE * i as u64) as u32],
+                );
+                pass.draw(0..36, 0..1);
+            }
+            let index = if screen_debug { 9 } else { usize::from(mode) };
+            pass.set_pipeline(&self.pipelines[index]);
             pass.set_bind_group(
                 0,
                 &self.groups[usize::from(image)],
@@ -415,6 +455,7 @@ mod tests {
 
     #[test]
     fn the_grid_holds_each_face_once_and_faces_point_out() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let mut cells: Vec<_> = Face::ALL
             .iter()
             .map(|f| f.cell().map(|x| (x * 6.0) as i32))
@@ -476,6 +517,7 @@ mod tests {
 
     #[test]
     fn every_mode_gives_its_documented_result() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-6, "{a} != {b}");
         // Full brightness and alpha, a sky texel of 0.4 under a layer texel of 0.8.
         let (d, t) = (0.4, 0.8);
@@ -501,7 +543,11 @@ mod tests {
 
     #[test]
     fn the_shader_validates() {
-        let module = naga::front::wgsl::parse_str(include_str!("custom_sky.wgsl")).unwrap();
+        let _gpu = crate::gfx::test_gpu::lock();
+        let module = naga::front::wgsl::parse_str(
+            &(super::super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("custom_sky.wgsl")),
+        )
+        .unwrap();
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
@@ -512,6 +558,7 @@ mod tests {
 
     #[test]
     fn the_box_covers_every_face_with_its_cell() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let mesh = mesh();
         assert_eq!(mesh.len(), 36);
         for v in &mesh {
@@ -519,5 +566,275 @@ mod tests {
             assert!((u0..=u1).contains(&v.uv[0]) && (v0..=v1).contains(&v.uv[1]));
             assert_eq!(v.position.iter().filter(|c| c.abs() == 1.0).count(), 3);
         }
+    }
+    #[test]
+    fn written_custom_sky_modes_keep_their_factors_and_light() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let source = super::super::wgsl_prefix::HDR_LIGHT.to_owned()
+            + include_str!("custom_sky.wgsl")
+            + r#"
+@vertex fn test_vertex(@builtin(vertex_index) i: u32) -> Out {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    return Out(vec4(p * 2.0 - 1.0, 0.0, 1.0), vec2(0.5), vec4(0.0, 0.0, 1.0, 1.0));
+}
+"#;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let sky = CustomSky::new(&device, (wgpu::TextureFormat::Rgba16Float, false));
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&sky.layout)],
+            ..Default::default()
+        });
+        let image = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[204, 102, 51, 128],
+        );
+        let image = image.create_view(&Default::default());
+        let sampler = device.create_sampler(&Default::default());
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        // A frame of linear light (`FRAME_LINEAR`, `[frame] blend = "linear"`): the layer stored
+        // decoded, products kept exact.
+        let linear_modes = [
+            Blend::Replace,
+            Blend::Multiply,
+            Blend::Overlay,
+            Blend::Alpha,
+        ]
+        .map(|m| {
+            (
+                MODES.iter().position(|&n| n == m).unwrap(),
+                m,
+                false,
+                false,
+                true,
+            )
+        });
+        for (mode_index, mode, debug, written, linear) in MODES
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, m)| (i, m, false, true, false))
+            .chain([(5, Blend::Screen, true, true, false)])
+            .chain(
+                MODES
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, m)| (i, m, false, false, false)),
+            )
+            .chain(linear_modes)
+        {
+            let uniform = Uniform {
+                clip_from_sky: Mat4::IDENTITY.to_cols_array_2d(),
+                brightness: 0.7,
+                mode: mode_index as u32,
+                pad: [0; 2],
+                hdr_settings: [5.0, 4.0, 1.0, f32::from(u8::from(debug))],
+                hdr_light: [0.0, 0.0, 1.0, f32::from(u8::from(written))],
+            };
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let color = if debug {
+                blend(Blend::Add)
+            } else {
+                blend(mode)
+            };
+            let pipeline_for = |entry, color| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("test_vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[
+                                ("HDR_WRITE_LIGHT", 1.0),
+                                ("FRAME_LINEAR", f64::from(u8::from(linear))),
+                            ],
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(wgpu::BlendState {
+                                color,
+                                alpha: wgpu::BlendComponent::REPLACE,
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let pipeline = pipeline_for(
+                if debug {
+                    "fs_custom_sky_screen_light"
+                } else {
+                    "fs_custom_sky"
+                },
+                color,
+            );
+            let attenuate = debug.then(|| pipeline_for("fs_custom_sky", blend(Blend::Burn)));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &sky.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&image),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 2.0,
+                                g: 2.0,
+                                b: 2.0,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &group, &[0]);
+                if let Some(attenuate) = &attenuate {
+                    pass.set_pipeline(attenuate);
+                    pass.draw(0..3, 0..1);
+                }
+                pass.set_pipeline(&pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                target.size(),
+            );
+            queue.submit([encoder.finish()]);
+            readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = readback.get_mapped_range(..).unwrap();
+            let got = half::f16::from_le_bytes([data[0], data[1]]).to_f32();
+            let (d, t, k) = (2.0, 0.8, 128.0 / 255.0 * 0.7);
+            let alpha = half::f16::from_le_bytes([data[6], data[7]]).to_f32();
+            let coverage = if mode == Blend::Alpha { k } else { 1.0 };
+            assert!(
+                (alpha - coverage).abs() < 0.001,
+                "{mode:?}: alpha {alpha}, expected {coverage}"
+            );
+            let decode = |v: f32| v.powf(2.2);
+            let expected = if linear {
+                // The sky under it is linear light, 2.0; the layer is gamma.
+                match mode {
+                    Blend::Replace => decode(t),
+                    Blend::Multiply => d * decode(1.0 + (t - 1.0) * k),
+                    Blend::Overlay => d * decode(2.0 * (0.5 + (t - 0.5) * k)),
+                    Blend::Alpha => decode(t) * k + d * (1.0 - k),
+                    _ => unreachable!(),
+                }
+            } else if debug {
+                let grey = (0.2126f32 * 0.8f32.powf(2.2)
+                    + 0.7152 * 0.4f32.powf(2.2)
+                    + 0.0722 * 0.2f32.powf(2.2))
+                .powf(1.0 / 2.2);
+                grey * k + d * (1.0 - t * k)
+            } else {
+                match mode {
+                    Blend::Add => d + t * k,
+                    Blend::Subtract => d - t * k,
+                    Blend::Multiply => d * (1.0 + (t - 1.0) * k),
+                    Blend::Dodge => d + d * t * k,
+                    Blend::Burn => d * (1.0 - t * k),
+                    Blend::Screen => t * k + d * (1.0 - t * k),
+                    Blend::Replace => t,
+                    Blend::Overlay => 2.0 * d * (0.5 + (t - 0.5) * k),
+                    Blend::Alpha => t * k + d * (1.0 - k),
+                }
+            };
+            assert!(
+                (got - expected).abs() < 0.004,
+                "{mode:?} debug {debug} linear {linear}: {got} expected {expected}"
+            );
+        }
+        eprintln!(
+            "HDR custom sky GPU ran all nine modes written and not, plus debug Screen and four on linear light, checking RGB and coverage"
+        );
     }
 }

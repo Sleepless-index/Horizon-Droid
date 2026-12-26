@@ -5,16 +5,23 @@ use super::*;
 #[test]
 fn terrain_particles_use_the_particle_sprite_and_vanilla_tint_sources() {
     let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
     if !root.join("horizon-resources.json").exists() {
         return;
     }
     let assets = Assets::load(&root).unwrap();
-    let render = assets.reload(&root).unwrap();
+    let render = assets
+        .reload(&horizon_assets::resource_source::ResourceRoot::directory(
+            root.to_path_buf(),
+        ))
+        .unwrap();
     let facts = BlockFacts::load(&root, assets.registry).unwrap();
     let visibility = crate::models::load_visibility(&root, assets.registry).unwrap();
-    let tables = MeshTables::new(&assets, &render, &facts, visibility).unwrap();
-    let biomes = Biomes::load(&root).unwrap();
+    let tables = MeshTables::new(&assets, &render, &facts, visibility, None).unwrap();
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))
+    .unwrap();
     let state = |name| assets.registry.default_state(name).unwrap();
     let sprite = |name| {
         let layer = render.model_catalog.particle(state(name)).unwrap();
@@ -43,6 +50,7 @@ fn terrain_particles_use_the_particle_sprite_and_vanilla_tint_sources() {
             &biomes,
             BiomeZoom::new(0),
             2,
+            false,
         )
     };
     // grassBlock() overrides colorAsTerrainParticle to -1: the dirt stays untinted.
@@ -61,16 +69,23 @@ fn terrain_particles_use_the_particle_sprite_and_vanilla_tint_sources() {
 #[test]
 fn block_tints_match_the_chunk_mesh_for_grass_blocks() {
     let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.4.1");
     if !root.join("horizon-resources.json").exists() {
         return;
     }
     let assets = Assets::load(&root).unwrap();
-    let render = assets.reload(&root).unwrap();
+    let render = assets
+        .reload(&horizon_assets::resource_source::ResourceRoot::directory(
+            root.to_path_buf(),
+        ))
+        .unwrap();
     let facts = BlockFacts::load(&root, assets.registry).unwrap();
     let visibility = crate::models::load_visibility(&root, assets.registry).unwrap();
-    let tables = MeshTables::new(&assets, &render, &facts, visibility).unwrap();
-    let biomes = Biomes::load(&root).unwrap();
+    let tables = MeshTables::new(&assets, &render, &facts, visibility, None).unwrap();
+    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))
+    .unwrap();
     let state = |name| assets.registry.default_state(name).unwrap();
     let center = Chunk::empty(0, 0);
     let mut region = [[None; 3]; 3];
@@ -83,6 +98,7 @@ fn block_tints_match_the_chunk_mesh_for_grass_blocks() {
             &biomes,
             BiomeZoom::new(0),
             2,
+            false,
         )
     };
     let grass = tints("minecraft:grass_block");

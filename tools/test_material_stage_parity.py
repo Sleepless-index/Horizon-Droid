@@ -64,7 +64,8 @@ def corpus(facts,biomes,settings=None,presets=None):
         choices=(['minecraft:nether_wastes','minecraft:basalt_deltas','minecraft:soul_sand_valley'] if setting=='minecraft:nether' else ['minecraft:the_end','minecraft:end_highlands'] if setting=='minecraft:end' else ['minecraft:plains','minecraft:eroded_badlands','minecraft:frozen_ocean','minecraft:grove','minecraft:desert'])
         for legacy in [False,True]:
             for seed,cx,cz in [(0,0,0),(-1,-2,3),(0x123456789abcdef,1875000,-1875000)]:
-                fixture = {'seed':seed,'legacy':legacy,'cx':cx,'cz':cz,'min':minimum,'height':height,'noise_min':minimum,'noise_height':height,'sea':value['sea_level'],'write_min':minimum,'write_max':minimum+height-1,'default':defaults[value['default_block']],'fluid':defaults[value['default_fluid']],'rule':value['material_rule'],'router':value['noise_router'],'biome_zoom':True,'aquifers':value.get('aquifers'),'preliminary':value['noise_router']['chunk_surface_level'],'biome_choices':choices,'possible':choices if legacy else None,'prime':False,'initial':[],'repeats':2 if seed==0 else 1}
+                default_name=value.get('default_block') or {'nether':'minecraft:netherrack','end':'minecraft:end_stone'}.get(value['material_rule'].removeprefix('minecraft:'),'minecraft:stone')
+                fixture = {'seed':seed,'legacy':legacy,'cx':cx,'cz':cz,'min':minimum,'height':height,'noise_min':minimum,'noise_height':height,'sea':value['sea_level'],'write_min':minimum,'write_max':minimum+height-1,'default':defaults[default_name],'fluid':defaults[value['default_fluid']],'rule':value['material_rule'],'router':value['noise_router'],'biome_zoom':True,'aquifers':value.get('aquifers'),'preliminary':value['noise_router']['chunk_surface_level'],'biome_choices':choices,'possible':choices if legacy else None,'prime':False,'initial':[],'repeats':2 if seed==0 else 1}
                 if presets:
                     preset='minecraft:nether' if setting=='minecraft:nether' else 'minecraft:overworld'
                     source='end' if setting=='minecraft:end' else 'multi'
@@ -132,7 +133,7 @@ def main():
         f['top_queries']=top_queries(f);f['carving']=carving_fixture(f,facts)
     inputs=build/'inputs.txt';inputs.write_text(''.join(json.dumps(f,separators=(',',':'))+'\n' for f in fixtures),encoding='utf-8')
     fixture_paths=[inputs,*preset_exports,build/'facts-client.json',build/'facts-server.json',*[build/(name+'.json') for name in bundle]];tested_fixtures=base.source_hashes(fixture_paths)
-    run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True));binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'material_stage_fixture',build],'rust')
+    run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust');metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True));binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe');run([binary,'material_stage_fixture',build],'rust')
     with (build/'rust.txt').open() as stream:
         if any((line.startswith('surface ') or line.startswith('top ') or line.startswith('carving ') or line.startswith('generatedcarving ')) and line.endswith(' error\n') for line in stream):raise AssertionError('valid surface fixture failed; inspect private Rust log')
     references=[]

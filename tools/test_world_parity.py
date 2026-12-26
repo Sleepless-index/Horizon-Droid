@@ -54,9 +54,9 @@ def main():
 
     print("Generating vanilla world-data fixtures...", flush=True)
     print(java("server", "generate").split("HORIZON_WORLD_GENERATED")[-1].strip(), flush=True)
-    run(["cargo", "build", "--release", "-p", "horizon-world", "--bin", "horizon-world", "--example", "world_probe"], base / "compile-rust.log")
+    run(["cargo", "build", "--profile", "fast", "-p", "horizon-world", "--bin", "horizon-world", "--example", "world_probe"], base / "compile-rust.log")
     metadata = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
-    target = Path(metadata["target_directory"]) / "release"
+    target = Path(metadata["target_directory"]) / "fast"
     suffix = ".exe" if os.name == "nt" else ""
     binary = target / ("horizon-world" + suffix)
     run([target / "examples" / ("world_probe" + suffix), "world_fixture", base], base / "rust-fixture.log")
@@ -93,7 +93,7 @@ def main():
         marker = "HORIZON_WORLD_RESULT "
         results = [json.loads(line.split(marker, 1)[1]) for line in output.splitlines() if marker in line]
         expected = {"nbt_pairs": 32, "palettes": 44, "palette_values": 123776,
-                    "region_chunks": 48, "registry_states": 35723, "resident_values": 8192}
+                    "region_chunks": 48, "registry_states": 37840, "resident_values": 8192}
         if len(results) != 1 or any(results[0].get(key) != value for key, value in expected.items()):
             raise AssertionError(f"Incomplete world fixture: {results}")
         references.append({"side": side, "jar_sha256": lab.digest(jars[side], "sha256"), **results[0]})

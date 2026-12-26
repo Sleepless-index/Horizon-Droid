@@ -1,10 +1,12 @@
 //! LivingEntity effect tick loop, including native iterator failure handling.
-use crate::{
-    active_effects::{ActiveEffects, EffectHooks},
-    java_hash_map::{CursorError, JavaKey},
-    status_effect::{BlendWorld, EffectInstance, TickWorld},
-};
 use horizon_core::random::RandomSource;
+use {
+    crate::{
+        active_effects::{ActiveEffects, EffectHooks},
+        status_effect::{BlendWorld, EffectInstance, TickWorld},
+    },
+    horizon_core::java_hash_map::{CursorError, JavaKey},
+};
 
 pub trait TickHooks<H: JavaKey + Clone>: EffectHooks<H> {
     type Rng: RandomSource;
@@ -38,6 +40,9 @@ pub trait TickHooks<H: JavaKey + Clone>: EffectHooks<H> {
         effect: H,
         blending_in: bool,
     ) -> Result<i32, Self::Error>;
+    /// Vanilla 26.4 `Math.clamp` in `BlendState.tick` throws for negative
+    /// blend duration ticks; implementations surface that failure.
+    fn invalid_blend_clamp(&mut self) -> Self::Error;
     /// Synced-data reads are direct and retain the selected particle list.
     fn particles(&self) -> Vec<Self::Particle>;
     fn ambient(&self) -> bool;
@@ -109,6 +114,9 @@ impl<H: JavaKey + Clone, W: TickHooks<H>> BlendWorld<H> for InstanceTick<'_, H, 
         _: &EffectInstance<H>,
     ) -> Result<i32, Self::Error> {
         self.world.duration_ticks(self.storage, effect, blending_in)
+    }
+    fn invalid_blend_clamp(&mut self) -> Self::Error {
+        self.world.invalid_blend_clamp()
     }
 }
 

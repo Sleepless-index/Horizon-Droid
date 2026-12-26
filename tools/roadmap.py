@@ -2,8 +2,8 @@
 """Horizon's roadmap: roadmap/roadmap.toml is the source, ROADMAP.md is generated from it.
 
     python3 tools/roadmap.py build              write ROADMAP.md and roadmap/roadmap.json
-    python3 tools/roadmap.py build --check      fail when either is out of date (CI)
-    python3 tools/roadmap.py check --offline    the file's own rules (CI)
+    python3 tools/roadmap.py build --check      fail when either is out of date (the Python tests do this)
+    python3 tools/roadmap.py check --offline    the file's own rules (the Python tests do this)
     python3 tools/roadmap.py check              the same, then GitHub: links resolve, no stale Now item
     python3 tools/roadmap.py sync [--dry-run]   items whose pull requests all merged become shipped,
                                                 with the release they went out in
@@ -66,8 +66,11 @@ RESERVED_PREFIXES = ("h-", "tab-", "col-", "week-", "journal-")
 RELEASE = re.compile(r"(v\d[\w.]*|launcher@\d[\w.]*|launcher-v\d[\w.]*|website)$")
 MONTHS = ("January|February|March|April|June|July|August|September|October|November|December")
 # Kira's rule: no dates and no promises of when. "Coming soon" is the one allowed phrase.
+# May is left out of MONTHS because lowercase "may" is a verb ("it may land"); only a capitalised "May N"
+# is a date. The other alternatives stay case-insensitive, so the month-name alternatives match "march"
+# too and dated()'s casing check decides whether it is really a month or a verb.
 DATE = re.compile(
-    rf"\b(?:{MONTHS})\b|\bMay \d|(?<![#\w.])20\d\d(?!\w|\.\d)|\bQ[1-4]\b|\btomorrow\b|\btonight\b"
+    rf"\b(?:{MONTHS})\b|(?-i:\bMay \d)|(?<![#\w.])20\d\d(?!\w|\.\d)|\bQ[1-4]\b|\btomorrow\b|\btonight\b"
     r"|\b(?:next|this) (?:week|month|year)\b|\bin \d+ (?:days?|weeks?|months?)\b|\bby the end of\b",
     re.IGNORECASE)
 MONTH_CASE = re.compile(rf"\b(?:{MONTHS})\b")
@@ -265,15 +268,18 @@ def weeks(directory=JOURNAL):
     entries, problems = [], []
     for path in sorted(directory.glob("*.md"), reverse=True) if directory.exists() else []:
         name = WEEK.match(path.name)
-        text = path.read_text(encoding="utf-8")
-        parts = re.match(r"# (.+)\n\n(.+?)\n\n## Technical\n\n(.+)", text.strip() + "\n", re.S)
-        if not name or not 1 <= int(name[2]) <= 53:
+        try:
+            monday = datetime.date.fromisocalendar(int(name[1]), int(name[2]), 1) if name else None
+        except ValueError:
+            monday = None
+        if monday is None:
             problems.append(f"journal/{path.name}: name it by its ISO week, like 2026-43.md")
             continue
+        text = path.read_text(encoding="utf-8")
+        parts = re.match(r"# (.+)\n\n(.+?)\n\n## Technical\n\n(.+)", text.strip() + "\n", re.S)
         if not parts:
             problems.append(f"journal/{path.name}: needs '# Title', the plain text, then '## Technical' and its text")
             continue
-        monday = datetime.date.fromisocalendar(int(name[1]), int(name[2]), 1)
         entries.append({"week": path.stem, "date": monday.isoformat(), "title": parts[1].strip(),
                         "plain": " ".join(parts[2].split()), "dev": " ".join(parts[3].split())})
     return entries, problems

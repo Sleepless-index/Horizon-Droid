@@ -15,11 +15,11 @@ The oracle traces every mob random draw with its call stack; --trace builds the 
 the rng-trace feature and line tables so the report shows Horizon's draws next to vanilla's.
 """
 import argparse
+import json
 import os
 import shutil
 import struct
 import subprocess
-import sys
 from pathlib import Path
 
 try:
@@ -56,6 +56,61 @@ def scenarios():
         add(f'{species}_alone', 200, [
             f'mob minecraft:{species} 0.5 -60 0.5 90 {seed * 7 + 1} persistent',
         ])
+    # Spider.registerGoals avoids an armadillo only while it isn't scared (Armadillo.isScared: any state
+    # but idle). The armadillo, without AI, keeps its state.
+    for i, state in enumerate(['idle', 'rolling', 'scared', 'unrolling']):
+        add(f'spider_armadillo_{state}', 100, [
+            'mob minecraft:spider 0.5 -60 0.5 0 371 persistent',
+            f'mob minecraft:armadillo 3.5 -60 0.5 270 {372 + i} persistent noai state={state}',
+        ])
+    # A zombie holding a spear (Mob.isWithinMeleeAttackRange): the spear's attack_range times its
+    # mob_factor, 0.5 to 2.25, instead of the default reach; a player too close is out of range.
+    add('zombie_spear_player', 200, ['player 6.5 -60 0.5',
+                                     'mob minecraft:zombie 0.5 -60 0.5 0 361 persistent hand=iron_spear*1'],
+        'time=18000')
+    add('zombie_spear_close', 120, ['player 1.2 -60 0.5',
+                                    'mob minecraft:zombie 0.5 -60 0.5 270 362 persistent hand=wooden_spear*1'],
+        'time=18000')
+    # A vindicator has no SpearUseGoal, so its MeleeAttackGoal hits with the spear's range: it must keep
+    # half a block off the player and reaches 2.25 out.
+    add('vindicator_spear_player', 200, ['player 6.5 -60 0.5',
+                                         'mob minecraft:vindicator 0.5 -60 0.5 0 363 persistent hand=iron_spear*1'],
+        'time=18000')
+    add('vindicator_spear_close', 120, ['player 1.0 -60 0.5',
+                                        'mob minecraft:vindicator 0.5 -60 0.5 270 364 persistent hand=stone_spear*1'],
+        'time=18000')
+    # PiercingWeapon.canHitEntity: a mob's spear stab excludes a target invulnerable to a
+    # piercing weapon (Entity.isInvulnerableToPiercingWeapon: the permanent flag or the
+    # invulnerability window) entirely. An invulnerable player is not even targeted
+    # (TargetingConditions.forCombat); the invulnerable pig stands in the charge's path.
+    add('zombie_spear_invulnerable_player', 120, ['player 1.2 -60 0.5 invulnerable',
+                                                  'mob minecraft:zombie 0.5 -60 0.5 270 365 persistent hand=wooden_spear*1'],
+        'time=18000')
+    add('zombie_spear_invulnerabletime_player', 120, ['player 1.2 -60 0.5 invulnerabletime',
+                                                      'mob minecraft:zombie 0.5 -60 0.5 270 366 persistent hand=wooden_spear*1'],
+        'time=18000')
+    # The ability-only control: a creative player's invulnerability is the ability, not
+    # the flag or window, and it is refused as a target outright.
+    add('zombie_spear_creative_player', 120, ['player 1.2 -60 0.5 creative',
+                                              'mob minecraft:zombie 0.5 -60 0.5 270 371 persistent hand=wooden_spear*1'],
+        'time=18000')
+    add('zombie_spear_invulnerable_pig', 200, ['player 6.5 -60 0.5',
+                                              'mob minecraft:zombie 0.5 -60 0.5 0 367 persistent hand=iron_spear*1',
+                                              'mob minecraft:pig 3.5 -60 0.5 0 368 persistent noai invulnerable'],
+        'time=18000')
+    add('zombie_spear_invulnerabletime_pig', 200, ['player 6.5 -60 0.5',
+                                                  'mob minecraft:zombie 0.5 -60 0.5 0 369 persistent hand=iron_spear*1',
+                                                  'mob minecraft:pig 3.5 -60 0.5 0 370 persistent noai invulnerabletime'],
+        'time=18000')
+    # A pillager's crossbow may sit in either hand (`ProjectileUtil.getWeaponHoldingHand`):
+    # the off hand is the weapon hand when the main hand holds something else, and the
+    # main hand wins when both hold crossbows.
+    add('pillager_offhand_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                                  'mob minecraft:pillager 0.5 -60 0.5 0 391 persistent hand=iron_sword*1 offhand=crossbow*1'])
+    add('pillager_both_hands_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                                     'mob minecraft:pillager 0.5 -60 0.5 0 392 persistent hand=crossbow*1 offhand=crossbow*1'])
+    add('pillager_main_crossbow_player', 300, ['player 6.5 -60 0.5',
+                                               'mob minecraft:pillager 0.5 -60 0.5 0 393 persistent hand=crossbow*1'])
     # Drowned in a pool with the player on the shore and in the water.
     add('drowned_pool', 200, ['fill -6 -64 -6 6 -61 6 minecraft:water',
                               'player 9.5 -60 0.5',
@@ -63,11 +118,45 @@ def scenarios():
     add('drowned_pool_swimmer', 200, ['fill -6 -64 -6 6 -61 6 minecraft:water',
                                       'player 3.5 -62 0.5',
                                       'mob minecraft:drowned -3.5 -63 0.5 0 22 persistent'])
+    # Drowned.okTarget by day reads the target's box touching water, not its feet block: a drowned
+    # already swimming in the pool targets a shore player whose feet block is dry grass but whose
+    # box reaches the neighbouring water column (filled to feet level); a player whose box stays
+    # clear of that column is refused, and a player hovering
+    # over a shallow layer (water[level=7]) whose top never reaches its deflated box bottom is
+    # refused too. (A drowned on land would first roll DrownedGoToWaterGoal's random water search,
+    # whose per-tick hit or miss desynchronises the streams before okTarget is ever read.)
+    # Fixed-time dimensions (isBrightOutside) have no harness option: both oracles build one flat
+    # overworld level per run. The touch and surface scenarios stop early: past them the probe's
+    # shore-climb movement (tick 70) and its empty-scan draw count (tick 32) diverge for reasons
+    # outside these predicates, while the refusal itself is decided by the first scans. A glass
+    # block fills the player's feet cell in the shore pair: without it the oracle's water, filled
+    # to feet level, flows west into that cell during setup (the probe does not tick fluids) and
+    # the supposedly dry player is in water on the vanilla side only.
+    add('drowned_shore_touch', 60, ['fill 1 -64 -6 6 -60 6 minecraft:water',
+                                    'block 0 -60 0 minecraft:glass',
+                                    'player 0.9 -60 0.5',
+                                    'mob minecraft:drowned 3.5 -62 0.5 0 501 persistent'])
+    add('drowned_shore_miss', 200, ['fill 1 -64 -6 6 -60 6 minecraft:water',
+                                    'block 0 -60 0 minecraft:glass',
+                                    'player 0.69 -60 0.5',
+                                    'mob minecraft:drowned 3.5 -62 0.5 0 502 persistent'])
+    add('drowned_surface_miss', 30, ['fill 1 -64 -6 6 -62 6 minecraft:water',
+                                     'fill 1 -61 -6 6 -61 6 minecraft:water[level=7]',
+                                     'player 0.9 -59.5 0.5',
+                                     'mob minecraft:drowned 3.5 -63 0.5 0 503 persistent'])
     # Night: undead do not burn, monsters seek darkness.
     add('zombie_night', 200, ['player 10.5 -60 0.5', 'mob minecraft:zombie 0.5 -60 0.5 0 31 persistent'], 'time=18000')
     add('skeleton_day_burn', 120, ['mob minecraft:skeleton 0.5 -60 0.5 0 32 persistent'])
     # NoAI only skips serverAiStep: Mob.aiStep's burnUndead still sets a NoAI zombie alight (#3430).
     add('zombie_noai_day_burn', 120, ['mob minecraft:zombie 0.5 -60 0.5 0 33 persistent noai'])
+    # AgeableMob.aiStep runs with NoAI, including both signs and age-lock controls.
+    for species in ('pig', 'cow', 'horse', 'turtle'):
+        for age in (-2, 2):
+            for noai in (False, True):
+                for locked in (False, True):
+                    flags = (' noai' if noai else '') + (' agelocked' if locked else '')
+                    add(f'{species}_age_{age}_noai_{noai}_locked_{locked}', 4,
+                        [f'mob minecraft:{species} 0.5 -60 0.5 0 34 persistent age={age}{flags}'])
     # The wither (summoned, not built: no invulnerable spawn phase).
     add('wither_player', 200, ['player 10.5 -60 0.5', 'mob minecraft:wither 0.5 -58 0.5 0 41 persistent'])
     # A villager with a job site, a bed and a bell.
@@ -89,6 +178,57 @@ def scenarios():
     for i, (x, seed) in enumerate([(0.5, 240), (6.5, 241)]):
         add(f'iron_golem_village_{i}', 400, VILLAGE + [f'mob minecraft:iron_golem {x} -60 3.5 0 {seed} persistent'], 'difficulty=0')
     add('iron_golem_outside_village', 400, VILLAGE + ['mob minecraft:iron_golem 30.5 -60 3.5 0 242 persistent'], 'difficulty=0')
+    # IronGolem.doHurtTarget throws what it hits up by 0.4 scaled by max(0, 1 - knockback resistance):
+    # all of it for a zombie, a quarter for a ravager (0.75), none for a warden (1). The zombie's
+    # scenario stops before the golem kills it (the probe has no target killed within the
+    # attacker's tick). A golem holding a target restarts its anger timer every tick
+    # (NeutralMob.updatePersistentAnger), and the NoAI targets still push (LivingEntity.aiStep).
+    for i, (species, ticks) in enumerate([('zombie', 48), ('ravager', 120), ('warden', 120)]):
+        add(f'iron_golem_tosses_{species}', ticks, [
+            f'mob minecraft:iron_golem 0.5 -60 0.5 270 {330 + i} persistent',
+            f'mob minecraft:{species} 3.5 -60 0.5 90 {340 + i} persistent noai',
+        ], 'difficulty=2 time=18000')
+    # An enderman in the rain teleports away again and again (LivingEntity.randomTeleport): it lands
+    # on the first #entities_can_teleport_to block below the spot, at the spot's own height less the
+    # blocks it went down, never into a liquid, and not onto or into #enderman_does_not_teleport_to.
+    # The open field stops before a teleport lands past the probe's loaded 13x13 chunks.
+    add('enderman_rain_teleports', 46, ['mob minecraft:enderman 0.5 -60 0.5 0 351 persistent'], 'rain')
+    add('enderman_rain_dangers', 300, [
+        'fill -32 -61 -32 -1 -61 32 minecraft:magma_block',
+        'fill 1 -60 -32 32 -60 -1 minecraft:sweet_berry_bush[age=3]',
+        'fill 1 -60 1 32 -60 32 minecraft:wither_rose',
+        'fill -8 -61 -8 -2 -61 8 minecraft:bedrock',
+        'mob minecraft:enderman 0.5 -60 0.5 0 352 persistent',
+    ], 'rain')
+    # Not onto ground that holds water (Enderman.canRandomlyTeleportTo): a floor of waterlogged slabs.
+    # LandRandomPos still accepts the walkable space above those slabs: their
+    # own path type is BLOCKED, not WATER, so they do not contribute WATER_BORDER.
+    add('enderman_rain_waterlogged', 190, [
+        'fill -32 -61 -32 32 -61 32 minecraft:oak_slab[type=top,waterlogged=true]',
+        'fill -3 -61 -3 3 -61 3 minecraft:stone',
+        'mob minecraft:enderman 0.5 -60 0.5 0 353 persistent',
+    ], 'rain')
+    # A NoAI enderman still teleports out of the rain's hurt (Enderman.hurtServer).
+    add('enderman_rain_noai', 46, ['mob minecraft:enderman 0.5 -60 0.5 0 354 persistent noai'], 'rain')
+    # LivingEntity.hurtServer ends with MobEffectInstance.onMobHurt: Infested draws its chance, count
+    # and throw angles from the mob's random before Enderman.hurtServer's teleport roll, and its
+    # silverfish come out where the enderman was hurt. (Tick 16's teleport lands past the probe's
+    # loaded chunks.)
+    add('enderman_rain_infested', 15, ['mob minecraft:enderman 0.5 -60 0.5 0 355 persistent effect=infested:0'], 'rain')
+    # Shulker.hurtServer rolls its low-health teleport after super.hurtServer (the hurt sound's pitch):
+    # a strong poison takes it under half health at tick 151, and the teleport (first at tick 281)
+    # happens inside the hurt, before the rest of the shulker's tick; also without AI.
+    add('shulker_poison_teleport', 330, ['mob minecraft:shulker 0.5 -60 0.5 0 356 persistent effect=poison:4'])
+    add('shulker_poison_teleport_noai', 330,
+        ['mob minecraft:shulker 0.5 -60 0.5 0 357 persistent noai effect=poison:4'])
+    # Enderman.hurtServer draws and teleports inside each hurt, even one the hurt cooldown turns
+    # away: strong poison and wither hurt it twice a tick (MobEffect.applyEffectTick), so it may
+    # teleport twice a tick, the second draw after the first teleport; also without AI. (The NoAI
+    # enderman's tick 6 teleport lands past the probe's loaded chunks.)
+    add('enderman_two_hurts_a_tick', 12,
+        ['mob minecraft:enderman 0.5 -60 0.5 0 358 persistent effect=poison:5 effect=wither:5'])
+    add('enderman_two_hurts_a_tick_noai', 5,
+        ['mob minecraft:enderman 0.5 -60 0.5 0 359 persistent noai effect=poison:5 effect=wither:5'])
     # RandomStandGoal (rearing, with the ambient sound) of every equine, left alone for 800 ticks.
     for i, species in enumerate(['horse', 'donkey', 'mule', 'zombie_horse', 'skeleton_horse', 'llama']):
         # The zombie horse at night: by day it burns, and a burning horse's hurts are another matter.
@@ -107,9 +247,23 @@ def scenarios():
     add('warden_alone', 400, ['mob minecraft:warden 0.5 -60 0.5 0 61 digcooldown'])
     add('warden_player', 565, ['player 5.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 62 digcooldown'])
     add('warden_player_far', 600, ['player 14.5 -60 3.5', 'mob minecraft:warden 0.5 -60 0.5 90 63 digcooldown'])
+    # Warden.createNavigation: its PathFinder costs a step by distanceToXZ. Between the warden and the
+    # player a one-block-wide staircase (up two steps, then a two-block drop): over it costs 5 for the
+    # warden and 7.06 with the 3D cost, while going round it costs 6.41: only the warden goes over.
+    add('warden_player_staircase', 400, ['block 1 -60 0 minecraft:stone', 'fill 2 -60 0 2 -59 0 minecraft:stone',
+                                         'player 5.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 69 digcooldown'])
     add('warden_creative', 300, ['player 4.5 -60 0.5 creative', 'mob minecraft:warden 0.5 -60 0.5 0 64 digcooldown'])
     add('warden_persistent', 400, ['player 7.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 65 persistent digcooldown'])
     add('warden_emerging', 300, ['player 6.5 -60 0.5', 'mob minecraft:warden 0.5 -60 0.5 0 66 emerge'])
+    # #8832: overlapping entities must not displace a warden while it emerges.
+    # Reverse tick order to cover the other mob's pushability query. The
+    # fixture has no flag that starts a dig, so digging is covered by
+    # `warden_push_tests` in mobs/ai.rs.
+    warden = 'mob minecraft:warden 0.5 -60 0.5 0 66 emerge'
+    cow = 'mob minecraft:cow 1.0 -60 0.5 0 68 persistent noai'
+    add('warden_emerging_push_first', 5, [warden, cow])
+    add('warden_emerging_push_second', 5, [cow, warden])
+    add('warden_emerging_push_player', 5, ['player 1.0 -60 0.5 creative', warden])
     add('warden_cow', 176, ['mob minecraft:warden 0.5 -60 0.5 0 67 digcooldown', 'mob minecraft:cow 4.5 -60 0.5 0 68 persistent'])
     # Two villagers gossip (TradeWithVillager): what one heard of the player
     # passes to the other, weakened, once in 1200 ticks; idle and at the bell.
@@ -162,6 +316,14 @@ def scenarios():
     add('heart_hurt', 260, TRUNK + ['heart 3 -59 3 minecraft:creaking_heart[axis=y,creaking_heart_state=awake,natural=true]', 'player 0.5 -60 -6.5',
                             'hurt 60 0', 'hurt 64 0', 'hurt 200 0'], 'time=18000 spawning')
     add('heart_far', 120, TRUNK + ['heart 3 -59 3 minecraft:creaking_heart[axis=y,creaking_heart_state=awake,natural=true]', 'player 40.5 -60 0.5'], 'time=18000 spawning')
+    # Creaking.HomeNodeEvaluator: nodes more than 32 blocks from the heart are blocked. The player stands in
+    # a fenced pen whose only way in (z = 35) is past that line, its back to the heart: the creaking's path
+    # ends behind the pen instead of going round to the mouth.
+    add('heart_pen_beyond_home', 400, TRUNK + ['heart 3 -59 3 minecraft:creaking_heart[axis=y,creaking_heart_state=awake,natural=true]',
+                                               'fill 1 -60 26 5 -60 26 minecraft:oak_fence',
+                                               'fill 1 -60 27 1 -60 35 minecraft:oak_fence',
+                                               'fill 5 -60 27 5 -60 35 minecraft:oak_fence',
+                                               'player 3.5 -60 28.5'], 'time=18000 spawning')
     # Llamas and trader llamas: strolling, looking at the player, a baby following its parent and a
     # llama hunting a wolf (LlamaAttackWolfGoal) and spitting at it.
     for species, seed in [('llama', 61), ('trader_llama', 62)]:
@@ -213,6 +375,11 @@ def scenarios():
                                'mob minecraft:wandering_trader 0.5 -60 0.5 0 104 persistent',
                                'mob minecraft:trader_llama 3.5 -60 1.5 0 105 persistent leashto=0 strength=2',
                                'mob minecraft:trader_llama 3.5 -60 -1.5 0 106 persistent leashto=0 strength=4'])
+    # The wandering trader's UseItemGoal: by night it drinks a potion of invisibility, by day an invisible one
+    # drinks milk; seven gulps of WanderingTrader.getConsumeSound at half volume as the drink is used
+    # (Consumable.emitParticlesAndSounds), then the finish sound.
+    add('wandering_trader_night_potion', 80, ['mob minecraft:wandering_trader 0.5 -60 0.5 0 107 persistent'], 'time=18000')
+    add('wandering_trader_day_milk', 80, ['mob minecraft:wandering_trader 0.5 -60 0.5 0 108 persistent effect=invisibility:0'])
     # Death must detach immediately and drop exactly one lead throughout the corpse animation.
     add('leash_death_trader_llama', 10, [
         'player 14.5 -60 0.5',
@@ -362,6 +529,11 @@ def scenarios():
         add(f'{species}_deep_water', 160, ['fill -4 -64 -4 4 -61 4 minecraft:water',
                                            f'mob minecraft:{species} 0.5 -62 0.5 0 {seed} persistent'])
     # A ghast floating near a player (RandomFloatAroundGoal, GhastMoveControl, GhastLookGoal) and shooting it.
+    # Blazes: hovering (Blaze.aiStep's slow fall; the burn and smoke are the client's and draw nothing here),
+    # rising toward a player above them (customServerAiStep's 0.3F), and BlazeAttackGoal's volleys.
+    add('blaze_alone', 200, ['mob minecraft:blaze 0.5 -60 0.5 0 274 persistent'])
+    add('blaze_player_above', 160, ['player 4.5 -52 0.5', 'mob minecraft:blaze 0.5 -60 0.5 0 275 persistent'])
+    add('blaze_player', 200, ['player 8.5 -60 0.5', 'mob minecraft:blaze 0.5 -60 0.5 0 276 persistent'])
     add('ghast_player', 120, ['player 7.5 -56 0.5', 'mob minecraft:ghast 0.5 -56 0.5 0 273 persistent'])
     # AbstractHorse.hurtServer (#3432): every hurt draws nextInt(3), and a 0 rears the horse
     # (standIfPossible). A llama makes the draw too but never rears (canPerformRearing). A horse
@@ -448,6 +620,25 @@ def scenarios():
     add('villager_golem_panic', 100, ['fill -2 -60 -3 4 -60 4 minecraft:oak_fence', 'fill -1 -60 -2 3 -60 3 minecraft:air',
                                       'player 14.5 -60 0.5'] + golem_callers[:3]
         + ['mob minecraft:zombie 6.5 -60 0.5 90 86 persistent noai'], 'time=18000')
+    # Resting bats hanging over every column the gossip summon can draw
+    # (each caller's start plus/minus 8, plus their wandering room): a
+    # candidate's 1.4-wide box strictly overlaps a bat's 0.5-wide box only
+    # in the bat's
+    # own column, and a bat is there for every candidate, so vanilla
+    # discards all ten attempts and no golem appears
+    # (IronGolem.checkSpawnObstruction's isUnobstructed; a bat is a
+    # LivingEntity, so it blocks building). The bats sit at y=-57.9, pinned
+    # there by Bat.tick while resting: their boxes meet the candidate's top
+    # (feet -60, height 2.7) but clear a villager's head (height 1.95) by
+    # 0.15, and a resting NoAI bat never wakes (customServerAiStep is
+    # AI-only), moves, pushes or is pushed (Bat.isPushable is false and its
+    # pushEntities is empty), so the callers never contact a blocker. Ground
+    # blockers instead put the callers in push contact with the pen, whose
+    # last-ulp float divergence (dense cows, then sparse cows) failed the
+    # scenario before the summon under test.
+    bats = [f'mob minecraft:bat {x + 0.5} -57.9 {z + 0.5} 0 {1000 + i} persistent noai'
+            for i, (x, z) in enumerate((x, z) for x in range(-11, 14) for z in range(-13, 14))]
+    add('villager_golem_blocked', 200, ['player 14.5 -60 0.5'] + golem_callers + bats, 'time=100')
     # Mob.checkDespawn removes disallowed types before persistence/NoAI checks.
     # Keep the non-Peaceful controls and the allowed hostile/neutral exceptions.
     for difficulty in range(4):
@@ -464,6 +655,40 @@ def scenarios():
             'player 6.5 -60 0.5',
             f'mob minecraft:{species} 0.5 -60 0.5 0 1 persistent noai',
         ], 'difficulty=0 time=18000')
+    # A hurt polar bear chases the player onto a step of sand (#22120, #22173). PolarBearMeleeAttackGoal
+    # rears it up close to the player, but only the client runs the stand animation (PolarBear.tick), so
+    # the server's bear keeps its resting eye height and looks at the player from there. One snow layer
+    # on the step has no collision (SnowLayerBlock.getCollisionShape: layers - 1). With snow layers on
+    # the ground beside a one-block pillar, the bear stays below: PathNavigation.getGroundY reads the
+    # floor of the column at the corner its 1.4-wide body aims at, the snow, so MoveControl never jumps.
+    BEAR = ['player 5.5 -59 0.5', 'hurt 10 0']
+    add('polar_bear_step', 200, ['fill 3 -60 -2 7 -60 2 minecraft:sand',
+                                 'mob minecraft:polar_bear 0.5 -60 0.5 270 187 persistent'] + BEAR)
+    add('polar_bear_step_snow', 200, ['fill 3 -60 -2 7 -60 2 minecraft:sand', 'fill 3 -59 -2 7 -59 2 minecraft:snow',
+                                      'mob minecraft:polar_bear 0.5 -60 0.5 270 188 persistent'] + BEAR)
+    add('polar_bear_pillar_snow_ground', 200, ['fill -8 -60 -8 12 -60 8 minecraft:snow', 'block 5 -60 0 minecraft:sand',
+                                               'block 5 -59 0 minecraft:snow',
+                                               'mob minecraft:polar_bear 0.5 -60 0.5 270 321 persistent'] + BEAR)
+
+    # Warden.hurtServer: a direct player hit beyond five blocks bypasses the
+    # roar. A second hit during the damage cooldown still increases anger.
+    add('warden_hurt_far', 15, ['player 14.5 -60 3.5', 'mob minecraft:warden 0.5 -60 0.5 90 63 digcooldown',
+                                'hurt 3 0', 'hurt 4 0'])
+
+    # SwellGoal stops the chase on tick 46. A nearby block change before
+    # that tick can re-path immediately, or wait behind a previous update.
+    for name, earlier in [
+        ('immediate', []),
+        ('cooldown', ['at 40 block 4 -60 -1 minecraft:stone']),
+        ('boundary', ['at 26 block 4 -60 -1 minecraft:stone']),
+        ('same_tick', ['at 46 block 4 -60 -1 minecraft:stone']),
+    ]:
+        add(f'creeper_repath_{name}', 65, [
+            'player 6.5 -60 0.5',
+            'mob minecraft:creeper 0.5 -60 0.5 0 3 persistent',
+            *earlier,
+            'at 46 block 5 -60 1 minecraft:stone',
+        ])
 
     return s
 
@@ -507,6 +732,10 @@ def parse(path):
         head, *fields = line.split('\t')
         parts = head.split(' ', 2)
         t = int(parts[0])
+        if cur is result.get('heart_hurt') and parts[1] in ('entity', 'sound'):
+            cur.setdefault('ordered', {}).setdefault(t, []).append((parts[1], parts[2]))
+        if parts[1] == 'entity':
+            continue
         if parts[1] == 'sound':
             cur['sounds'].setdefault(t, []).append(parts[2])
             continue
@@ -570,7 +799,112 @@ def draws(before, after, limit=20000):
     return f'>{limit}'
 
 
-def compare(vanilla, rust, fields=None):
+# The setters `--writers` traces, by trace key (tools/port_ledger.py TRACE_FIELDS), with their packages.
+PACKAGES = {'Entity': 'net.minecraft.world.entity', 'LivingEntity': 'net.minecraft.world.entity',
+            'Mob': 'net.minecraft.world.entity', 'MoveControl': 'net.minecraft.world.entity.ai.control',
+            'LookControl': 'net.minecraft.world.entity.ai.control'}
+ORACLE = 'dev.horizonlab.parity.VanillaMobAiOracle'
+
+
+def writer_filter():
+    """A JFR method-trace filter: the trace keys' setters and the oracle's tick mark."""
+    try:
+        from . import port_ledger
+    except ImportError:
+        import port_ledger
+    setters = {name for _, names in port_ledger.TRACE_FIELDS.values() for name in names}
+    methods = sorted(f"{PACKAGES[c]}.{c}::{m}" for c, _, m in (n.partition('.') for n in setters) if c in PACKAGES)
+    return ';'.join(methods + [f'{ORACLE}::tickMark'])
+
+
+def read_writers(jfr, scenarios):
+    """{(scenario, tick): {setter: [[frame, ...], ...]}} from the oracle's JFR recording: the stack of every
+    setter call, in the tick it ran in (the calls after a tick mark until the next one), frames as
+    `Class.method` nearest first. `scenarios` is [(name, ticks)] in the order the oracle ran them: its tick
+    marks (one per tick, and one after the last) count through them."""
+    # The JDK the oracle ran on: `jfr` beside its `java`.
+    java = shutil.which('java')
+    tool = shutil.which('jfr') or (java and str(Path(java).resolve().parent / 'jfr')) or 'jfr'
+
+    out = subprocess.run([tool, 'print', '--json', '--events', 'jdk.MethodTrace', str(jfr)],
+                         capture_output=True, text=True, check=True).stdout
+    events = sorted((e['values'] for e in json.loads(out)['recording']['events']), key=lambda v: v['startTime'])
+
+    def name(method):
+        cls = method['type']['name'].replace('/', '.').rsplit('.', 1)[-1]
+        return cls.replace('$', '.') + '.' + method['name']
+
+    ticks = [(n, t) for n, count in scenarios for t in [*range(1, count + 1), None]]
+    writers, mark = {}, -1
+    for v in events:
+        what = name(v['method'])
+        if what.endswith('VanillaMobAiOracle.tickMark'):
+            mark += 1
+        elif 0 <= mark < len(ticks) and ticks[mark][1] is not None:
+            frames = [name(f['method']) for f in v['stackTrace']['frames']]
+            writers.setdefault(ticks[mark], {}).setdefault(what, []).append(frames)
+    return writers
+
+
+def ledger_blame(scenario_lines, writers=None):
+    """Lines naming, for a mob's first differing fields, the vanilla methods of its tick that write them and their
+    Rust ports (tools/port_ledger.py blame), when a ledger has been built (`port_ledger.py build`); else nothing.
+    With `writers` (--writers), those vanilla actually ran that tick come first."""
+    try:
+        try:
+            from . import port_ledger
+        except ImportError:
+            import port_ledger
+        led = port_ledger.load() if port_ledger.LEDGER.exists() else None
+    except (OSError, ValueError, SystemExit):
+        led = None
+    species = {name: [line.split()[1] for line in body if line.split()[:1] == ['mob']]
+               for name, body in scenario_lines.items()}
+
+    def lines(name, mob, keys, vanilla_trace, tick=None):
+        if led is None:
+            return []
+        out = []
+        kinds = species.get(name, [])
+        kind = kinds[mob] if 0 <= mob < len(kinds) else None
+        traced = [k for k in keys if k in port_ledger.TRACE_FIELDS]
+        if 'v' in traced and 'p' in traced:
+            traced.remove('p')  # the position follows the motion: what wrote the motion is the lead
+        if kind and traced:
+            # The frames of this tick's calls of the traced fields' setters, nearest first.
+            setters = {n for k in traced for n in port_ledger.TRACE_FIELDS[k][1]}
+
+            def ran_at(t):
+                ran = {}
+                for setter, stacks in (writers or {}).get((name, t), {}).items():
+                    if setter in setters:
+                        for frames in stacks:
+                            for depth, frame in enumerate(frames):
+                                ran[frame] = min(ran.get(frame, depth), depth)
+                return ran
+            ran = ran_at(tick) if tick else {}
+            before = ran_at(tick - 1) if tick and tick > 1 else {}
+            r = port_ledger.blame(led, kind, traced, limit=6, ran=ran or None, before=before or None)
+            for c in (r or {}).get('computed_by', []):
+                ran_mark = (' (ran this tick, not the one before)' if c.get('new') else
+                            ' (ran this tick)' if c.get('ran') else '')
+                out.append(f"      ledger: {','.join(traced)} is written by {c['vanilla']}{ran_mark} -> "
+                           f"{'; '.join(c['rust']) or 'no port'}")
+                out.extend(f'        {g}' for g in c['gaps'][:1])
+        if 'rng' in keys and vanilla_trace:
+            # The first vanilla draw of the tick: its frames, nearest first, and their ports.
+            for frame in vanilla_trace[0].split(':', 1)[-1].split()[:3]:
+                cls, _, meth = frame.rsplit(':', 1)[0].rpartition('.')
+                for cp in port_ledger.match_classes(led, cls.replace('$', '.'))[:1]:
+                    k = port_ledger.key(cp, meth)
+                    if k in led['methods']:
+                        ports = [port_ledger.fn_ref(led, f) for f in port_ledger.port_of(led, k)[:1]]
+                        out.append(f"      ledger: draw in {cls}.{meth} -> {'; '.join(ports) or 'no port'}")
+        return out
+    return lines
+
+
+def compare(vanilla, rust, fields=None, blame=None):
     """Returns (report lines, totals)."""
     report, totals = [], {'mob_ticks': 0, 'matched': 0, 'scenarios': 0, 'clean': 0}
     for name, v in vanilla.items():
@@ -613,6 +947,10 @@ def compare(vanilla, rust, fields=None):
                     for line in [x for x in r.get('trace', {}).get(t, []) if x.split(' ', 1)[0] == str(mob)][:40]:
                         report.append('      horizon ' + line)
                     report.extend('    ' + d for d in diffs[:12])
+                    if blame:
+                        keys = [k for k in (a or {}) if b is None or a.get(k) != b.get(k)]
+                        mine = [x for x in v.get('trace', {}).get(t, []) if x.split(' ', 1)[0] == str(mob)]
+                        report.extend(blame(name, mob, keys, mine, t))
             if first is not None:
                 clean = False
         # Creaking hearts (state, block entity, level random): first differing tick.
@@ -622,7 +960,11 @@ def compare(vanilla, rust, fields=None):
                 clean = False
                 break
         # Sounds, watched block changes, chest contents and hives: first differing tick.
-        for kind in ('sounds', 'blocks', 'chests', 'hives', 'leads'):
+        if name == 'heart_hurt' and not any(
+                ('entity', '66') in row for row in v.get('ordered', {}).values()):
+            report.append('heart_hurt: vanilla recorded no hurt event 66')
+            clean = False
+        for kind in ('ordered' if name == 'heart_hurt' else 'sounds', 'blocks', 'chests', 'hives', 'leads'):
             va, ra = v.get(kind, {}), r.get(kind, {})
             for t in sorted(set(va) | set(ra)):
                 if va.get(t, []) != ra.get(t, []):
@@ -641,6 +983,9 @@ def main():
     parser.add_argument('--java-only', action='store_true')
     parser.add_argument('--rust-only', action='store_true', help='reuse the last vanilla output')
     parser.add_argument('--report-only', action='store_true', help='print divergences without failing')
+    parser.add_argument('--writers', action='store_true',
+                        help="record which vanilla methods set each traced field each tick (JFR), to rank the "
+                             "ledger's candidates under a divergence")
     parser.add_argument('--trace', action='store_true',
                         help="also trace Horizon's mob random draws (rng-trace probe with line tables)")
     args = parser.parse_args()
@@ -659,11 +1004,14 @@ def main():
         # Each scenario forces 9x9 chunks 512 blocks past the last one, so a run generates ~80 chunks per scenario;
         # 3g ran out of heap in PoiManager.tick on a busy runner (#2160's CI, 143 scenarios).
         # 4g then ran out within ~3 minutes on a fresh run once the scenarios grew (2026-10-30); 8g passes.
-        oracle_harness.run_logged(['java', '-Xmx8g', '-Djava.awt.headless=true', '-cp', str(classes) + os.pathsep + dependencies,
+        jfr = build / 'writers.jfr'
+        jfr.unlink(missing_ok=True)
+        record = [f'-XX:StartFlightRecording:method-trace={writer_filter()},filename={jfr}'] if args.writers else []
+        oracle_harness.run_logged(['java', '-Xmx8g', '-Djava.awt.headless=true', *record, '-cp', str(classes) + os.pathsep + dependencies,
                                    'dev.horizonlab.parity.VanillaMobAiOracle', inputs, build / 'vanilla.txt', world],
                                   build, 'vanilla', timeout=3600)
     if not args.java_only:
-        command = ['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-client', '--example', 'client_probe']
+        command = ['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe']
         target, env = lab.cargo_target(), None
         if args.trace:
             target = lab.LOCAL / 'mob-ai-trace-target'
@@ -677,7 +1025,11 @@ def main():
         return
     names = {s[0] for _, s in chosen}
     vanilla = {k: v for k, v in parse(build / 'vanilla.txt').items() if k in names}
-    report, totals = compare(vanilla, parse(build / 'horizon.txt'))
+    writers = None
+    if args.writers and (build / 'writers.jfr').exists():
+        writers = read_writers(build / 'writers.jfr', [(s[0], s[1]) for _, s in chosen])
+    report, totals = compare(vanilla, parse(build / 'horizon.txt'),
+                             blame=ledger_blame({s[0]: s[3] for _, s in chosen}, writers))
     (build / 'report.txt').write_text('\n'.join(report) + '\n')
     print('\n'.join(report))
     print(f"{totals['clean']}/{totals['scenarios']} scenarios match entirely; "

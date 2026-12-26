@@ -12,11 +12,11 @@
 //! block models here, so their files are not read; copper golem statues have no CEM name.
 
 use crate::block_entity_render::ModelPart;
+use horizon_assets::resource_source::ResourceSource;
 use horizon_optifine::cem::{
     files::{atlas_name, jem_files, load_jem},
     model::{Bone, EntityModel},
 };
-use horizon_optifine::source::ResourceSource;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One model the renderer draws, the CEM names that reshape it, best first, and OptiFine's
@@ -370,7 +370,7 @@ pub(crate) mod tests {
 
     #[test]
     fn resolved_chest_models_reshape_without_a_pack_directory() {
-        use horizon_optifine::source::Resource;
+        use horizon_assets::resource_source::Resource;
         let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
             "assets/minecraft/optifine/cem/chest.jem".into(),
             Resource::bytes(jem(&["lid"]).into_bytes()),

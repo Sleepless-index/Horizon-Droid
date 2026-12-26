@@ -1,32 +1,61 @@
-//! Who plays: the top bar's quick switch (a menu under the account chip) and Settings' offline
-//! names (`horizon_launcher::account::Accounts::offline`).
-use super::servers_page::Field;
+//! Who plays: the top bar's quick switch (a menu under the account chip) between the signed-in
+//! Microsoft accounts.
 use super::*;
-use horizon_launcher::account::Player;
+
+/// One row in the top-bar account chip menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AccountMenuRow {
+    pub(super) uuid: String,
+    pub(super) name: String,
+    pub(super) subtitle: &'static str,
+    pub(super) needs_sign_in: bool,
+}
+
+/// Builds the account chip menu rows, flagging cached accounts whose session requires sign-in.
+pub(super) fn account_menu_rows(
+    accounts: &[account::Account],
+    auth_status: &HashMap<String, account::session::Status>,
+) -> Vec<AccountMenuRow> {
+    accounts
+        .iter()
+        .map(|a| {
+            let needs_sign_in = auth_status
+                .get(&a.uuid)
+                .is_some_and(|s| s.state == account::session::State::SignInRequired);
+            AccountMenuRow {
+                uuid: a.uuid.clone(),
+                name: a.name.clone(),
+                subtitle: if needs_sign_in {
+                    tr("Sign in again")
+                } else {
+                    tr("Microsoft")
+                },
+                needs_sign_in,
+            }
+        })
+        .collect()
+}
+
+fn account_menu_subtitle_color(needs_sign_in: bool, t: &Theme) -> Hsla {
+    if needs_sign_in {
+        t.warn
+    } else {
+        t.muted
+    }
+}
 
 impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
-        match self.accounts.player() {
-            Player::Microsoft(_) => (
-                self.accounts
-                    .selected()
-                    .map_or_else(String::new, |a| a.name.clone()),
-                tr("Microsoft account"),
-            ),
-            Player::Offline(name) => (name, tr("Offline")),
-            Player::GameName => (
-                self.offline_name.clone().unwrap_or_else(|| "Player".into()),
-                tr("Offline"),
-            ),
+        match self.accounts.selected() {
+            Some(a) => (a.name.clone(), tr("Microsoft account")),
+            None => (String::new(), tr("Sign in with Microsoft")),
         }
     }
 
-    pub(super) fn play_as(&mut self, who: Player) {
+    pub(super) fn play_as(&mut self, uuid: &str) {
         let mut accounts = Accounts::load();
-        let done = accounts
-            .play_as_with(account::store(), who, self.settings.dev_offline)
-            .and_then(|()| accounts.save());
+        let done = accounts.play_as(uuid).and_then(|()| accounts.save());
         match done {
             Ok(()) => self.accounts = accounts,
             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
@@ -34,32 +63,9 @@ impl Launcher {
         self.account_menu = false;
     }
 
-    /// Everyone the player can play as, with how each signs in.
-    fn players(&self) -> Vec<(Player, String, &'static str)> {
-        let mut out: Vec<_> = self
-            .accounts
-            .accounts
-            .iter()
-            .map(|a| {
-                (
-                    Player::Microsoft(a.key()),
-                    a.name.clone(),
-                    tr(if a.provider == account::Provider::Ely {"Ely.by"} else {"Microsoft"}),
-                )
-            })
-            .collect();
-        out.extend(
-            self.accounts
-                .offline
-                .iter()
-                .map(|n| (Player::Offline(n.clone()), n.clone(), tr("Offline"))),
-        );
-        out.push((
-            Player::GameName,
-            self.offline_name.clone().unwrap_or_else(|| "Player".into()),
-            tr("Offline, the game's name"),
-        ));
-        out
+    /// Everyone the player can play as (each account's UUID, name, subtitle, and sign-in flag).
+    pub(super) fn players(&self) -> Vec<AccountMenuRow> {
+        account_menu_rows(&self.accounts.accounts, &self.auth_status)
     }
 
     /// The menu under the account chip, while open.
@@ -68,7 +74,7 @@ impl Launcher {
             return None;
         }
         let t = self.theme;
-        let now = self.accounts.player();
+        let now = self.accounts.selected().map(|a| a.uuid.clone());
         let mut menu = div()
             .id("account-menu")
             .absolute()
@@ -76,8 +82,6 @@ impl Launcher {
             .right_0()
             .w(px(280.))
             .p(px(6.))
-            .border_2()
-            .border_color(t.outline)
             .bg(t.surface)
             .flex()
             .flex_col()
@@ -87,8 +91,10 @@ impl Launcher {
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }));
-        for (i, (who, name, how)) in self.players().into_iter().enumerate() {
-            let chosen = who == now;
+        for (i, row) in self.players().into_iter().enumerate() {
+            let chosen = Some(&row.uuid) == now.as_ref();
+            let who = row.uuid;
+            let subtitle_color = account_menu_subtitle_color(row.needs_sign_in, &t);
             menu = menu.child(
                 div()
                     .id(SharedString::from(format!("account-pick-{i}")))
@@ -101,29 +107,32 @@ impl Launcher {
                     .rounded(px(theme::RADIUS))
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.plate_soft))
-                    .child(self.profile_heads.draw(
-                        match &who {
-                            Player::Microsoft(uuid) => Some(uuid),
-                            _ => None,
-                        },
-                        24.,
-                        self.scale,
-                        &t,
-                    ))
+                    .child(
+                        self.profile_heads
+                            .draw(Some(who.as_str()), 24., 0., self.scale, &t),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(text(theme::LABEL).truncate().text_color(t.ink).child(name))
-                            .child(text(theme::CAPTION).text_color(t.muted).child(how)),
+                            .child(
+                                text(theme::LABEL)
+                                    .truncate()
+                                    .text_color(t.ink)
+                                    .child(row.name),
+                            )
+                            .child(
+                                text(theme::CAPTION)
+                                    .truncate()
+                                    .text_color(subtitle_color)
+                                    .child(row.subtitle),
+                            ),
                     )
-                    .when(chosen, |d| {
-                        d.child(div().size(px(6.)).rounded_full().bg(t.accent))
-                    })
+                    .when(chosen, |d| d.child(div().size(px(6.)).bg(t.accent)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.play_as(who.clone());
+                        this.play_as(&who);
                         cx.notify();
                     })),
             );
@@ -149,145 +158,71 @@ impl Launcher {
         );
         Some(gpui::deferred(menu).with_priority(1))
     }
+}
 
-    fn add_offline_name(&mut self) {
-        let name = self.servers.value(Field::OfflineName).trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        self.play_as(Player::Offline(name));
-        if !matches!(self.sign_in_state, Some(SignInState::Done(Err(_)))) {
-            self.servers.text(Field::OfflineName).set(String::new());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_account(uuid: &str, name: &str) -> account::Account {
+        account::Account {
+            uuid: uuid.into(),
+            name: name.into(),
+            skin: None,
+            cape: None,
         }
     }
 
-    /// Enter in the offline name field.
-    pub(super) fn offline_name_enter(&mut self) {
-        self.add_offline_name();
+    fn test_status(state: account::session::State) -> account::session::Status {
+        account::session::Status {
+            state,
+            expires_at: None,
+            message: String::new(),
+        }
     }
 
-    /// Settings' rows for the offline names, after the Microsoft accounts: each with Play as
-    /// and Forget, then a field to add one.
-    pub(super) fn offline_rows(&mut self, mut n: usize, cx: &mut Context<Self>) -> (Div, usize) {
-        let t = self.theme;
-        let mut rows = div().flex().flex_col();
-        let now = self.accounts.player();
-        for (i, name) in self.accounts.offline.clone().into_iter().enumerate() {
-            let plays = now == Player::Offline(name.clone());
-            let mut actions = div().flex().gap(px(4.));
-            if !plays {
-                let who = Player::Offline(name.clone());
-                actions = actions.child(
-                    button(format!("offline-play-{i}"), "Play as", Kind::Secondary, &t).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.play_as(who.clone());
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
-            let dressed = name.clone();
-            actions = actions.child(
-                button(format!("offline-skin-{i}"), "Skin…", Kind::Ghost, &t).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_skin(dressed.clone());
-                        cx.notify();
-                    }),
-                ),
-            );
-            let forget = name.clone();
-            actions = actions.child(
-                button(format!("offline-forget-{i}"), "Forget", Kind::Ghost, &t).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let mut accounts = Accounts::load();
-                        if accounts
-                            .remove_offline(&forget, &horizon_launcher::skins::dir())
-                            .is_ok()
-                            && accounts.save().is_ok()
-                        {
-                            this.accounts = accounts;
-                        }
-                        cx.notify();
-                    }),
-                ),
-            );
-            n += 1;
-            rows = rows.child(index_row(
-                n,
-                name,
-                Some(
-                    div()
-                        .child(tr(if plays {
-                            "Offline name · plays"
-                        } else {
-                            "Offline name"
-                        }))
-                        .into_any_element(),
-                ),
-                Some(actions.into_any_element()),
-                &t,
-            ));
-        }
-        rows = rows.children(self.skin_panel(cx));
-        // The name the game made up can't be forgotten — it's what an offline player is —
-        // only rolled for a new one.
-        if let Some(made_up) = self.offline_name.clone() {
-            let plays = now == Player::GameName;
-            n += 1;
-            rows = rows.child(index_row(
-                n,
-                made_up,
-                Some(
-                    div()
-                        .child(tr(if plays {
-                            "Offline name · the game's own · plays"
-                        } else {
-                            "Offline name · the game's own"
-                        }))
-                        .into_any_element(),
-                ),
-                Some(
-                    button("game-name-new", "New name", Kind::Ghost, &t)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            match instances::new_player_name() {
-                                Ok(name) => this.offline_name = Some(name),
-                                Err(e) => this.sign_in_state = Some(SignInState::Done(Err(e))),
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                ),
-                &t,
-            ));
-        }
-        n += 1;
-        let add = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(self.field(Field::OfflineName, tr("A name, 3 to 16 letters"), 220., cx))
-            .child(
-                button("offline-add", "Add", Kind::Secondary, &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.add_offline_name();
-                        cx.notify();
-                    },
-                )),
-            );
-        rows = rows.child(index_row(
-            n,
-            tr("Offline name"),
-            Some(
-                div()
-                    .child(tr(
-                        "Play offline under another name, and switch from the top bar. Online \
-                         servers don't take offline names.",
-                    ))
-                    .into_any_element(),
+    #[test]
+    fn signed_out_accounts_carry_warning_subtitle_in_chip_menu() {
+        let accounts = vec![
+            test_account("11111111111111111111111111111111", "Alex"),
+            test_account("22222222222222222222222222222222", "Steve"),
+            test_account("33333333333333333333333333333333", "Kai"),
+        ];
+        let auth_status = HashMap::from([
+            (
+                "11111111111111111111111111111111".into(),
+                test_status(account::session::State::Ready),
             ),
-            Some(add.into_any_element()),
-            &t,
-        ));
-        (rows, n)
+            (
+                "22222222222222222222222222222222".into(),
+                test_status(account::session::State::SignInRequired),
+            ),
+        ]);
+
+        let rows = account_menu_rows(&accounts, &auth_status);
+        let t = theme::from_settings(&Settings::default(), gpui::WindowAppearance::Dark);
+
+        assert_eq!(rows.len(), 3);
+
+        assert!(!rows[0].needs_sign_in);
+        assert_eq!(rows[0].subtitle, tr("Microsoft"));
+        assert_eq!(
+            account_menu_subtitle_color(rows[0].needs_sign_in, &t),
+            t.muted
+        );
+
+        assert!(rows[1].needs_sign_in);
+        assert_eq!(rows[1].subtitle, tr("Sign in again"));
+        assert_eq!(
+            account_menu_subtitle_color(rows[1].needs_sign_in, &t),
+            t.warn
+        );
+
+        assert!(!rows[2].needs_sign_in);
+        assert_eq!(rows[2].subtitle, tr("Microsoft"));
+        assert_eq!(
+            account_menu_subtitle_color(rows[2].needs_sign_in, &t),
+            t.muted
+        );
     }
 }

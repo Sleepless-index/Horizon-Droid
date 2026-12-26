@@ -29,12 +29,17 @@ pub(super) struct EntityOutline {
     vertices: wgpu::Buffer,
     capacity: u64,
     quads: u32,
+    /// The silhouettes posed on the GPU: first vertex in the entity buffer, quads.
+    posed: (u32, u32),
     targets: Option<Targets>,
+    /// The size its targets had no room at (#13624): not tried again there until no entity
+    /// glows.
+    no_room: Option<[u32; 2]>,
 }
 
 impl EntityOutline {
     /// `entity` draws the silhouettes with the entity shader's vertex stage and
-    /// `fs_outline`; `format` is the frame's.
+    /// `fs_outline`; `format` is what it draws onto (`Renderer::overlay_format`).
     pub(super) fn new(
         device: &wgpu::Device,
         entity: (
@@ -159,7 +164,9 @@ impl EntityOutline {
             vertices: Self::vertex_buffer(device, 256),
             capacity: 256,
             quads: 0,
+            posed: (0, 0),
             targets: None,
+            no_room: None,
         }
     }
 
@@ -173,33 +180,67 @@ impl EntityOutline {
     }
 
     /// Uploads this frame's silhouettes (`LevelRenderer.currentFrameRendersEntityOutline`
-    /// when there are any) and sizes the targets like the window.
+    /// when there are any) and sizes the targets like the window. A frame with
+    /// none gives the targets' video memory back until an entity glows again.
+    /// `posed`: where the silhouettes posed on the GPU start in the entity
+    /// buffer (`entity_skin`'s outline jobs), and how many quads they are.
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
         uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         silhouettes: &[Vertex],
+        posed: (u32, u32),
         size: [u32; 2],
     ) {
         self.quads = (silhouettes.len() / 4) as u32;
-        if self.quads == 0 {
+        self.posed = posed;
+        if self.quads == 0 && posed.1 == 0 {
+            self.targets = None;
+            self.no_room = None;
             return;
         }
         let vertices = silhouettes.len() as u64;
         if vertices > self.capacity {
-            self.capacity = vertices.next_power_of_two();
-            self.vertices = Self::vertex_buffer(device, self.capacity);
+            // Without the room for more (#13624) the old buffer stays and this frame outlines
+            // only the silhouettes posed on the GPU.
+            let capacity = vertices.next_power_of_two();
+            match super::frame_targets::made(device, super::frame_targets::Kind::Outline, || {
+                Self::vertex_buffer(device, capacity)
+            }) {
+                Some(buffer) => {
+                    self.capacity = capacity;
+                    self.vertices = buffer;
+                }
+                None => {
+                    self.quads = 0;
+                    if posed.1 == 0 {
+                        return;
+                    }
+                }
+            }
         }
-        uploads.buffer(
-            encoder,
-            &self.vertices,
-            0,
-            bytemuck::cast_slice(silhouettes),
-        );
-        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+        if self.quads > 0 {
+            uploads.buffer(
+                encoder,
+                &self.vertices,
+                0,
+                bytemuck::cast_slice(silhouettes),
+            );
+        }
+        if self.targets.as_ref().is_some_and(|t| t.size == size) || self.no_room == Some(size) {
             return;
         }
+        // Without the room for them the outline is left out (`draw`); the old ones go first.
+        self.targets = None;
+        self.targets =
+            super::frame_targets::made(device, super::frame_targets::Kind::Outline, || {
+                self.targets_at(device, size)
+            });
+        self.no_room = self.targets.is_none().then_some(size);
+    }
+
+    fn targets_at(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
         let texture = |label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -216,6 +257,7 @@ impl EntityOutline {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -243,12 +285,12 @@ impl EntityOutline {
             group(&outline, &self.bilinear),
             group(&swap, &self.nearest),
         ];
-        self.targets = Some(Targets {
+        Targets {
             size,
             outline,
             swap,
             groups,
-        });
+        }
     }
 
     /// `LevelRenderer.executeOutline`, the post chain and `blitEntityOutline` onto `frame`.
@@ -258,9 +300,14 @@ impl EntityOutline {
         frame: &wgpu::TextureView,
         entity_group: &wgpu::BindGroup,
         indices: &wgpu::Buffer,
+        entities: &wgpu::Buffer,
         mut timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
-        let Some(t) = self.targets.as_ref().filter(|_| self.quads > 0) else {
+        let Some(t) = self
+            .targets
+            .as_ref()
+            .filter(|_| self.quads > 0 || self.posed.1 > 0)
+        else {
             return;
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
@@ -275,8 +322,15 @@ impl EntityOutline {
             pass.set_pipeline(&self.silhouette);
             pass.set_bind_group(0, entity_group, &[]);
             pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.draw_indexed(0..self.quads * 6, 0, 0..1);
+            if self.quads > 0 {
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.draw_indexed(0..self.quads * 6, 0, 0..1);
+            }
+            let (first, quads) = self.posed;
+            if quads > 0 {
+                pass.set_vertex_buffer(0, entities.slice(..));
+                pass.draw_indexed(0..quads * 6, first as i32, 0..1);
+            }
         }
         // post_effect/entity_outline.json; its last pass only copies swap back to the
         // outline target, so the blit reads swap.

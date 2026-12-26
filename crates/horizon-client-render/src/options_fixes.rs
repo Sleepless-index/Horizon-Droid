@@ -252,7 +252,7 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
         let background = java_parse_double(opacity).map_or(0.5, |v| (0.9 * v + 0.1) / 2.0);
         raw.insert(
             "textBackgroundOpacity".into(),
-            crate::java_text::double_to_string(background),
+            horizon_core::java_number::double_to_string(background),
         );
     }
     if version < 2556 {
@@ -317,8 +317,18 @@ pub fn update(raw: &mut Raw, version: i32) -> Result<(), FixFailed> {
             .to_owned()
         });
     }
-    if version < 4892 {
+    if version < 5117 {
+        // `OptionsForceDefaultGraphicsApiFix`, which 26.4 registers at 5117.
         raw.insert("preferredGraphicsBackend".into(), "default".into());
+    }
+    if version < 5121 {
+        // `OptionsRenameFieldFix`: "Rename socialInteractions setting".
+        rename(
+            raw,
+            "key_key.socialInteractions",
+            "key_key.otherPlayers",
+            |v| v.to_owned(),
+        );
     }
     Ok(())
 }

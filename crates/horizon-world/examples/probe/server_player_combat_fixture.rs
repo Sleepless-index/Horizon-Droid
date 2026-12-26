@@ -1,5 +1,6 @@
 use crate::support::common::f32_bits;
 use horizon_world::damage_immunity::{DamageRule, ImmunityTag, ImmunityWorld};
+use horizon_world::living_damage::DamageContainer;
 use horizon_world::living_hurt::{HurtState, HurtTag, HurtWorld};
 use horizon_world::{
     attribute_health::HealthAttributes,
@@ -201,9 +202,20 @@ impl HurtWorld for Env<'_> {
         self.event("use-item")?;
         Ok(self.flag("component"))
     }
-    fn apply_blocking(&mut self, _: &mut HurtState<()>, v: f32) -> io::Result<f32> {
+    fn apply_blocking(&mut self, s: &mut HurtState<()>, v: f32) -> io::Result<f32> {
+        Ok(self.apply_blocking_optional(s, v)?.unwrap_or(0.0))
+    }
+    fn apply_blocking_optional(
+        &mut self,
+        _: &mut HurtState<()>,
+        v: f32,
+    ) -> io::Result<Option<f32>> {
         self.event(&format!("blocking {:08x}", f32_bits(v)))?;
-        Ok(single(&self.op["blocked"]))
+        // 26.4: `blocked` is null for "nothing blocked" (`Optional.empty()`),
+        // otherwise the hex bits of the present blocked amount.
+        let present = !matches!(self.op["blocked"], Value::Null)
+            && self.op["blocked_present"].as_bool().unwrap_or(true);
+        Ok(present.then(|| single(&self.op["blocked"])))
     }
     fn helmet_empty(&mut self, _: &mut HurtState<()>) -> io::Result<bool> {
         self.event(&format!("slot {}", self.head))?;
@@ -212,7 +224,12 @@ impl HurtWorld for Env<'_> {
     fn hurt_helmet(&mut self, _: &mut HurtState<()>, v: f32) -> io::Result<()> {
         self.event(&format!("hurt-helmet {:08x}", f32_bits(v)))
     }
-    fn actually_hurt(&mut self, _s: &mut HurtState<()>, _v: f32) -> io::Result<()> {
+    fn actually_hurt(
+        &mut self,
+        _s: &mut HurtState<()>,
+        _: &mut DamageContainer,
+        _v: f32,
+    ) -> io::Result<()> {
         panic!("combat binding supplies actual inner damage")
     }
     fn blocking_component(&mut self, v: bool) -> Option<()> {
@@ -300,6 +317,10 @@ impl PlayerHurtWorld for Env<'_> {
             Difficulty::Hard,
         ][v as usize])
     }
+    fn weapon_knocks_back_on_zero_hit(&mut self, _: &mut HurtState<()>) -> io::Result<bool> {
+        self.event("weapon")?;
+        Ok(false)
+    }
 }
 impl ServerPlayerHurtWorld for Env<'_> {
     type Player = ();
@@ -368,6 +389,9 @@ impl ArmorWorld for Env<'_> {
     }
     fn modify_armor_effectiveness(&mut self, _: (), _: (), v: f32) -> io::Result<f32> {
         Ok(v)
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        io::Error::other("invalid armor clamp range")
     }
 }
 impl<A: FixtureAttributes> ServerDamageEnvironment<A> for Env<'_> {

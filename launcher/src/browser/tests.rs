@@ -23,6 +23,9 @@ fn version(id: &str, games: &[&str], loaders: &[&str]) -> Version {
             primary: true,
         }],
         required: Vec::new(),
+        optional: Vec::new(),
+        dependencies: Vec::new(),
+        pinned: Vec::new(),
         blocked: None,
     }
 }
@@ -48,6 +51,20 @@ fn support_by_kind() {
         "{old:?}"
     );
     assert!(support(Kind::Modpack, &v(&["1.21.1"]), &v(&["neoforge"])).installable());
+    for category in ["core-shaders", "modded"] {
+        assert!(matches!(
+            support(
+                Kind::ResourcePack,
+                &v(&[GAME]),
+                &v(&["minecraft", category])
+            ),
+            Support::Partial(_)
+        ));
+    }
+    assert!(matches!(
+        support(Kind::Shader, &v(&["1.21.1"]), &v(&["iris", "optifine"])),
+        Support::Partial(_)
+    ));
 }
 
 #[test]
@@ -73,6 +90,18 @@ fn picks_the_newest_version_that_runs() {
 }
 
 #[test]
+fn picks_iris_or_optifine_shaders_without_a_game_version_match() {
+    let versions = [
+        version("other-loader", &[GAME], &["canvas"]),
+        version("shader-pack", &["1.21.1"], &["optifine"]),
+    ];
+    assert_eq!(
+        pick(Kind::Shader, &versions, false).unwrap().id,
+        "shader-pack"
+    );
+}
+
+#[test]
 fn data_packs_are_their_own_kind() {
     // Most data packs on Modrinth also ship a mod build; only the data pack files are picked.
     let versions = [
@@ -89,7 +118,7 @@ fn data_packs_are_their_own_kind() {
     assert!(pick(Kind::DataPack, &versions[..1], true).is_none());
 
     let now = support(Kind::DataPack, &v(&[GAME]), &v(&["datapack"]));
-    assert_eq!(now.reason(), Some(DATAPACK_SUPPORT));
+    assert_eq!(now.reason(), Some(datapack_support()));
     let old = support(Kind::DataPack, &v(&["1.21.4"]), &v(&["datapack"]));
     assert!(
         old.reason().unwrap().starts_with("Made for 1.21.4"),
@@ -99,7 +128,7 @@ fn data_packs_are_their_own_kind() {
 
     assert_eq!(
         modrinth::facets(&Query::new("", Kind::DataPack)),
-        r#"[["project_type:datapack"],["versions:26.3"]]"#
+        r#"[["project_type:datapack"],["versions:26.4.1"]]"#
     );
     // A data pack's hit says `mod`: the search for data packs marks it.
     let hit = serde_json::json!({
@@ -109,7 +138,7 @@ fn data_packs_are_their_own_kind() {
     });
     let p = modrinth::parse_hit(&hit).unwrap();
     assert_eq!(p.kind, Kind::Mod);
-    let p = p.into_datapack();
+    let p = p.as_datapack();
     assert_eq!(
         (p.kind, p.page.as_str()),
         (Kind::DataPack, "https://modrinth.com/datapack/terralith")
@@ -123,6 +152,10 @@ fn file_names_must_be_plain() {
         "Faithful 32x.zip",
         "FreshAnimations_v1.11.1_26.1+.zip",
         "Faithful_v10.zip",
+        "Console.zip",
+        "COM10.jar",
+        "nullify.jar",
+        "Ünïcode pack.zip",
     ] {
         assert_eq!(safe_name(good), Some(good));
     }
@@ -135,6 +168,14 @@ fn file_names_must_be_plain() {
         "c:x.zip",
         "x.zip.",
         "x\n.zip",
+        "CON",
+        "nul.jar",
+        "Com1.zip",
+        "LPT9",
+        "AUX .zip",
+        "COM¹.jar",
+        "fake\u{202E}gpj.zip",
+        "a\u{200B}b.zip",
     ] {
         assert_eq!(safe_name(bad), None, "{bad:?}");
     }
@@ -146,7 +187,7 @@ fn modrinth_search_asks_for_what_runs() {
     assert_eq!(q.text, "faithful");
     assert_eq!(
         modrinth::facets(&q),
-        r#"[["project_type:resourcepack"],["versions:26.3"]]"#
+        r#"[["project_type:resourcepack"],["versions:26.4.1"],["categories!=modded"]]"#
     );
     let url = modrinth::search_url(&q);
     assert!(url.starts_with("https://api.modrinth.com/v2/search?facets=%5B%5B%22project_type"));
@@ -154,9 +195,7 @@ fn modrinth_search_asks_for_what_runs() {
         url.contains("&index=relevance&") && url.ends_with("&query=faithful"),
         "{url}"
     );
-    assert!(
-        modrinth::search_url(&Query::new("", Kind::ResourcePack)).contains("&index=downloads&")
-    );
+    assert!(modrinth::search_url(&Query::new("", Kind::ResourcePack)).contains("&index=downloads&"));
     let everything = Query {
         everything: true,
         ..Query::new("", Kind::ResourcePack)
@@ -165,14 +204,67 @@ fn modrinth_search_asks_for_what_runs() {
         modrinth::facets(&everything),
         r#"[["project_type:resourcepack"]]"#
     );
+    let java = java_instance::Target {
+        minecraft: "1.21.1".into(),
+        loader: Some("fabric".into()),
+    };
+    assert_eq!(
+        modrinth::facets(&java.query("", Kind::ResourcePack)),
+        r#"[["project_type:resourcepack"],["versions:1.21.1"]]"#
+    );
+    assert_eq!(
+        modrinth::facets(&Query::new("", Kind::Shader)),
+        r#"[["project_type:shader"],["categories:iris","categories:optifine"]]"#
+    );
     assert_eq!(
         modrinth::facets(&Query::new("", Kind::Modpack)),
         r#"[["project_type:modpack"]]"#
     );
+    // Mods that run are content the server needs: only mods marked server-required (#18616).
     assert_eq!(
         modrinth::facets(&Query::new("", Kind::Mod)),
-        r#"[["project_type:mod"],["versions:26.3"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
+        r#"[["project_type:mod"],["versions:26.4.1"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
     );
+    let mut server = Query::new("", Kind::Mod);
+    server.filters.environment = Some(details::Environment::Server);
+    assert_eq!(
+        modrinth::facets(&server),
+        r#"[["project_type:mod"],["versions:26.4.1"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
+    );
+    let mut client = Query::new("", Kind::Mod);
+    client.filters.environment = Some(details::Environment::Client);
+    assert!(
+        modrinth::facets(&client)
+            .ends_with(r#"["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"],["client_side!=unsupported"]]"#),
+        "{}",
+        modrinth::facets(&client)
+    );
+    // Show everything: no server facet of its own; the Server filter keeps its own.
+    let mut all_server = Query {
+        everything: true,
+        ..Query::new("", Kind::Mod)
+    };
+    assert_eq!(
+        modrinth::facets(&all_server),
+        r#"[["project_type:mod"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
+    );
+    all_server.filters.environment = Some(details::Environment::Server);
+    assert_eq!(
+        modrinth::facets(&all_server),
+        r#"[["project_type:mod"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"],["server_side!=unsupported"]]"#
+    );
+}
+
+#[test]
+fn a_hash_names_one_project() {
+    let named = |text| SourceId::Modrinth.named(text);
+    assert_eq!(named("#pvc-plus"), Some("pvc-plus"));
+    assert_eq!(named("  # oKsOeGEg "), Some("oKsOeGEg"));
+    for text in ["", "#", " #  ", "pvc-plus", "pvc #plus"] {
+        assert_eq!(named(text), None, "{text:?}");
+    }
+    // The registry has no unlisted projects: `#` is text like any other there.
+    assert_eq!(SourceId::Horizon.named("#pvc-plus"), None);
 }
 
 #[test]
@@ -213,7 +305,7 @@ fn modrinth_answers() {
         "project_id": "50dA9Sha", "project_type": "resourcepack", "slug": "fresh-animations",
         "title": "Fresh Animations", "description": "Animated entities.", "author": "FreshLX",
         "downloads": 51404735, "icon_url": "https://cdn.modrinth.com/data/50dA9Sha/icon.webp",
-        "license": "LicenseRef-See-Terms", "versions": ["1.21.11", "26.3"],
+        "license": "LicenseRef-See-Terms", "versions": ["1.21.11", "26.4.1"],
         "categories": ["16x", "minecraft"]
     });
     let p = modrinth::parse_hit(&hit).unwrap();
@@ -224,35 +316,45 @@ fn modrinth_answers() {
     assert_eq!(p.downloads, 51404735);
     // A Java mod is a result, checked before it is offered.
     let jar = json!({"project_id": "AANobbMI", "project_type": "mod", "slug": "sodium",
-        "versions": ["26.3"], "categories": ["fabric", "optimization"]});
+        "versions": ["26.4.1"], "categories": ["fabric", "optimization"]});
     let sodium = modrinth::parse_hit(&jar).unwrap();
     assert_eq!(sodium.kind, Kind::Mod);
     assert_eq!(sodium.page, "https://modrinth.com/mod/sodium");
     assert!(matches!(sodium.support(), Support::Partial(_)));
-    // Data packs, plugins and shader packs are not.
-    for project_type in ["plugin", "shader"] {
-        let hit = json!({"project_id": "x", "project_type": project_type, "slug": "p"});
-        assert!(modrinth::parse_hit(&hit).is_none(), "{project_type}");
-    }
+    let shader = json!({"project_id": "x", "project_type": "shader", "slug": "p",
+        "versions": ["1.21.1"], "categories": ["iris", "optifine"]});
+    let shader = modrinth::parse_hit(&shader).unwrap();
+    assert_eq!(shader.kind, Kind::Shader);
+    assert_eq!(shader.page, "https://modrinth.com/shader/p");
+    assert!(matches!(shader.support(), Support::Partial(_)));
+    let plugin = json!({"project_id": "x", "project_type": "plugin", "slug": "p"});
+    assert!(modrinth::parse_hit(&plugin).is_none());
 
     let project = json!({
         "id": "HVnmMxH1", "project_type": "resourcepack", "slug": "fresh-animations",
         "title": "Fresh Animations", "description": "d",
         "license": {"id": "LicenseRef-Custom", "name": ""},
-        "game_versions": ["26.3"], "loaders": ["minecraft"]
+        "game_versions": ["26.4.1"], "loaders": ["minecraft"]
     });
     let p = modrinth::parse_project(&project).unwrap();
     assert_eq!(p.kind, Kind::ResourcePack);
     assert_eq!(p.license, "LicenseRef-Custom");
     assert_eq!(p.page, "https://modrinth.com/resourcepack/fresh-animations");
     assert!(p.support().installable());
+    let mut project = project;
+    project["additional_categories"] = json!(["core-shaders"]);
+    assert!(matches!(
+        modrinth::parse_project(&project).unwrap().support(),
+        Support::Partial(_)
+    ));
 
     let version = json!({
         "id": "tvGVYMD4", "version_number": "1.11.1", "date_published": "2026-10-20T02:23:13Z",
-        "game_versions": ["26.2", "26.3"], "loaders": ["minecraft"],
+        "game_versions": ["26.2", "26.4.1"], "loaders": ["minecraft"],
         "dependencies": [
             {"project_id": "need", "dependency_type": "required"},
             {"project_id": "maybe", "dependency_type": "optional"},
+            {"version_id": "optional-version", "dependency_type": "optional"},
             {"version_id": "x", "project_id": null, "dependency_type": "required"}
         ],
         "files": [
@@ -264,6 +366,19 @@ fn modrinth_answers() {
     });
     let ver = modrinth::parse_version(&version).unwrap();
     assert_eq!(ver.required, ["need"]);
+    assert!(ver
+        .blocked
+        .as_deref()
+        .unwrap()
+        .contains("required dependency without a project ID"));
+    assert_eq!(
+        ver.optional,
+        [
+            modrinth::OptionalDependency::Project("maybe".into()),
+            modrinth::OptionalDependency::Version("optional-version".into()),
+        ]
+    );
+    assert!(pick(Kind::ResourcePack, std::slice::from_ref(&ver), true).is_none());
     assert_eq!(ver.files[0].sha512.as_deref(), Some("ab12"));
     let file = ver.file().unwrap();
     assert_eq!(file.name, "c.zip");
@@ -291,7 +406,7 @@ fn curseforge_answers() {
     let url = curseforge::search_url(&q);
     assert!(url.contains("gameId=432&classId=12&"), "{url}");
     assert!(
-        url.contains("&gameVersion=26.3") && url.ends_with("&searchFilter=faithful"),
+        url.contains("&gameVersion=26.4") && url.ends_with("&searchFilter=faithful"),
         "{url}"
     );
 
@@ -383,6 +498,43 @@ fn a_download_is_kept_only_when_its_checksum_matches() {
 }
 
 #[test]
+fn a_download_keeps_only_its_own_checked_bytes_while_another_of_its_name_runs() {
+    // A source whose first read runs a whole other download of the same name into the same
+    // folder, as two installs at once do.
+    struct Interleaved<'a> {
+        body: &'a [u8],
+        other: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl std::io::Read for Interleaved<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(other) = self.other.take() {
+                other();
+            }
+            let n = self.body.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.body[..n]);
+            self.body = &self.body[n..];
+            Ok(n)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second): (&[u8], &[u8]) = (b"the first version", b"another version");
+    let reader = Interleaved {
+        body: first,
+        other: Some(Box::new(|| {
+            let path = download::save(&file_for(second, true), second, dir.path(), &|_| {});
+            assert_eq!(std::fs::read(path.unwrap()).unwrap(), second);
+        })),
+    };
+    let path = download::save(&file_for(first, true), reader, dir.path(), &|_| {}).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["pack.zip"]);
+}
+
+#[test]
 fn downloads_refused_before_any_byte() {
     let body = b"x";
     let mut file = file_for(body, true);
@@ -390,15 +542,15 @@ fn downloads_refused_before_any_byte() {
     assert!(download::refuse(&file).unwrap().contains("file servers"));
     // A mod's own repository's release asset, which the registry's index lists with its SHA-256.
     let mut file = file_for(body, true);
-    file.url = "https://github.com/acme/zoom/releases/download/v1.0.0/zoom-1.0.0.hnmod".into();
+    file.url = "https://github.com/acme/zoom/releases/download/v1.0.0/zoom-1.0.0.hmod".into();
     assert_eq!(download::refuse(&file), None);
     for bad in [
-        "http://github.com/acme/zoom/releases/download/v1/z.hnmod",
+        "http://github.com/acme/zoom/releases/download/v1/z.hmod",
         "https://github.com/acme/zoom/archive/main.zip",
-        "https://github.com/acme/zoom/releases/download/v1/../z.hnmod",
-        "https://github.com/acme/zoom/releases/download/v1/z.hnmod?x=1",
-        "https://github.com.evil.example/a/b/releases/download/v1/z.hnmod",
-        "https://github.com/acme/zoom/releases/download/v1/a/z.hnmod",
+        "https://github.com/acme/zoom/releases/download/v1/../z.hmod",
+        "https://github.com/acme/zoom/releases/download/v1/z.hmod?x=1",
+        "https://github.com.evil.example/a/b/releases/download/v1/z.hmod",
+        "https://github.com/acme/zoom/releases/download/v1/a/z.hmod",
     ] {
         let mut file = file_for(body, true);
         file.url = bad.into();
@@ -426,11 +578,9 @@ fn live_modrinth_search_pick_and_download() {
     for kind in Kind::ALL {
         let found = source.search(&Query::new("", kind)).unwrap();
         assert!(!found.is_empty(), "{kind:?}");
-        assert!(
-            found
-                .iter()
-                .all(|p| p.kind == kind && p.support().installable())
-        );
+        assert!(found
+            .iter()
+            .all(|p| p.kind == kind && p.support().installable()));
     }
     let packs = source
         .search(&Query::new("fresh animations", Kind::ResourcePack))
@@ -452,4 +602,27 @@ fn curseforge_is_coming_soon_and_never_searched() {
     let ids: Vec<SourceId> = sources().iter().map(|s| s.id()).collect();
     assert_eq!(ids, [SourceId::Modrinth, SourceId::Horizon]);
     assert!(source(SourceId::CurseForge).is_none());
+}
+
+#[test]
+fn a_curseforge_page_that_is_not_https_is_dropped() {
+    let page = |url: &str| {
+        curseforge::parse_mod(&json!({
+            "id": 1, "classId": 6, "links": {"websiteUrl": url}
+        }))
+        .unwrap()
+        .page
+    };
+    assert_eq!(
+        page("https://www.curseforge.com/x"),
+        "https://www.curseforge.com/x"
+    );
+    for bad in [
+        "file:///etc/hosts",
+        "smb://host/share",
+        "http://x.y",
+        "custom://run",
+    ] {
+        assert_eq!(page(bad), "", "{bad}");
+    }
 }

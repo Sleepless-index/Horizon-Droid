@@ -7,16 +7,39 @@ use crate::{
     fluid::{FluidKind, FluidState},
     registry::BlockStateId,
 };
-use horizon_core::geometry::{Direction, ShapeOp, VoxelShape};
+use horizon_core::geometry::{Axis, Direction, ShapeOp, VoxelShape};
+use horizon_core::interned_table::{Interned, InternedTable};
 use std::{
     collections::{BTreeMap, HashMap},
     io,
+    sync::Arc,
 };
+
+/// A shape's grid as bits: what two faces share when every join with them answers alike.
+fn grid(shape: &VoxelShape) -> Vec<u64> {
+    let (min, max) = shape.discrete_bounds();
+    let mut key: Vec<u64> = min.into_iter().chain(max).map(|v| v as u64).collect();
+    for axis in Axis::ALL {
+        let coords = shape.coordinates(axis);
+        key.push(coords.len() as u64);
+        key.extend(coords.iter().map(|v| v.to_bits()));
+    }
+    key.extend(shape.cube_coordinate_axes().map(u64::from));
+    // Every cell, not the boxes: repeated coordinates give different cells the same boxes.
+    let [sx, sy, sz] = shape.sizes().map(|size| size as i32);
+    for x in 0..sx {
+        for y in 0..sy {
+            key.extend((0..sz).map(|z| u64::from(shape.is_full(x, y, z))));
+        }
+    }
+    key
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipRendering {
     Never,
     SameBlock,
+    Ice,
     Bars,
     Leaves,
     Liquid,
@@ -27,23 +50,61 @@ pub struct RenderDefinition {
     pub skip: SkipRendering,
     pub can_occlude: bool,
     pub bars_tag: bool,
+    pub face_occluding_ice_tag: bool,
 }
 #[derive(Clone, Copy)]
 struct State {
     block: BlockStateId,
     faces: [u32; 6],
-    occluding: [u32; 6],
     definition: RenderDefinition,
     connections: u8,
     connection_properties: u8,
     fluid: FluidKind,
 }
+impl Interned for State {
+    type Key = (u32, [u32; 6], [u8; 6], FluidKind);
+    fn key(&self) -> Self::Key {
+        // Every field is named, so a field added to the state is a compile
+        // error here until it is part of the key.
+        let Self {
+            block,
+            faces,
+            definition:
+                RenderDefinition {
+                    skip,
+                    can_occlude,
+                    bars_tag,
+                    face_occluding_ice_tag,
+                },
+            connections,
+            connection_properties,
+            fluid,
+        } = self;
+        (
+            block.0,
+            *faces,
+            [
+                *skip as u8,
+                u8::from(*can_occlude),
+                u8::from(*bars_tag),
+                u8::from(*face_occluding_ice_tag),
+                *connections,
+                *connection_properties,
+            ],
+            *fluid,
+        )
+    }
+}
 /// Prepared face geometry and a bounded cache shared across state pairs. Geometry
 /// is deduplicated by the imported immutable shape, not copied for every state.
+/// A clone (each meshing worker keeps one, with its own cache) shares the states
+/// and faces, which never change once made.
 #[derive(Clone)]
 pub struct FaceVisibility {
-    states: Vec<State>,
-    faces: Vec<VoxelShape>,
+    /// Per state, equal rows kept once: a block's states mostly differ in
+    /// nothing the culling reads.
+    states: Arc<InternedTable<State>>,
+    faces: Arc<[VoxelShape]>,
     cache: HashMap<(u32, u32), bool>,
 }
 impl FaceVisibility {
@@ -51,8 +112,8 @@ impl FaceVisibility {
     /// answers "unknown render state".
     pub fn empty() -> Self {
         Self {
-            states: Vec::new(),
-            faces: vec![VoxelShape::empty(), VoxelShape::block()],
+            states: Arc::new(InternedTable::default()),
+            faces: Arc::new([VoxelShape::empty(), VoxelShape::block()]),
             cache: HashMap::new(),
         }
     }
@@ -70,6 +131,8 @@ impl FaceVisibility {
         // by BlockState.initCache; other empty-like shapes retain their identity.
         let mut faces = vec![VoxelShape::empty(), VoxelShape::block()];
         let mut shape_faces = HashMap::new();
+        // Thousands of states' shapes cut to a few hundred distinct faces: each is kept once.
+        let mut face_ids_by_grid = HashMap::new();
         for id in 0..registry.len() {
             let id = BlockStateId(id as u32);
             let state = registry
@@ -81,7 +144,7 @@ impl FaceVisibility {
             let shape = occlusion
                 .cached_shape(id)?
                 .ok_or_else(|| invalid("missing occlusion geometry"))?;
-            let occluding = if shape.is_empty() {
+            let face_ids = if !definition.can_occlude || shape.is_empty() {
                 [0; 6]
             } else if let Some(ids) = shape_faces.get(&std::ptr::from_ref(shape)) {
                 *ids
@@ -93,16 +156,17 @@ impl FaceVisibility {
                 {
                     for direction in Direction::ALL {
                         let face = shape
-                            .face_shape(direction)
+                            .face_shape_transient(direction)
                             .map_err(|e| invalid(e.to_string()))?;
                         ids[direction as usize] = if face.same_identity(&faces[0]) {
                             0
                         } else if face.same_identity(&faces[1]) {
                             1
                         } else {
-                            let id = faces.len() as u32;
-                            faces.push(face);
-                            id
+                            *face_ids_by_grid.entry(grid(&face)).or_insert_with(|| {
+                                faces.push(face);
+                                faces.len() as u32 - 1
+                            })
                         };
                     }
                 }
@@ -133,12 +197,7 @@ impl FaceVisibility {
                 block: registry
                     .default_state(&state.name)
                     .ok_or_else(|| invalid("missing render block identity"))?,
-                faces: if definition.can_occlude {
-                    occluding
-                } else {
-                    [0; 6]
-                },
-                occluding,
+                faces: face_ids,
                 definition,
                 connections,
                 connection_properties,
@@ -146,29 +205,11 @@ impl FaceVisibility {
             });
         }
         Ok(Self {
-            states,
-            faces,
+            states: Arc::new(states.into_iter().collect()),
+            faces: faces.into(),
             cache: HashMap::new(),
         })
     }
-    /// Switches `state` between occluding its neighbours and not, as `BlockState.canOcclude` and
-    /// `initCache` do: the faces come back from its shape, or are all empty.
-    pub fn set_can_occlude(&mut self, state: BlockStateId, can_occlude: bool) -> bool {
-        let Some(entry) = self.states.get_mut(state.0 as usize) else {
-            return false;
-        };
-        entry.definition.can_occlude = can_occlude;
-        entry.faces = if can_occlude { entry.occluding } else { [0; 6] };
-        true
-    }
-
-    /// `isSolidRender`: the state occludes and its shape is the full block on every side.
-    pub fn is_solid_render(&self, state: BlockStateId) -> bool {
-        self.states
-            .get(state.0 as usize)
-            .is_some_and(|s| s.definition.can_occlude && s.occluding == [1; 6])
-    }
-
     fn state(&self, id: BlockStateId) -> io::Result<State> {
         self.states
             .get(id.0 as usize)
@@ -182,6 +223,7 @@ impl FaceVisibility {
         match a.definition.skip {
             SkipRendering::Never => false,
             SkipRendering::SameBlock => a.block == b.block,
+            SkipRendering::Ice => b.definition.face_occluding_ice_tag || a.block == b.block,
             SkipRendering::Leaves => !cutout_leaves && b.definition.skip == SkipRendering::Leaves,
             SkipRendering::Liquid => a.fluid.same_family(b.fluid),
             SkipRendering::MangroveRoots => a.block == b.block && vertical,
@@ -256,6 +298,21 @@ impl FaceVisibility {
 mod tests {
     use super::*;
 
+    /// Repeated coordinates give different cells the same boxes; faces that
+    /// differ so must not share an ID.
+    #[test]
+    fn grids_with_the_same_boxes_and_other_cells_differ() {
+        let face = |cells: [bool; 4]| {
+            let x = vec![0.0, 0.5, 0.5, 0.5, 1.0];
+            VoxelShape::from_grid([x, vec![0.0, 1.0], vec![0.0, 0.5]], &cells).unwrap()
+        };
+        let (a, b) = (
+            face([true, true, false, true]),
+            face([true, false, true, true]),
+        );
+        assert_ne!(grid(&a), grid(&b));
+    }
+
     /// A server's empty visibility knows no state: lookups fail instead of
     /// panicking.
     #[test]
@@ -274,63 +331,5 @@ mod tests {
                 .should_render_face(stone, stone, Direction::Up, true)
                 .is_err()
         );
-    }
-
-    fn visibility_of(shapes: &[[u32; 6]], can_occlude: bool) -> FaceVisibility {
-        FaceVisibility {
-            states: shapes
-                .iter()
-                .enumerate()
-                .map(|(i, occluding)| State {
-                    block: BlockStateId(i as u32),
-                    faces: if can_occlude { *occluding } else { [0; 6] },
-                    occluding: *occluding,
-                    definition: RenderDefinition {
-                        skip: SkipRendering::Never,
-                        can_occlude,
-                        bars_tag: false,
-                    },
-                    connections: 0,
-                    connection_properties: 0,
-                    fluid: FluidKind::Empty,
-                })
-                .collect(),
-            faces: vec![VoxelShape::empty(), VoxelShape::block()],
-            cache: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn a_can_occlude_override_hides_or_restores_the_neighbours_faces() {
-        let (stone, glass) = (BlockStateId(0), BlockStateId(1));
-        let mut visibility = visibility_of(&[[1; 6], [1; 6]], true);
-        assert!(visibility.is_solid_render(stone));
-        assert!(
-            !visibility
-                .should_render_face(stone, glass, Direction::Up, true)
-                .unwrap()
-        );
-        assert!(visibility.set_can_occlude(glass, false));
-        assert!(!visibility.is_solid_render(glass));
-        assert!(
-            visibility
-                .should_render_face(stone, glass, Direction::Up, true)
-                .unwrap()
-        );
-        assert!(visibility.set_can_occlude(glass, true));
-        assert!(visibility.is_solid_render(glass));
-        assert!(
-            !visibility
-                .should_render_face(stone, glass, Direction::Up, true)
-                .unwrap()
-        );
-        assert!(!visibility.set_can_occlude(BlockStateId(9), true));
-    }
-
-    #[test]
-    fn a_partial_shape_that_occludes_is_not_solid_render() {
-        let mut visibility = visibility_of(&[[0, 2, 2, 2, 2, 2]], false);
-        visibility.set_can_occlude(BlockStateId(0), true);
-        assert!(!visibility.is_solid_render(BlockStateId(0)));
     }
 }

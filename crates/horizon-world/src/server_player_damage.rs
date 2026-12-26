@@ -8,7 +8,7 @@ use crate::{
     compression::invalid,
     damage_reduction::{self, Bypass, DamageReductionWorld},
     food::FoodData,
-    living_damage::{self, DamageStat, DamageWorld},
+    living_damage::{self, DamageContainer, DamageStat, DamageWorld, MagicAbsorb},
     player_health::{PlayerAttributeHealth, PlayerFloatIds, PlayerHealthError},
     synced_floats::{DataError, Observer, SyncedFloats},
 };
@@ -19,6 +19,8 @@ pub enum ServerDamageError<E, A = LookupError> {
     Attribute(A),
     Data(DataError<E>),
     Environment(E),
+    InvalidArmorClamp,
+    InvalidHealthClamp,
 }
 impl<E: fmt::Display, A: fmt::Debug> fmt::Display for ServerDamageError<E, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -26,6 +28,8 @@ impl<E: fmt::Display, A: fmt::Debug> fmt::Display for ServerDamageError<E, A> {
             Self::Attribute(e) => write!(f, "damage attribute lookup: {e:?}"),
             Self::Data(e) => e.fmt(f),
             Self::Environment(e) => e.fmt(f),
+            Self::InvalidArmorClamp => write!(f, "invalid armor clamp range"),
+            Self::InvalidHealthClamp => write!(f, "invalid health clamp range"),
         }
     }
 }
@@ -34,6 +38,7 @@ fn health_error<E, A>(e: PlayerHealthError<E, A>) -> ServerDamageError<E, A> {
     match e {
         PlayerHealthError::Attribute(e) => ServerDamageError::Attribute(e),
         PlayerHealthError::Data(e) => ServerDamageError::Data(e),
+        PlayerHealthError::InvalidHealthClamp => ServerDamageError::InvalidHealthClamp,
     }
 }
 pub trait ServerDamageEnvironment<A: HealthAttributes = EntityAttributes>:
@@ -63,6 +68,20 @@ pub trait ServerDamageEnvironment<A: HealthAttributes = EntityAttributes>:
     fn level_is_client(&mut self) -> Result<bool, EnvError<Self>>;
     fn record_damage(&mut self, amount: f32) -> Result<(), EnvError<Self>>;
     fn damage_event(&mut self) -> Result<(), EnvError<Self>>;
+    /// `DamageWorld::damage_pre`. The default does nothing.
+    fn damage_pre(&mut self, _container: &mut DamageContainer) -> Result<(), EnvError<Self>> {
+        Ok(())
+    }
+    /// `DamageWorld::damage_pre` with live read-only player attributes, health and absorption.
+    fn damage_pre_with_body(
+        &mut self,
+        _attributes: &A,
+        _health: f32,
+        _absorption: f32,
+        container: &mut DamageContainer,
+    ) -> Result<(), EnvError<Self>> {
+        self.damage_pre(container)
+    }
 }
 pub struct ServerPlayerDamage<'a, E, A: HealthAttributes = EntityAttributes> {
     attributes: &'a mut A,
@@ -108,14 +127,43 @@ impl<'a, A: HealthAttributes, E: ServerDamageEnvironment<A>> ServerPlayerDamage<
         )
         .expect("validated immutable player float schema")
     }
-    pub fn apply(&mut self, damage: f32) -> Result<(), ServerDamageError<EnvError<E>, A::Error>> {
-        living_damage::actually_hurt(self, damage, true)
+    pub fn apply(
+        &mut self,
+        container: &mut DamageContainer,
+        damage: f32,
+    ) -> Result<(), ServerDamageError<EnvError<E>, A::Error>> {
+        living_damage::actually_hurt(self, container, damage, true)
     }
     pub(crate) fn apply_after_immunity_check(
         &mut self,
+        container: &mut DamageContainer,
         damage: f32,
     ) -> Result<(), ServerDamageError<EnvError<E>, A::Error>> {
-        living_damage::actually_hurt_after_immunity_check(self, damage, true)
+        living_damage::actually_hurt_after_immunity_check(self, container, damage, true)
+    }
+    pub(crate) fn apply_after_equipment(
+        &mut self,
+        container: &mut DamageContainer,
+        damage: f32,
+        bypass_armor: bool,
+    ) -> Result<(), ServerDamageError<EnvError<E>, A::Error>> {
+        use crate::damage_reduction::DamageReductionWorld;
+        let before = damage;
+        let damage = if bypass_armor {
+            damage
+        } else {
+            let armor = self.armor_value()? as f32;
+            let toughness = self.toughness_attribute()? as f32;
+            crate::combat_rules::after_armor(self, damage, armor, toughness)?
+        };
+        let damage = container.reduce(
+            crate::living_damage::Reduction::Armor,
+            before,
+            before - damage,
+            damage,
+            !bypass_armor,
+        );
+        living_damage::actually_hurt_after_armor(self, container, damage, true)
     }
 }
 impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> ArmorWorld
@@ -143,6 +191,9 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> ArmorWorld
         self.environment
             .modify_armor_effectiveness(l, w, v)
             .map_err(ServerDamageError::Environment)
+    }
+    fn invalid_armor_clamp(&mut self) -> Self::Error {
+        ServerDamageError::InvalidArmorClamp
     }
 }
 impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageReductionWorld
@@ -217,7 +268,10 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageWorld
     fn after_armor(&mut self, v: f32) -> Result<f32, Self::Error> {
         damage_reduction::after_armor(self, v)
     }
-    fn after_magic(&mut self, v: f32) -> Result<f32, Self::Error> {
+    fn bypasses_armor(&mut self) -> Result<bool, Self::Error> {
+        self.bypasses(Bypass::Armor)
+    }
+    fn after_magic(&mut self, v: f32) -> Result<MagicAbsorb, Self::Error> {
         damage_reduction::after_magic(self, v)
     }
     fn absorption(&mut self) -> Result<f32, Self::Error> {
@@ -280,6 +334,19 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageWorld
     fn damage_event(&mut self) -> Result<(), Self::Error> {
         self.environment
             .damage_event()
+            .map_err(ServerDamageError::Environment)
+    }
+    fn damage_pre(&mut self, container: &mut DamageContainer) -> Result<(), Self::Error> {
+        let health = self
+            .data
+            .get(self.ids.health)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        let absorption = self
+            .data
+            .get(self.ids.absorption)
+            .map_err(|id| ServerDamageError::Data(DataError::UnknownId(id)))?;
+        self.environment
+            .damage_pre_with_body(self.attributes, health, absorption, container)
             .map_err(ServerDamageError::Environment)
     }
 }

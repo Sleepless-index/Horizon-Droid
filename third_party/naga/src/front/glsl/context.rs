@@ -8,12 +8,12 @@ use super::{
     },
     error::{Error, ErrorKind},
     types::{scalar_components, type_power},
-    Frontend, Result,
+    Frontend, Nesting, Result,
 };
 use crate::{
     front::Typifier, proc::Emitter, proc::Layouter, AddressSpace, Arena, BinaryOperator, Block,
     Expression, FastHashMap, FunctionArgument, Handle, Literal, LocalVariable, RelationalFunction,
-    Scalar, Span, Statement, Type, TypeInner, VectorSize,
+    Scalar, ScalarKind, Span, Statement, Type, TypeInner, VectorSize,
 };
 
 /// The position at which an expression is, used while lowering
@@ -77,6 +77,7 @@ pub(crate) struct Context<'a> {
     layouter: Layouter,
     emitter: Emitter,
     stmt_ctx: Option<StmtContext>,
+    nesting: Nesting,
     pub body: Block,
     pub module: &'a mut crate::Module,
     pub is_const: bool,
@@ -109,6 +110,7 @@ impl<'a> Context<'a> {
             layouter: Layouter::default(),
             emitter: Emitter::default(),
             stmt_ctx: Some(StmtContext::new()),
+            nesting: frontend.nesting,
             body: Block::new(),
             module,
             is_const: false,
@@ -118,6 +120,15 @@ impl<'a> Context<'a> {
 
         this.emit_start();
 
+        let globals = u32::try_from(frontend.global_variables.len()).unwrap_or(u32::MAX);
+        let taken = frontend.function_globals.get().saturating_add(globals);
+        frontend.function_globals.set(taken);
+        if taken > super::FUNCTION_GLOBALS_LIMIT {
+            return Err(Error {
+                kind: ErrorKind::FunctionGlobalsLimitExceeded,
+                meta: Span::default(),
+            });
+        }
         for &(ref name, lookup) in frontend.global_variables.iter() {
             this.add_global(name, lookup)?
         }
@@ -268,6 +279,23 @@ impl<'a> Context<'a> {
     }
 
     pub fn add_expression(&mut self, expr: Expression, meta: Span) -> Result<Handle<Expression>> {
+        if let Expression::Load { pointer } = expr {
+            if let Some((ty, count)) = self.atomic_candidate(pointer, meta)? {
+                let mut components = Vec::with_capacity(count as usize);
+                for index in 0..count {
+                    let member = self.add_expression(
+                        Expression::AccessIndex {
+                            base: pointer,
+                            index,
+                        },
+                        meta,
+                    )?;
+                    components
+                        .push(self.add_expression(Expression::Load { pointer: member }, meta)?);
+                }
+                return self.add_expression(Expression::Compose { ty, components }, meta);
+            }
+        }
         let mut eval = if self.is_const {
             crate::proc::ConstantEvaluator::for_glsl_module(
                 self.module,
@@ -413,6 +441,24 @@ impl<'a> Context<'a> {
         self.stmt_ctx.take().unwrap()
     }
 
+    /// Takes the idle [`StmtContext`] out of the context, if there is one.
+    ///
+    /// A nested constant expression is parsed while an outer expression's
+    /// `StmtContext` is active (held by the caller, not in this slot), so
+    /// the constant parser needs this to tell an idle slot apart from an
+    /// active outer context and restore the slot exactly afterwards.
+    pub(crate) const fn take_stmt_ctx(&mut self) -> Option<StmtContext> {
+        self.stmt_ctx.take()
+    }
+
+    /// Returns a [`StmtContext`] taken with [`take_stmt_ctx`](Self::take_stmt_ctx)
+    /// to the idle slot after a failed parse that never reached lowering.
+    pub(crate) fn restore_stmt_ctx(&mut self, mut stmt: StmtContext) {
+        debug_assert!(self.stmt_ctx.is_none());
+        stmt.hir_exprs.clear();
+        self.stmt_ctx = Some(stmt);
+    }
+
     /// Lowers a [`HirExpr`] which might produce a [`Expression`].
     ///
     /// consumes a [`StmtContext`] returning it to the context so that it can be
@@ -424,7 +470,9 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Option<Handle<Expression>>, Span)> {
+        let previous = core::mem::replace(&mut self.nesting, frontend.nesting);
         let res = self.lower_inner(&stmt, frontend, expr, pos);
+        self.nesting = previous;
 
         stmt.hir_exprs.clear();
         self.stmt_ctx = Some(stmt);
@@ -439,17 +487,12 @@ impl<'a> Context<'a> {
     /// used again later.
     pub fn lower_expect(
         &mut self,
-        mut stmt: StmtContext,
+        stmt: StmtContext,
         frontend: &mut Frontend,
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Handle<Expression>, Span)> {
-        let res = self.lower_expect_inner(&stmt, frontend, expr, pos);
-
-        stmt.hir_exprs.clear();
-        self.stmt_ctx = Some(stmt);
-
-        res
+        Self::expect_value(self.lower(stmt, frontend, expr, pos)?)
     }
 
     /// internal implementation of [`lower_expect`](Self::lower_expect)
@@ -464,8 +507,12 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Handle<Expression>, Span)> {
-        let (maybe_expr, meta) = self.lower_inner(stmt, frontend, expr, pos)?;
+        Self::expect_value(self.lower_inner(stmt, frontend, expr, pos)?)
+    }
 
+    fn expect_value(
+        (maybe_expr, meta): (Option<Handle<Expression>>, Span),
+    ) -> Result<(Handle<Expression>, Span)> {
         let expr = match maybe_expr {
             Some(e) => e,
             None => {
@@ -530,6 +577,19 @@ impl<'a> Context<'a> {
                     meta,
                 );
             }
+        } else if let Some((_, count)) = self.atomic_candidate(pointer, meta)? {
+            for index in 0..count {
+                let dst = self.add_expression(
+                    Expression::AccessIndex {
+                        base: pointer,
+                        index,
+                    },
+                    meta,
+                )?;
+                let src =
+                    self.add_expression(Expression::AccessIndex { base: value, index }, meta)?;
+                self.lower_store(dst, src, meta)?;
+            }
         } else {
             self.emit_restart();
 
@@ -539,8 +599,85 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Internal implementation of [`lower`](Self::lower)
-    #[allow(clippy::large_stack_frames)] // TODO(https://github.com/gfx-rs/wgpu/issues/9456)
+    /// The type and member count of the struct or array `pointer` points to, when it is in a
+    /// buffer or `shared` and holds integers. An `atomic*()` call may turn those atomic once the
+    /// whole shader is parsed (`front::atomic_upgrade`), and a copy of the whole value must keep
+    /// its declared type, so it is loaded and stored member by member.
+    fn atomic_candidate(
+        &mut self,
+        pointer: Handle<Expression>,
+        meta: Span,
+    ) -> Result<Option<(Handle<Type>, u32)>> {
+        if self.is_const {
+            return Ok(None);
+        }
+        let TypeInner::Pointer { base, space } = *self.resolve_type(pointer, meta)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            space,
+            AddressSpace::Storage { .. } | AddressSpace::WorkGroup
+        ) {
+            return Ok(None);
+        }
+        // shortcut: aggregates of more than 64 scalars stay whole copies (atomic members in them
+        // fail validation); split them too if a pack needs it.
+        // Count integer/scalar leaves and bound the depth before copying:
+        // aggregate loads and stores visit the children of an accepted type.
+        fn leaves(
+            types: &crate::UniqueArena<Type>,
+            ty: Handle<Type>,
+            nesting: Nesting,
+            meta: Span,
+        ) -> Result<Option<(bool, u64)>> {
+            let info = match types[ty].inner {
+                TypeInner::Scalar(s) => (matches!(s.kind, ScalarKind::Sint | ScalarKind::Uint), 1),
+                TypeInner::Vector { size, .. } => (false, size as u64),
+                TypeInner::Matrix { columns, rows, .. } => (false, columns as u64 * rows as u64),
+                TypeInner::Struct { ref members, .. } => {
+                    let nesting = nesting.descend(meta)?;
+                    let (mut any, mut sum) = (false, 0u64);
+                    for member in members {
+                        let Some((integer, count)) = leaves(types, member.ty, nesting, meta)?
+                        else {
+                            return Ok(None);
+                        };
+                        any |= integer;
+                        sum = sum.saturating_add(count);
+                    }
+                    (any, sum)
+                }
+                TypeInner::Array {
+                    base,
+                    size: crate::ArraySize::Constant(n),
+                    ..
+                } => {
+                    let nesting = nesting.descend(meta)?;
+                    let Some((integer, count)) = leaves(types, base, nesting, meta)? else {
+                        return Ok(None);
+                    };
+                    (integer, count.saturating_mul(n.get() as u64))
+                }
+                _ => return Ok(None),
+            };
+            Ok(Some(info))
+        }
+        let types = &self.module.types;
+        let count = match types[base].inner {
+            TypeInner::Struct { ref members, .. } => members.len() as u32,
+            TypeInner::Array {
+                size: crate::ArraySize::Constant(n),
+                ..
+            } => n.get(),
+            _ => return Ok(None),
+        };
+        let scalar_info = leaves(types, base, self.nesting, meta)?;
+        Ok(matches!(scalar_info, Some((true, n)) if n <= 64).then_some((base, count)))
+    }
+
+    /// HIR built by parser loops (e.g. binary and postfix chains) may be
+    /// deeper than the parser's call stack. Bound its recursive lowering too,
+    /// using the budget that remains at the point of lowering.
     fn lower_inner(
         &mut self,
         stmt: &StmtContext,
@@ -548,7 +685,24 @@ impl<'a> Context<'a> {
         expr: Handle<HirExpr>,
         pos: ExprPos,
     ) -> Result<(Option<Handle<Expression>>, Span)> {
-        let HirExpr { ref kind, meta } = stmt.hir_exprs[expr];
+        let hir = &stmt.hir_exprs[expr];
+        let previous = self.nesting;
+        self.nesting = previous.descend(hir.meta)?;
+        let result = self.lower_inner_impl(stmt, frontend, expr, hir, pos);
+        self.nesting = previous;
+        result
+    }
+
+    #[allow(clippy::large_stack_frames)] // TODO(https://github.com/gfx-rs/wgpu/issues/9456)
+    fn lower_inner_impl(
+        &mut self,
+        stmt: &StmtContext,
+        frontend: &mut Frontend,
+        expr: Handle<HirExpr>,
+        hir: &HirExpr,
+        pos: ExprPos,
+    ) -> Result<(Option<Handle<Expression>>, Span)> {
+        let HirExpr { ref kind, meta } = *hir;
 
         log::debug!("Lowering {expr:?} (kind {kind:?}, pos {pos:?})");
 
@@ -559,11 +713,15 @@ impl<'a> Context<'a> {
                     // Don't try to generate `AccessIndex` if in a LHS position, since it
                     // wouldn't produce a pointer.
                     ExprPos::Lhs => None,
-                    _ => self
-                        .module
-                        .to_ctx()
-                        .get_const_val_from(index, &self.expressions)
-                        .ok(),
+                    // A global initializer's index is in the global arena, not the function's.
+                    _ => {
+                        let arena = if self.is_const {
+                            &self.module.global_expressions
+                        } else {
+                            &self.expressions
+                        };
+                        self.module.to_ctx().get_const_val_from(index, arena).ok()
+                    }
                 };
 
                 let base = self
@@ -594,7 +752,17 @@ impl<'a> Context<'a> {
                 pointer
             }
             HirExprKind::Select { base, ref field } => {
-                let base = self.lower_expect_inner(stmt, frontend, base, pos)?.0;
+                // A member read loads the member through a pointer, as an array element does,
+                // instead of taking it out of a loaded copy of the whole value: a member an
+                // atomic function uses becomes atomic (`atomic_upgrade`), and only a load of it
+                // gives its value. A constant expression keeps its value form: it has no memory.
+                let base_pos = match pos {
+                    ExprPos::Rhs if !self.is_const => ExprPos::AccessBase {
+                        constant_index: true,
+                    },
+                    other => other,
+                };
+                let base = self.lower_expect_inner(stmt, frontend, base, base_pos)?.0;
 
                 frontend.field_selection(self, pos, base, field, meta)?
             }
@@ -1036,6 +1204,25 @@ impl<'a> Context<'a> {
 
                     var.expr
                 }
+                // In a constant expression (a global initializer) the access is folded in the
+                // global arena: its base is the constant itself, not the function's handle.
+                ExprPos::AccessBase { .. } if self.is_const && var.constant.is_some() => {
+                    let (constant, _) = var.constant.unwrap();
+                    self.add_expression(Expression::Constant(constant), meta)?
+                }
+                // In a constant expression, a variable that is not a named
+                // constant (a local, a `const` parameter, a global) has no
+                // global-arena expression: `var.expr` lives in this
+                // context's arena, and leaking it into the global arena
+                // panics or silently reads another constant's value.
+                ExprPos::AccessBase { .. } if self.is_const => {
+                    return Err(Error {
+                        kind: ErrorKind::SemanticError(
+                            "Variable is not a constant expression".into(),
+                        ),
+                        meta,
+                    });
+                }
                 ExprPos::AccessBase { constant_index } => {
                     // If the index isn't constant all accesses backed by a constant base need
                     // to be done through a proxy local variable, since constants have a non
@@ -1057,6 +1244,14 @@ impl<'a> Context<'a> {
                         } else {
                             var.expr
                         }
+                    } else if let Some((constant, _)) = var.constant {
+                        // Build the named constant in this context's arena
+                        // rather than reusing `var.expr`: that handle belongs
+                        // to the arena that built the variable reference,
+                        // which need not be the arena being lowered into
+                        // here (a constant expression toggles `is_const`
+                        // off to measure an array, for instance).
+                        self.add_expression(Expression::Constant(constant), meta)?
                     } else {
                         var.expr
                     }
@@ -1067,18 +1262,25 @@ impl<'a> Context<'a> {
                 ExprPos::Rhs => {
                     if let Some((constant, _)) = self.is_const.then_some(var.constant).flatten() {
                         self.add_expression(Expression::Constant(constant), meta)?
-                    } else {
-                        // Check if this is an Override expression in const context
-                        if self.is_const {
-                            if let Expression::Override(o) = self.expressions[var.expr] {
-                                // Need to add the Override expression to the global arena
-                                self.add_expression(Expression::Override(o), meta)?
-                            } else {
-                                var.expr
-                            }
+                    } else if self.is_const {
+                        // Only an override has a global-arena presence in a
+                        // constant expression. Any other non-constant
+                        // variable (a local, a `const` parameter, a global)
+                        // lives in this context's arena: returning its
+                        // handle would leak it into the global arena.
+                        if let Expression::Override(o) = self.expressions[var.expr] {
+                            // Need to add the Override expression to the global arena
+                            self.add_expression(Expression::Override(o), meta)?
                         } else {
-                            var.expr
+                            return Err(Error {
+                                kind: ErrorKind::SemanticError(
+                                    "Variable is not a constant expression".into(),
+                                ),
+                                meta,
+                            });
                         }
+                    } else {
+                        var.expr
                     }
                 }
             },
@@ -1332,6 +1534,44 @@ impl<'a> Context<'a> {
                                 meta,
                             });
                         }
+                        if self.is_const {
+                            // `.length()` of an explicitly sized array is a constant expression
+                            // whether or not the array is (GLSL 4.60, 4.3.3, as #8463 quotes
+                            // it): the array is lowered outside the constant context, for its
+                            // type only. A named constant array needs no lowering at all:
+                            // its type is the constant's declared type, so no expression
+                            // handle from another arena is ever consulted.
+                            let named_size = match stmt.hir_exprs[object].kind {
+                                HirExprKind::Variable(ref var) => {
+                                    var.constant.and_then(|(_, ty)| {
+                                        match self.module.types[ty].inner {
+                                            TypeInner::Array {
+                                                size: crate::ArraySize::Constant(size),
+                                                ..
+                                            } => Some(size),
+                                            _ => None,
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            let size = if let Some(size) = named_size {
+                                Some(size)
+                            } else {
+                                self.is_const = false;
+                                let size = self.constant_array_size(stmt, frontend, object, meta);
+                                self.is_const = true;
+                                size?
+                            };
+                            if let Some(size) = size {
+                                let mut array_length = self.add_expression(
+                                    Expression::Literal(Literal::U32(size.get())),
+                                    meta,
+                                )?;
+                                self.forced_conversion(&mut array_length, meta, Scalar::I32)?;
+                                return Ok((Some(array_length), meta));
+                            }
+                        }
                         let lowered_array = self.lower_expect_inner(stmt, frontend, object, pos)?.0;
                         let array_type = self.resolve_type(lowered_array, meta)?;
 
@@ -1382,8 +1622,7 @@ impl<'a> Context<'a> {
             _ => {
                 return Err(Error {
                     kind: ErrorKind::SemanticError(
-                        format!("{:?} cannot be in the left hand side", stmt.hir_exprs[expr])
-                            .into(),
+                        format!("{hir:?} cannot be in the left hand side").into(),
                     ),
                     meta,
                 })
@@ -1393,6 +1632,31 @@ impl<'a> Context<'a> {
         log::trace!("Lowered {expr:?}\n\tKind = {kind:?}\n\tPos = {pos:?}\n\tResult = {handle:?}");
 
         Ok((Some(handle), meta))
+    }
+
+    /// The size of the array `object` is, through a pointer or not, if it has one.
+    fn constant_array_size(
+        &mut self,
+        stmt: &StmtContext,
+        frontend: &mut Frontend,
+        object: Handle<HirExpr>,
+        meta: Span,
+    ) -> Result<Option<core::num::NonZeroU32>> {
+        let pos = ExprPos::AccessBase {
+            constant_index: true,
+        };
+        let array = self.lower_expect_inner(stmt, frontend, object, pos)?.0;
+        let ty = match *self.resolve_type(array, meta)? {
+            TypeInner::Pointer { base, .. } => &self.module.types[base].inner,
+            ref ty => ty,
+        };
+        Ok(match *ty {
+            TypeInner::Array {
+                size: crate::ArraySize::Constant(size),
+                ..
+            } => Some(size),
+            _ => None,
+        })
     }
 
     pub fn expr_scalar_components(
@@ -1419,8 +1683,7 @@ impl<'a> Context<'a> {
         *expr = self.add_expression(
             Expression::As {
                 expr: *expr,
-                kind: scalar.kind,
-                convert: Some(scalar.width),
+                target: scalar,
             },
             meta,
         )?;
@@ -1544,7 +1807,7 @@ pub struct StmtContext {
 }
 
 impl StmtContext {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         StmtContext {
             hir_exprs: Arena::new(),
         }

@@ -18,40 +18,40 @@ use crate::{
 impl ParsingContext<'_> {
     pub fn peek_parameter_qualifier(&mut self, frontend: &mut Frontend) -> bool {
         self.peek(frontend).is_some_and(|t| match t.value {
-            TokenValue::In
-            | TokenValue::Out
-            | TokenValue::InOut
-            | TokenValue::Const
-            | TokenValue::MemoryQualifier(_)
-            | TokenValue::Restrict
-            | TokenValue::PrecisionQualifier(_) => true,
+            TokenValue::In | TokenValue::Out | TokenValue::InOut | TokenValue::Const => true,
             _ => false,
         })
     }
 
     /// Returns the parsed `ParameterQualifier` or `ParameterQualifier::In`
     pub fn parse_parameter_qualifier(&mut self, frontend: &mut Frontend) -> ParameterQualifier {
-        let mut qualifier = ParameterQualifier::In;
-        while self.peek_parameter_qualifier(frontend) {
+        if self.peek_parameter_qualifier(frontend) {
             match self.bump(frontend).unwrap().value {
-                TokenValue::In => qualifier = ParameterQualifier::In,
-                TokenValue::Out => qualifier = ParameterQualifier::Out,
-                TokenValue::InOut => qualifier = ParameterQualifier::InOut,
-                TokenValue::Const => {
-                    if matches!(qualifier, ParameterQualifier::In) {
-                        qualifier = ParameterQualifier::Const;
-                    }
-                }
-                TokenValue::MemoryQualifier(_)
-                | TokenValue::Restrict
-                | TokenValue::PrecisionQualifier(_) => {}
+                TokenValue::In => ParameterQualifier::In,
+                TokenValue::Out => ParameterQualifier::Out,
+                TokenValue::InOut => ParameterQualifier::InOut,
+                TokenValue::Const => ParameterQualifier::Const,
                 _ => unreachable!(),
             }
+        } else {
+            ParameterQualifier::In
         }
-        qualifier
     }
 
     pub fn parse_statement(
+        &mut self,
+        frontend: &mut Frontend,
+        ctx: &mut Context,
+        terminator: &mut Option<usize>,
+        is_inside_loop: bool,
+    ) -> Result<Option<Span>> {
+        let meta = self.expect_peek(frontend)?.meta;
+        frontend.with_nesting(meta, |frontend| {
+            self.parse_statement_inner(frontend, ctx, terminator, is_inside_loop)
+        })
+    }
+
+    fn parse_statement_inner(
         &mut self,
         frontend: &mut Frontend,
         ctx: &mut Context,
@@ -65,7 +65,7 @@ impl ParsingContext<'_> {
 
         // Type names can identify either declaration statements or type constructors
         // depending on whether the token following the type name is a `(` (LeftParen)
-        if self.peek_type_name(frontend) {
+        if self.peek_type_name(frontend, ctx) {
             // Start by consuming the type name so that we can peek the token after it
             let token = self.bump(frontend)?;
             // Peek the next token and check if it's a `(` (LeftParen) if so the statement
@@ -207,11 +207,8 @@ impl ParsingContext<'_> {
                         TokenValue::Case => {
                             self.bump(frontend)?;
 
-                            let (const_expr, meta) = self.parse_constant_expression(
-                                frontend,
-                                ctx.module,
-                                ctx.global_expression_kind_tracker,
-                            )?;
+                            let (const_expr, meta) =
+                                self.parse_constant_expression(frontend, ctx)?;
 
                             match ctx.module.global_expressions[const_expr] {
                                 Expression::Literal(Literal::I32(value)) => match uint {
@@ -452,7 +449,7 @@ impl ParsingContext<'_> {
                 self.expect(frontend, TokenValue::LeftParen)?;
 
                 if self.bump_if(frontend, TokenValue::Semicolon).is_none() {
-                    if self.peek_type_name(frontend) || self.peek_type_qualifier(frontend) {
+                    if self.peek_type_name(frontend, ctx) || self.peek_type_qualifier(frontend) {
                         self.parse_declaration(frontend, ctx, false, is_inside_loop)?;
                     } else {
                         let mut stmt = ctx.stmt_ctx();
@@ -464,7 +461,7 @@ impl ParsingContext<'_> {
 
                 let loop_body = ctx.new_body(|ctx| {
                     if self.bump_if(frontend, TokenValue::Semicolon).is_none() {
-                        let (expr, expr_meta) = if self.peek_type_name(frontend)
+                        let (expr, expr_meta) = if self.peek_type_name(frontend, ctx)
                             || self.peek_type_qualifier(frontend)
                         {
                             let mut qualifiers = self.parse_type_qualifiers(frontend, ctx)?;
@@ -639,9 +636,21 @@ impl ParsingContext<'_> {
             return Ok(());
         }
 
+        // A precision qualifier (`highp vec2 p`), before or after the parameter qualifier:
+        // it changes nothing here, as in every other declaration.
+        let skip_precision = |parser: &mut Self, frontend: &mut Frontend| {
+            while parser
+                .peek(frontend)
+                .is_some_and(|t| matches!(t.value, TokenValue::PrecisionQualifier(_)))
+            {
+                let _ = parser.bump(frontend);
+            }
+        };
         loop {
-            if self.peek_type_name(frontend) || self.peek_parameter_qualifier(frontend) {
+            skip_precision(self, frontend);
+            if self.peek_type_name(frontend, ctx) || self.peek_parameter_qualifier(frontend) {
                 let qualifier = self.parse_parameter_qualifier(frontend);
+                skip_precision(self, frontend);
                 let mut ty = self.parse_type_non_void(frontend, ctx)?.0;
 
                 match self.expect_peek(frontend)?.value {
