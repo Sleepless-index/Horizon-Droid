@@ -15,6 +15,8 @@ import hashlib
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
+DEV_APP_ID = 'dev.horizon.android.preview'
+DEV_APP_LABEL = 'Horizon 26.4'
 TARGETS = {'x86_64': 'x86_64-linux-android', 'arm64-v8a': 'aarch64-linux-android',
            'armeabi-v7a': 'armv7-linux-androideabi', 'x86': 'i686-linux-android'}
 
@@ -220,7 +222,7 @@ def main():
         gradle = candidates[0]
     environment['ANDROID_HOME'] = str(args.sdk)
     variant = 'release' if args.release_candidate else 'debug'
-    dev_properties = (['-PappId=dev.horizon.android.dev', '-PdevBuild=' + args.dev_build,
+    dev_properties = (['-PappId=' + DEV_APP_ID, '-PappLabel=' + DEV_APP_LABEL, '-PdevBuild=' + args.dev_build,
                        '-PdevVersionCode=' + str(args.dev_version_code)] if args.dev_build else [])
     if args.dev_package:
         dev_properties.append('-PuseDevSuffix=true')
@@ -232,7 +234,7 @@ def main():
     run([*signer, 'verify', '--verbose', apk])
     if args.release_candidate:
         import sys
-        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--app-id', 'dev.horizon.android.dev'] if args.dev_build else [])], cwd=ROOT)
+        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--app-id', DEV_APP_ID] if args.dev_build else [])], cwd=ROOT)
     print(f'APK: {apk}', flush=True)
 
 

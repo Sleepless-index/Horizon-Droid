@@ -13,7 +13,7 @@ import tempfile
 import time
 
 PRIVATE_ROOTS = {".local", "decompiled", "minecraft", "assets", "run", "logs"}
-PRIVATE_EXTENSIONS = {".jar", ".class", ".jfr", ".hprof", ".java"}
+PRIVATE_EXTENSIONS = {".jar", ".class", ".jfr", ".hprof", ".java", ".apk", ".aab", ".keystore", ".jks"}
 ORIGINAL_JDK_TOOLS = {
     # Original observer of public Paper API events, with no server implementation code.
     "tools/fixtures/paper-trace-plugin/PaperTrace.java",
@@ -31,6 +31,9 @@ ORIGINAL_JDK_TOOLS = {
 }
 # The prepared folder's files in one file (crates/horizon-core/src/prepared_files.rs): Mojang's data.
 PRIVATE_NAMES = {"horizon-data.bin"}
+PRIVATE_ANDROID_NAMES = {"local.properties", "control.json", "android-launch.json", "horizon-touch.json",
+                         "engine-data.zip", "horizon-resources.json"}
+PRIVATE_PARTS = {".local", ".gradle", "node_modules", "__pycache__"}
 # Vanilla's 1.13 data fixer tables, copied from its code until 2026-11; horizon-prepare now exports them from the
 # player's jar (datafix-tables.json). Their old paths stay in history, so only the current tree is checked.
 RETIRED_TABLES = {"crates/horizon-world/src/datafix/flat_tables.rs",
@@ -44,6 +47,10 @@ FINGERPRINT_RES = [re.compile(pattern) for pattern in TABLE_FINGERPRINTS]
 
 def prohibited(path):
     parsed = PurePosixPath(path)
+    name = parsed.name.lower()
+    if (name in PRIVATE_ANDROID_NAMES or PRIVATE_PARTS.intersection(parsed.parts)
+            or name == ".env" or name.startswith(".env.") and name != ".env.example"):
+        return True
     # Original JDK-only tools are an exact allowlist; recovered game Java stays private.
     if path in ORIGINAL_JDK_TOOLS:
         return False

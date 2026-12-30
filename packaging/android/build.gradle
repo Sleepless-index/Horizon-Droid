@@ -18,6 +18,7 @@ android {
         versionCode providers.gradleProperty('devVersionCode').getOrElse('30').toInteger()
         versionName '1.0.1' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
         ndk { abiFilters providers.gradleProperty('abi').get() }
+        manifestPlaceholders = [appLabel: providers.gradleProperty('appLabel').getOrElse('Horizon Android')]
     }
     signingConfigs {
         development {
