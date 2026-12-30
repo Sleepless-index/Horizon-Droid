@@ -8,16 +8,20 @@ static TEST_ALLOCATOR: horizon_threads::allocation_probe::Allocator =
     horizon_threads::allocation_probe::Allocator;
 pub mod advancements;
 pub mod ambience;
+pub mod android_resources;
 pub mod animate_tick;
 pub mod api_text;
 pub mod arrows;
 pub mod bed_geometry;
+pub mod bedrock_touch;
 pub mod block_contact;
 pub mod block_sounds;
 pub mod item_damage;
+pub mod official_install;
 pub mod packet_source;
 pub mod parallel;
 pub mod powder_snow;
+pub mod resource_install;
 pub mod stack_memo;
 #[cfg(test)]
 mod test_log;

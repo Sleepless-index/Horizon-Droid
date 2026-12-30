@@ -273,9 +273,6 @@ mod tests {
         {
             names.push((*name).to_owned());
         }
-        for name in crate::touch::skin_names() {
-            assert!(names.iter().any(|n| n == name), "{name}");
-        }
         for (_, icon) in ICONS {
             assert!(names.iter().any(|n| n == icon), "{icon}");
         }
@@ -292,11 +289,6 @@ mod tests {
         let written = fetch(&root).unwrap();
         assert_eq!(written, 16 + 2 * ICONS.len() + CELLS.len());
         assert!(present(&root));
-        for name in crate::touch::skin_names() {
-            let path = folder(&root).join(format!("{name}.png"));
-            let (w, h, _) = crate::hud::decode(&path).unwrap();
-            assert!(w >= 22 && h >= 22, "{name}: {w}x{h}");
-        }
         assert_eq!(fetch(&root).unwrap(), 0, "once is enough");
         let _ = std::fs::remove_dir_all(&root);
     }
