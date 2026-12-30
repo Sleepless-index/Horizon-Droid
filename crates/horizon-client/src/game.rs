@@ -196,7 +196,7 @@ use winit::{
     application::ApplicationHandler,
     error::EventLoopError,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -12783,6 +12783,11 @@ fn hwnd(window: &Window) -> Option<isize> {
 }
 
 pub use launch_api::{UsageError, exit_code};
+
+pub fn show_missing_resources(resources: &std::path::Path) -> Result<()> {
+    let settings = Settings::load(&Game::options_path());
+    no_resources::show(resources, &settings)
+}
 
 pub(crate) fn run_with(
     options: Options,

@@ -24,6 +24,10 @@ ORIGINAL_JDK_TOOLS = {
     # HISTORY-ONLY: this original comparison driver is no longer in the current tree.
     # Keep its old path allowed so --history/--pre-push accept its legitimate historical addition.
     "tools/refactors/api-pr3/JsonNbtOracle.java",
+    "packaging/android/java/dev/horizon/android/HorizonActivity.java",
+    "packaging/android/java/dev/horizon/android/HorizonDocumentsProvider.java",
+    "packaging/android/java/dev/horizon/android/NativeMods.java",
+    "packaging/android/java/dev/horizon/android/UpdateApkProvider.java",
 }
 # The prepared folder's files in one file (crates/horizon-core/src/prepared_files.rs): Mojang's data.
 PRIVATE_NAMES = {"horizon-data.bin"}

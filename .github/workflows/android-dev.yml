@@ -3,12 +3,12 @@ run-name: Android dev · ${{ github.sha }}
 
 on:
   push:
-    branches: [android, controls-overhaul-zip]
+    branches: [android, android-26.4, controls-overhaul-zip]
     paths:
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'rust-toolchain.toml'
+      - 'tools/ci/rust-version'
       - 'research-lock.json'
       - 'packaging/android/**'
       - 'tools/**'
@@ -33,7 +33,7 @@ concurrency:
 jobs:
   build:
     # Never expose a signing secret to pull requests or arbitrary dispatch refs.
-    if: github.ref == 'refs/heads/android' || github.ref == 'refs/heads/controls-overhaul-zip'
+    if: github.ref == 'refs/heads/android' || github.ref == 'refs/heads/android-26.4' || github.ref == 'refs/heads/controls-overhaul-zip'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -101,7 +101,9 @@ jobs:
           fi
           test -x "$sdkmanager"
           "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
-          rustup show
+          toolchain=$(cat tools/ci/rust-version)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
           case "$ABI" in
             arm64-v8a) target=aarch64-linux-android ;;
             armeabi-v7a) target=armv7-linux-androideabi ;;
@@ -115,9 +117,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .local/ci-target
-          key: android-dev-${{ runner.os }}-${{ matrix.abi }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/android/build.gradle') }}-${{ github.sha }}
+          key: android-dev-${{ runner.os }}-${{ matrix.abi }}-${{ hashFiles('Cargo.lock', 'tools/ci/rust-version', 'packaging/android/build.gradle') }}-${{ github.sha }}
           restore-keys: |
-            android-dev-${{ runner.os }}-${{ matrix.abi }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/android/build.gradle') }}-
+            android-dev-${{ runner.os }}-${{ matrix.abi }}-${{ hashFiles('Cargo.lock', 'tools/ci/rust-version', 'packaging/android/build.gradle') }}-
       - name: Check public source and packaging boundaries
         run: |
           python3 tools/check_public_tree.py

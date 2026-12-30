@@ -42,9 +42,7 @@ horizon-friends = { path = "../horizon-friends" }
 horizon-optifine = { path = "../horizon-optifine" }
 # The launcher's account.rs, shared with this crate, seals tokens in a file with it.
 chacha20poly1305 = "0.10"
-# Native mod discovery shares the upstream index. Java mods are not supported.
-horizon-mods = { path = "../horizon-mods", default-features = false, features = ["index"] }
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl", "naga-ir"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl", "naga-ir"] }
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 pollster = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
@@ -55,7 +53,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 # hlsl-out: the gfx.rs tests translate every shader as wgpu's DirectX 12 backend does. A normal feature,
 # not a dev-dependency's, so builds, tests and examples share one build of naga, wgpu and this crate.
-naga = { version = "30.0.1", features = ["wgsl-in", "hlsl-out"] }
+naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out"] }
 # Sound (ALSA on Linux); the `audio` feature.
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
 miniz_oxide = "0.8"
@@ -78,10 +76,9 @@ toml = "1"
 rustix = { version = "1", default-features = false, features = ["std", "time", "fs"] }
 
 [features]
-default = ["mods", "audio"]
+default = ["audio"]
 audio = ["horizon-client/audio"]
 controllers = []
-mods = ["horizon-client/mods", "horizon-mods/runtime"]
 
 [lints]
 workspace = true

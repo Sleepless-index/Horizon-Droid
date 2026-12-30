@@ -81,6 +81,9 @@ wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 wgpu = { version = "31.0.1", default-features = false, features = ["gles"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+
 [features]
 # Sound output: horizon-client's `audio` feature.
 audio = ["dep:cpal"]

@@ -16,13 +16,37 @@ use crate::gamepad::PadState;
 use crate::keypad::{Keypad, Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use winit::error::EventLoopError;
 use winit::event::{DeviceEvent, ElementState};
+use winit::event_loop::EventLoop;
 use winit::keyboard::KeyCode;
 
 static SELECTION: LazyLock<Mutex<Selection>> = LazyLock::new(Mutex::default);
 static GAMEPADS: LazyLock<Mutex<Devices>> = LazyLock::new(Mutex::default);
 static KEYPAD: LazyLock<Mutex<Keypad>> = LazyLock::new(Mutex::default);
 static KEYPAD_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "android")]
+static APP: Mutex<Option<winit::platform::android::activity::AndroidApp>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn install_app(app: winit::platform::android::activity::AndroidApp) {
+    *lock(&APP) = Some(app);
+}
+
+pub fn event_loop() -> Result<EventLoop<()>, EventLoopError> {
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = lock(&APP)
+            .clone()
+            .expect("android_main installs the app before any event loop");
+        EventLoop::builder().with_android_app(app).build()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        EventLoop::new()
+    }
+}
 
 /// A lock that a panic elsewhere never makes unusable: the state stays
 /// consistent between calls, so input keeps working.
