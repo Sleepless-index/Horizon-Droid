@@ -111,7 +111,7 @@ pub struct Config {
     #[serde(default)]
     pub charcoal_theme_v1: bool,
     #[serde(default)]
-    pub theme: horizon_client::ui_theme::LauncherThemeConfig,
+    pub theme: horizon_client::launcher_theme::LauncherThemeConfig,
 }
 
 fn default_true() -> bool {
@@ -153,7 +153,7 @@ impl Default for Config {
             max_fps_unlocked_v2: true,
             max_fps_unlocked_v3: true,
             charcoal_theme_v1: false,
-            theme: horizon_client::ui_theme::LauncherThemeConfig::default(),
+            theme: horizon_client::launcher_theme::LauncherThemeConfig::default(),
         }
     }
 }
@@ -227,8 +227,8 @@ impl Config {
             if config.device.display_hz < 120 {
                 config.device.display_hz = 120;
             }
-            if config.theme.preset == horizon_client::ui_theme::ThemePreset::ObsidianViolet {
-                config.theme.apply_preset(horizon_client::ui_theme::ThemePreset::EmeraldForest);
+            if config.theme.preset == horizon_client::launcher_theme::ThemePreset::ObsidianViolet {
+                config.theme.apply_preset(horizon_client::launcher_theme::ThemePreset::EmeraldForest);
             }
             config.apply_experimental_to_game(home);
             let _ = config.save(home);
@@ -237,25 +237,25 @@ impl Config {
             config.charcoal_theme_v1 = true;
             if matches!(
                 config.theme.preset,
-                horizon_client::ui_theme::ThemePreset::ObsidianViolet
-                    | horizon_client::ui_theme::ThemePreset::EmeraldForest
+                horizon_client::launcher_theme::ThemePreset::ObsidianViolet
+                    | horizon_client::launcher_theme::ThemePreset::EmeraldForest
             ) {
                 config
                     .theme
-                    .apply_preset(horizon_client::ui_theme::ThemePreset::Charcoal);
+                    .apply_preset(horizon_client::launcher_theme::ThemePreset::Charcoal);
             }
             let _ = config.save(home);
         }
         config.name = truncate_player_name(&config.name);
         config.mod_source = crate::shader_catalog::Origin::Horizon;
         config.theme.sanitize();
-        horizon_client::ui_theme::set_active_theme(config.theme.resolve());
-        horizon_client::ui_theme::motion::set_reduced_motion(
+        horizon_client::launcher_theme::set_active_theme(config.theme.resolve());
+        horizon_client::launcher_theme::motion::set_reduced_motion(
             config.disable_launcher_animations
                 || config.super_perf_mode
                 || config.battery_perf_mode,
         );
-        horizon_client::ui_theme::motion::set_game_animations_disabled(
+        horizon_client::launcher_theme::motion::set_game_animations_disabled(
             config.disable_game_animations,
         );
         config
@@ -333,7 +333,7 @@ impl Config {
         let _ = std::fs::create_dir_all(&game);
         let options_path = game.join("options.txt");
         let mut settings = horizon_client::settings::Settings::load(&options_path);
-        horizon_client::ui_theme::motion::set_game_animations_disabled(
+        horizon_client::launcher_theme::motion::set_game_animations_disabled(
             self.disable_game_animations,
         );
         if self.disable_game_animations {
@@ -952,7 +952,7 @@ impl Catalog {
                     let stem = name.strip_suffix(".jar").unwrap_or(&name);
                     let cid = horizon_client::jar_transpiler::sanitize_mod_id(stem);
                     if !game.join("horizon-native-mods").join(format!("{cid}.hnmod")).is_file() {
-                        let _ = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&entry.path(), &game);
+                        let _ = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(&entry.path(), &game);
                     }
                     "Java Mod (.jar -> .hnmod)"
                 } else if name.ends_with(".hshader") {
@@ -2191,7 +2191,7 @@ impl Catalog {
             let stage = dir.join("import.partial");
             std::fs::write(&stage, bytes).map_err(|e| e.to_string())?;
             let result = (|| {
-                let package = horizon_mods::Package::read(&stage)?;
+                let package = horizon_mod_package::Package::read(&stage)?;
                 let destination = dir.join(format!("{}.hmod", package.manifest.id));
                 if destination.exists() {
                     std::fs::copy(&destination, destination.with_extension("hmod.previous"))
@@ -2548,7 +2548,7 @@ impl Catalog {
     /// Runs `horizon-port-pack` natively on Android from the Compiler tab's input query:
     /// - If `compiler_query` is a local path inside the profile or absolute path, ports that file directly.
     /// - Otherwise searches Modrinth for the mod/modpack slug or title, downloads the `.jar` / `.mrpack`,
-    ///   and runs `horizon_port_pack::android_port::port_jar_natively` + `transpile_jar_to_horizon_mods_with_progress`.
+    ///   and runs `horizon_port_pack::android_port::port_jar_natively` + `transpile_jar_to_horizon_mod_package_with_progress`.
     pub fn run_native_so_build(&mut self, home: &Path) {
         let game = self.config.game_home(home);
         match horizon_client::jar_transpiler::build_native_mods_payload(&game) {
@@ -2677,7 +2677,7 @@ impl Catalog {
                         logs,
                     ));
                 } else {
-                    let info = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods_with_progress(
+                    let info = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package_with_progress(
                         &path,
                         &game,
                         &report,
@@ -2881,7 +2881,7 @@ impl Catalog {
             )
         );
         if is_theme_field {
-            self.config.theme.preset = horizon_client::ui_theme::ThemePreset::Custom;
+            self.config.theme.preset = horizon_client::launcher_theme::ThemePreset::Custom;
         }
         let field = match self.editing {
             Some("name") => &mut self.config.name,
@@ -3030,10 +3030,10 @@ impl Catalog {
                 }
                 if is_theme_field {
                     self.config.theme.sanitize();
-                    horizon_client::ui_theme::set_active_theme(self.config.theme.resolve());
+                    horizon_client::launcher_theme::set_active_theme(self.config.theme.resolve());
                     self.status = "Custom theme color applied and saved.".into();
                 } else {
-                    horizon_client::ui_theme::set_active_theme(self.config.theme.resolve());
+                    horizon_client::launcher_theme::set_active_theme(self.config.theme.resolve());
                 }
                 self.editing = None;
                 let _ = self.config.save(home);
@@ -3157,7 +3157,7 @@ pub fn install_modrinth_jar_with_port_pack(
     let mut namespaces_vec = vec![final_id.clone()];
 
     if let Ok(transpiled) =
-        horizon_client::jar_transpiler::transpile_jar_to_horizon_mods_with_progress(
+        horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package_with_progress(
             &target,
             home,
             progress,
@@ -3303,7 +3303,7 @@ fn resolve_and_port_modrinth_deps_recursive(
             let _ = std::fs::create_dir_all(home.join("horizon-mods"));
             let _ = std::fs::rename(&dep_path, &dep_target);
             if let Ok(dep_info) =
-                horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&dep_target, home)
+                horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(&dep_target, home)
             {
                 logs.push(format!(
                     "Ported required dependency (depth {depth}): {} ({})",

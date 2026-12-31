@@ -14,7 +14,7 @@ use crate::{
 use horizon_client::{
     hud::rgba,
     skin_head::{self, HeadSkin},
-    ui_theme::{Face, Ui},
+    launcher_theme::{Face, Ui},
 };
 use std::{
     path::{Path, PathBuf},
@@ -662,7 +662,7 @@ impl Wardrobe {
         w: f32,
         top: f32,
     ) {
-        use horizon_client::ui_theme::{Icon, active_theme, motion};
+        use horizon_client::launcher_theme::{Icon, active_theme, motion};
         let theme = active_theme();
         let now = std::time::Instant::now();
         let tab_t =

@@ -3,6 +3,7 @@
 //! `SkinManager` lookup (which texture a player shows, and when the default
 //! one) and `SkinTextureDownloader.processLegacySkin`.
 
+pub mod appearance;
 use horizon_protocol::rsa::{RsaPublicKey, SignatureHash};
 use std::sync::{
     Arc,

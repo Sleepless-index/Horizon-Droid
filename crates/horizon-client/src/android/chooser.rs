@@ -4,7 +4,7 @@ use super::{
     pages::{Action, button},
 };
 use crate::catalog::RendererMode;
-use horizon_client::ui_theme::{Face, Ui};
+use horizon_client::launcher_theme::{Face, Ui};
 
 pub(super) enum Kind {
     Aspect,
@@ -362,8 +362,8 @@ impl Chooser {
     }
     pub fn draw(&mut self, ui: &mut Ui, targets: &mut Vec<([f32; 4], Action)>, modal_anim: f32) {
         let (w, h) = (ui.w, ui.h);
-        let theme = horizon_client::ui_theme::active_theme();
-        let spring_t = horizon_client::ui_theme::motion::spring_expressive_default(modal_anim.clamp(0.0, 1.0));
+        let theme = horizon_client::launcher_theme::active_theme();
+        let spring_t = horizon_client::launcher_theme::motion::spring_expressive_default(modal_anim.clamp(0.0, 1.0));
         let slide = (1.0 - spring_t) * 16.0;
         targets.clear();
         ui.draw_theme_background(0.0, 0.0, w, h, &theme);

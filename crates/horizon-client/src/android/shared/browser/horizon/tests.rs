@@ -1,4 +1,4 @@
-//! The registry source against the sample index of `horizon_mods::index`
+//! The registry source against the sample index of `horizon_mod_package::index`
 //! (`crates/horizon-mods/tests/index/`), its files served from disk.
 use super::*;
 

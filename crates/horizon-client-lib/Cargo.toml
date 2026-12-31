@@ -62,6 +62,7 @@ horizon-narrator = { path = "../horizon-narrator" }
 # Keep `horizon-mod-package` features aligned with `horizon-client` so alternating client and
 # client-lib builds/tests unify the same dependency set and reuse compiled artifacts.
 horizon-port-pack = { path = "../horizon-port-pack" }
+horizon-theme = { path = "../horizon-theme" }
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index", "junction", "runtime-process"] }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl", "naga-ir"] }
 winit = "0.30.13"
@@ -168,8 +169,6 @@ horizon-mod-wasm = { path = "../horizon-mod-wasm", features = ["listener-fixture
 tempfile = "3"
 mod_platform = { package = "horizon-mod-api", path = "../horizon-mod-api", features = ["testing"] }
 mod_api = { package = "horizon-mod-vocab", path = "../horizon-mod-vocab", features = ["testing"] }
-# ui_theme's unit tests draw text in the design system's fonts.
-horizon-theme = { path = "../horizon-theme" }
 # dialog_screen's unit tests switch the text direction in a language only their thread sees.
 horizon-client-core = { path = "../horizon-client-core", features = ["test-language-publication"] }
 horizon-client-render = { path = "../horizon-client-render", features = ["test-support"] }

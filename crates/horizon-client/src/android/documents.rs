@@ -3,7 +3,7 @@ use horizon_client::{
     Result,
     content_files::{self, Kind},
     hud::{HudAtlas, HudBatch, rgba},
-    ui_theme::{Face, Ui, color},
+    launcher_theme::{Face, Ui, color},
 };
 use jni::{
     JNIEnv,
@@ -1007,7 +1007,7 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     }
                 }
                 if ext == "jar"
-                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&dest, profile_root)
+                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(&dest, profile_root)
                 {
                     on.disabled.remove(&transpiled.id);
                     on.enabled.insert(transpiled.id.clone());
@@ -1198,7 +1198,7 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                         compiled.title, compiled.id
                     ));
                 } else if ext == "jar"
-                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&target, &request.home)
+                    && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(&target, &request.home)
                 {
                     on.disabled.remove(&transpiled.id);
                     on.enabled.insert(transpiled.id.clone());
@@ -1312,7 +1312,7 @@ pub fn resolve(choice: Choice) {
             if fname.ends_with(".hnmod") {
                 let _ = horizon_client::jar_transpiler::compile_hnmod_bundle_realtime(&c.target, profile_root);
             } else if fname.ends_with(".jar")
-                && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(&c.target, profile_root)
+                && let Ok(transpiled) = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(&c.target, profile_root)
             {
                 on.disabled.remove(&transpiled.id);
                 on.enabled.insert(transpiled.id);
@@ -1456,7 +1456,7 @@ pub fn draw_ui(ui: &mut Ui<'_>) {
         let pb_x = x + 18.0;
         let pb_y = y + 80.0;
         let pb_w = w - 36.0;
-        let elapsed = horizon_client::ui_theme::motion::ambient_time();
+        let elapsed = horizon_client::launcher_theme::motion::ambient_time();
         let fill_ratio = s
             .progress
             .unwrap_or_else(|| ((elapsed * 0.45).sin().abs() * 0.55 + 0.35).clamp(0.15, 0.95));

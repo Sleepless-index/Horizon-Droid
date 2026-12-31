@@ -1,28 +1,28 @@
 //! Native account panel; authentication is shared with the desktop launcher.
 use super::pages::{Action, button};
 use crate::account::{self, Account, Accounts, Player, Secrets, SignIn, SignInState};
-use horizon_client::ui_theme::{Face, Icon, Ui, color};
+use horizon_client::launcher_theme::{Face, Icon, Ui, color};
 
 fn login_surface() -> u32 {
-    horizon_client::ui_theme::active_theme().surface
+    horizon_client::launcher_theme::active_theme().surface
 }
 fn login_surface_high() -> u32 {
-    horizon_client::ui_theme::active_theme().surface_bright
+    horizon_client::launcher_theme::active_theme().surface_bright
 }
 fn login_border() -> u32 {
-    horizon_client::ui_theme::active_theme().border
+    horizon_client::launcher_theme::active_theme().border
 }
 fn login_text() -> u32 {
-    horizon_client::ui_theme::active_theme().text_primary
+    horizon_client::launcher_theme::active_theme().text_primary
 }
 fn login_muted() -> u32 {
-    horizon_client::ui_theme::active_theme().text_muted
+    horizon_client::launcher_theme::active_theme().text_muted
 }
 fn login_accent() -> u32 {
-    horizon_client::ui_theme::active_theme().accent
+    horizon_client::launcher_theme::active_theme().accent
 }
 fn login_accent_soft() -> u32 {
-    horizon_client::ui_theme::active_theme().accent_soft
+    horizon_client::launcher_theme::active_theme().accent_soft
 }
 
 pub(super) const ROWS_PER_PAGE: usize = 4;
@@ -386,7 +386,7 @@ impl Login {
         remove: Action,
         confirming: bool,
     ) {
-        let theme = horizon_client::ui_theme::active_theme();
+        let theme = horizon_client::launcher_theme::active_theme();
         let [x, y, w, h] = rect;
         ui.rounded(
             x,
@@ -500,7 +500,7 @@ impl Login {
                 y = y.min((ime_top_dp - h - 8.0).max(6.0));
             }
         }
-        let theme = horizon_client::ui_theme::active_theme();
+        let theme = horizon_client::launcher_theme::active_theme();
         ui.fill(
             0.0,
             0.0,

@@ -768,7 +768,7 @@ pub fn sync_mods_folder(profile_root: &Path) {
             let _lower = name_str.to_ascii_lowercase();
             #[cfg(target_os = "android")]
             if _lower.ends_with(".jar") {
-                let _ = horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(
+                let _ = horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(
                     &path,
                     profile_root,
                 );
@@ -794,7 +794,7 @@ pub fn sync_mods_folder(profile_root: &Path) {
                 let _lower = name_str.to_ascii_lowercase();
                 #[cfg(target_os = "android")]
                 if _lower.ends_with(".jar") {
-                    if horizon_client::jar_transpiler::transpile_jar_to_horizon_mods(
+                    if horizon_client::jar_transpiler::transpile_jar_to_horizon_mod_package(
                         &path,
                         profile_root,
                     )

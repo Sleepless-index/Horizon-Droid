@@ -25,6 +25,7 @@ getrandom = "0.3"
 url = "2"
 horizon-assets = { path = "../horizon-assets" }
 horizon-port-pack = { path = "../horizon-port-pack" }
+horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index", "junction", "runtime-process"] }
 sha1 = "0.10"
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

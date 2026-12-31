@@ -68,6 +68,18 @@ mod updater;
 #[allow(dead_code)]
 #[path = "android/shared/skins.rs"]
 mod skins;
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "android/shared/i18n.rs"]
+mod i18n;
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "android/shared/instances.rs"]
+mod instances;
+#[rustfmt::skip]
+#[allow(dead_code)]
+#[path = "android/shared/native_fit.rs"]
+mod native_fit;
 // The shared account protocol needs only the launcher's version and data path.
 mod backend {
     pub const VERSION: &str = "1.0.1";
@@ -79,7 +91,7 @@ mod backend {
         data_dir()
     }
     pub fn game_mod_api_level() -> Option<u32> {
-        Some(horizon_mods::api_level::LEVEL)
+        None
     }
     pub fn data_dir() -> std::path::PathBuf {
         HOME.get().expect("android_main sets account home").clone()

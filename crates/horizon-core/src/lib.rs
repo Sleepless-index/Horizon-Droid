@@ -37,6 +37,7 @@ pub mod no_ai;
 pub mod no_follow;
 pub mod noise;
 pub mod paletted;
+pub mod player_texture;
 pub mod position;
 pub mod prepared_files;
 pub mod provenance;
