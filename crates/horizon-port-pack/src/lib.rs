@@ -6,6 +6,7 @@
 //! jars they downloaded and what is carried over from them stay there and
 //! are never uploaded or committed.
 mod biome_modifiers;
+pub mod android_port;
 pub mod carry;
 pub mod check;
 pub mod classes;

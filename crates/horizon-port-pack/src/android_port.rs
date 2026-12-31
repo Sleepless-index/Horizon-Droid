@@ -64,11 +64,14 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
 /// Packages a carried-over folder mod (`carry_dir` containing `horizon-mod.toml`, `assets/`, `data/`)
 /// into a deterministic `.hmod` archive at `hmod_path`.
 pub fn package_carry_dir_to_hmod(carry_dir: &Path, hmod_path: &Path) -> Result<(), String> {
-    if !carry_dir.join(horizon_mods::manifest::MANIFEST).is_file() {
+    if !carry_dir
+        .join(horizon_mod_package::manifest::MANIFEST)
+        .is_file()
+    {
         return Err(format!(
             "{}: missing {}",
             carry_dir.display(),
-            horizon_mods::manifest::MANIFEST
+            horizon_mod_package::manifest::MANIFEST
         ));
     }
     if let Some(parent) = hmod_path.parent() {
@@ -118,7 +121,10 @@ pub fn port_jar_natively(
     profile_dir: &Path,
     progress: &dyn Fn(&str, f32),
 ) -> Result<AndroidPortResult, String> {
-    progress("horizon-port-pack: Reading Java .jar metadata & census...", 0.12);
+    progress(
+        "horizon-port-pack: Reading Java .jar metadata & census...",
+        0.12,
+    );
     let info = jar::read(jar_path)?;
     let mod_id = info.mod_id.clone();
 
@@ -127,8 +133,7 @@ pub fn port_jar_natively(
         .join("port-pack")
         .join(&mod_id);
     let _ = fs::remove_dir_all(&port_work_dir);
-    fs::create_dir_all(&port_work_dir)
-        .map_err(|e| format!("{}: {e}", port_work_dir.display()))?;
+    fs::create_dir_all(&port_work_dir).map_err(|e| format!("{}: {e}", port_work_dir.display()))?;
 
     progress(
         &format!(
@@ -180,7 +185,10 @@ pub fn port_jar_natively(
     let target_carry_dir = mods_dir.join(&mod_id);
     let target_hmod_path = mods_dir.join(format!("{mod_id}.hmod"));
 
-    if stage_carry.join(horizon_mods::manifest::MANIFEST).is_file() {
+    if stage_carry
+        .join(horizon_mod_package::manifest::MANIFEST)
+        .is_file()
+    {
         progress(
             &format!("horizon-port-pack: Installing carried mod {mod_id} into horizon-mods/..."),
             0.85,
@@ -241,14 +249,29 @@ pub fn port_modpack_natively(
     let log_fn = |line: String| {
         progress(&format!("horizon-port-pack: {line}"), 0.45);
     };
-    progress("horizon-port-pack: Importing modpack manifest & overrides...", 0.15);
+    progress(
+        "horizon-port-pack: Importing modpack manifest & overrides...",
+        0.15,
+    );
     let pack = pipeline::import(pack_path, &work_dir, &log_fn)?;
 
-    progress("horizon-port-pack: Building Modrinth inventory & dependency layers...", 0.35);
+    progress(
+        "horizon-port-pack: Building Modrinth inventory & dependency layers...",
+        0.35,
+    );
     let _ = pipeline::inventory(&work_dir, false, &log_fn)?;
 
-    progress("horizon-port-pack: Fetching & carrying over portable mods...", 0.65);
-    let (_, rows) = pipeline::port(&work_dir, None, None, &log_fn)?;
+    progress(
+        "horizon-port-pack: Fetching & carrying over portable mods...",
+        0.65,
+    );
+    let (_, rows) = pipeline::port(
+        &work_dir,
+        None,
+        None,
+        horizon_addresses::MODPACK_DOWNLOAD_HOSTS,
+        &log_fn,
+    )?;
 
     // Copy carried-over folder mods into profile_dir/horizon-mods/ and package .hmod archives
     let mods_dir = profile_dir.join("horizon-mods");
@@ -257,12 +280,16 @@ pub fn port_modpack_natively(
     if let Ok(entries) = fs::read_dir(work_dir.join("mods")) {
         for entry in entries.flatten() {
             let carry = entry.path().join("carry");
-            if carry.join(horizon_mods::manifest::MANIFEST).is_file() {
+            if carry
+                .join(horizon_mod_package::manifest::MANIFEST)
+                .is_file()
+            {
                 let key = entry.file_name().to_string_lossy().into_owned();
                 let dst = mods_dir.join(&key);
                 let _ = fs::remove_dir_all(&dst);
                 if copy_dir_all(&carry, &dst).is_ok() {
-                    let _ = package_carry_dir_to_hmod(&carry, &mods_dir.join(format!("{key}.hmod")));
+                    let _ =
+                        package_carry_dir_to_hmod(&carry, &mods_dir.join(format!("{key}.hmod")));
                     installed_mods += 1;
                 }
             }

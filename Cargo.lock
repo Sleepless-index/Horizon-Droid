@@ -2563,6 +2563,7 @@ dependencies = [
  "horizon-optifine",
  "horizon-perf",
  "horizon-perf-format",
+ "horizon-port-pack",
  "horizon-pregen-runner",
  "horizon-protocol",
  "horizon-server-files",
@@ -2674,6 +2675,7 @@ dependencies = [
  "horizon-narrator",
  "horizon-optifine",
  "horizon-perf-format",
+ "horizon-port-pack",
  "horizon-protocol",
  "horizon-server-files",
  "horizon-shader-api",
@@ -3453,6 +3455,7 @@ dependencies = [
 name = "horizon-port-pack"
 version = "0.1.0"
 dependencies = [
+ "horizon-addresses",
  "horizon-mod-api",
  "horizon-mod-api-gen",
  "horizon-mod-package",

@@ -40,6 +40,16 @@ pub fn set_game_home(home: PathBuf) {
     let _ = HOME.set(home);
 }
 
+static PRIVATE_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_private_home(home: PathBuf) {
+    let _ = PRIVATE_HOME.set(home);
+}
+
+pub fn private_home() -> PathBuf {
+    PRIVATE_HOME.get().cloned().unwrap_or_else(game_home)
+}
+
 /// `--player-dir DIR` (#4952), set once at start: one player's own files, when several games
 /// play in one game folder at the same time (the launcher's `play --account`).
 static PLAYER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
