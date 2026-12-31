@@ -4,7 +4,7 @@ pub use horizon_client::mod_list;
 
 #[allow(dead_code, clippy::collapsible_match)]
 // Shared vanilla match structure and desktop harnesses.
-mod game;
+use horizon_client::game;
 #[path = "android/game_launch.rs"]
 mod game_launch;
 #[path = "android/launcher.rs"]
@@ -14,11 +14,11 @@ mod launcher;
 // These files are formatted in the launcher's separate Rust 2021 workspace.
 #[rustfmt::skip]
 #[allow(dead_code)]
-#[path = "../../../launcher/src/account.rs"]
+#[path = "android/shared/account.rs"]
 mod account;
 #[rustfmt::skip]
 #[allow(dead_code)]
-#[path = "../../../launcher/src/browser.rs"]
+#[path = "android/shared/browser.rs"]
 mod browser;
 #[path = "android.rs"]
 pub(crate) mod android;
@@ -54,7 +54,7 @@ mod performance;
 mod platform;
 #[rustfmt::skip]
 #[allow(dead_code)]
-#[path = "../../../launcher/src/proxy.rs"]
+#[path = "android/shared/proxy.rs"]
 mod proxy;
 #[path = "android/search_queue.rs"]
 mod search_queue;
@@ -66,7 +66,7 @@ mod shader_catalog;
 mod updater;
 #[rustfmt::skip]
 #[allow(dead_code)]
-#[path = "../../../launcher/src/skins.rs"]
+#[path = "android/shared/skins.rs"]
 mod skins;
 // The shared account protocol needs only the launcher's version and data path.
 mod backend {
