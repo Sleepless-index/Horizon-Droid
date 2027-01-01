@@ -61,6 +61,8 @@ fn style_named(name: &str) -> Result<GlyphStyle> {
 /// The controllers and the state the game last acted on.
 #[derive(Default)]
 pub(super) struct Pads {
+    /// The on-screen touch controls, read beside the controllers.
+    pub(super) touch: super::touch_input::TouchState,
     /// Splitscreen: this player's pad, read by `PadRouter` for every game, instead of the pads.
     pub(super) feed: Option<PadState>,
     /// The pad behind `feed`.
@@ -457,7 +459,8 @@ impl Game<'_> {
         // A registered input source drives in the pad modules' place: they read no pad and act on
         // nothing, as when controllers are off, so a pad's events can't disagree with what the
         // source answers.
-        if !self.settings.controller.enabled || self.input_source.is_some() {
+        let pads_off = !self.settings.controller.enabled;
+        if (pads_off && !self.pad.touch.used()) || self.input_source.is_some() {
             self.pad_output_off();
             self.pad_cancel_inputs(event_loop);
             // The radial menu closed with the pad: its overlay fades out, as for a cancel.
@@ -478,7 +481,7 @@ impl Game<'_> {
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
             // held again after it.
-            _ if self.scripted_run() => None,
+            _ if self.scripted_run() || pads_off => None,
             Some(state) => Some(state),
             None => Some(self.pad.read()),
         };
@@ -520,7 +523,7 @@ impl Game<'_> {
         }
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
-        let mut state = hardware.merge(&self.pad.injected);
+        let mut state = hardware.merge(&self.pad.injected).merge(&self.touch_poll());
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }

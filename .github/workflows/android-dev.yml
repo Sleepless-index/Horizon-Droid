@@ -51,6 +51,7 @@ jobs:
         run: |
           cargo test -p horizon-client-render --no-default-features --lib touch::
           cargo test -p horizon-client-lib --no-default-features --lib osk::
+          cargo test -p horizon-client --no-default-features --lib touch_
   build:
     # Never expose a signing secret to pull requests or arbitrary dispatch refs.
     if: github.ref == 'refs/heads/android' || github.ref == 'refs/heads/android-26.4' || github.ref == 'refs/heads/controls-overhaul-zip'

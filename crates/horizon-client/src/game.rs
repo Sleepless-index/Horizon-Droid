@@ -9991,7 +9991,7 @@ impl Game<'_> {
         // A reload overlay draws this frame only, so neither reuse nor cache its batch.
         let transient_overlay = reload.is_some() || self.reload_overlay_draw.is_some();
         // Past a few hundred fps the HUD is the same batch frame after frame.
-        if !transient_overlay && self.reuse_hud(&mut hud, size) {
+        if !transient_overlay && !self.touch_overlay_shown() && self.reuse_hud(&mut hud, size) {
             return hud;
         }
         self.screen_state.build.clear_drawn_widgets();
@@ -10002,6 +10002,7 @@ impl Game<'_> {
         }
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
+        self.draw_touch(&mut hud, size);
         // A mod hiding the reload overlay drew over this frame in
         // `reload_overlay`; its vertices ride on top of the HUD and screen.
         if let Some(mut draw) = self.reload_overlay_draw.take() {
@@ -10101,6 +10102,7 @@ impl Game<'_> {
             self.pad_radial_cancel();
         }
         if let WindowEvent::Focused(false) = &event {
+            self.touch_release();
             self.modifiers = winit::keyboard::ModifiersState::empty();
             self.physical_keys.clear();
             self.physical_buttons.clear();
@@ -10240,8 +10242,15 @@ impl Game<'_> {
         // Android's touch screen: winit reports it as `Touch`, not as a mouse. A scripted run
         // locks a person's input out (`window_handler::locks_out`), which does not name touch, so
         // a touch there does not lift the AFK cap either.
-        if matches!(event, WindowEvent::Touch(_)) && !self.scripted_run() {
-            self.last_input = Instant::now();
+        if let WindowEvent::Touch(touch) = event {
+            if !self.scripted_run() {
+                self.last_input = Instant::now();
+                self.touch_event(event_loop, touch);
+            }
+            return;
+        }
+        if self.touch_back(&event) {
+            return;
         }
         if !self.pad_synthetic_input() && window_handler::should_reassert_pointer_capture(&event) {
             self.reassert_pointer_capture();
