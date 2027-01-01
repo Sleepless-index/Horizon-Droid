@@ -1726,7 +1726,9 @@ pub fn draw_single_mcpe_control(
                     color,
                 );
             }
-        } else if tc.settings.mode != Mode::Dpad && has_skin(a, "stick") && has_skin(a, "stick_knob")
+        } else if tc.settings.mode != Mode::Dpad
+            && has_skin(a, "stick")
+            && has_skin(a, "stick_knob")
         {
             sprite(b, a, "touch/stick", [cx, cy, size, size], color);
             sprite(

@@ -1197,8 +1197,8 @@ fn draw_input_picker_modal(
     for_custom_send: bool,
     mcpe_exclusive: bool,
 ) {
-    use crate::touch::PickerStep;
     use crate::launcher_theme::Face;
+    use crate::touch::PickerStep;
     let theme = crate::launcher_theme::active_theme();
     let bg_card = theme.bg_solid;
     let bg_hi = theme.surface;
@@ -1467,8 +1467,8 @@ pub fn draw_goy_hud(
     in_menu: bool,
     virtual_mouse: bool,
 ) {
-    use crate::touch::{Control, ControlStyle};
     use crate::launcher_theme::{Ui, color};
+    use crate::touch::{Control, ControlStyle};
     crate::touch::set_current_hud_opacity_scale(if tc.editor.is_some() {
         1.0
     } else {
@@ -1636,7 +1636,12 @@ pub fn draw_goy_hud(
     ui.finish();
 }
 
-fn draw_mcpe_custom_plate(ui: &mut crate::launcher_theme::Ui, rect: [f32; 4], alpha: f32, pressed: bool) {
+fn draw_mcpe_custom_plate(
+    ui: &mut crate::launcher_theme::Ui,
+    rect: [f32; 4],
+    alpha: f32,
+    pressed: bool,
+) {
     let [rx, ry, rw, rh] = rect;
     let a_u8 = (alpha * 255.0).round() as u8;
     ui.rounded(rx, ry, rw, rh, 3.0, rgba(18, 20, 24, a_u8));
@@ -2669,8 +2674,8 @@ impl TouchUi {
         a: &HudAtlas,
         settings: &crate::touch::Settings,
     ) {
-        use crate::touch::ControlStyle;
         use crate::launcher_theme::{Face, Icon, Ui, color};
+        use crate::touch::ControlStyle;
         let hud_scale = crate::touch::current_hud_opacity_scale();
         if hud_scale <= 0.001 && !self.floating_menu {
             return;
@@ -4653,8 +4658,8 @@ pub fn draw_hud_editor(
     profile_name: &str,
     notice: Option<&str>,
 ) {
-    use crate::touch::{Control, ControlStyle, JoystickMoveArea, PickerStep};
     use crate::launcher_theme::{Face, Icon, Ui, color};
+    use crate::touch::{Control, ControlStyle, JoystickMoveArea, PickerStep};
     let Some(ed) = &tc.editor else {
         return;
     };
