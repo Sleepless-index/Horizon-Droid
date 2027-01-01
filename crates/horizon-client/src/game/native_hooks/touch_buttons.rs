@@ -148,22 +148,13 @@ fn merged_touch_buttons<'a>(
             continue;
         }
         let index = merged.len();
-        let button = match &spec.placements {
-            Some(placements) => CustomButton {
-                key: token,
-                layouts: [
-                    to_render_placement(placements[0]),
-                    to_render_placement(placements[1]),
-                    to_render_placement(placements[2]),
-                ],
-                label: Some(spec.label.clone()),
-            },
-            None => {
-                let mut button = CustomButton::new(token, index);
-                button.label = Some(spec.label.clone());
-                button
+        let mut button = CustomButton::new(token, index);
+        if let Some(placements) = &spec.placements {
+            for (placement, requested) in button.layouts.iter_mut().zip(placements) {
+                apply_placement(placement, requested);
             }
-        };
+        }
+        button.custom_label = spec.label.clone();
         merged.push(MergedTouchButton {
             owner: Some(owner),
             spec: Some(spec),
@@ -196,17 +187,14 @@ fn merge_touch_settings(
     settings
 }
 
-fn to_render_placement(placement: mod_api::TouchPlacement) -> Placement {
-    let mut placement = Placement {
-        center: placement.center,
-        size: placement.size,
-        opacity: placement.opacity,
-    };
+fn apply_placement(placement: &mut Placement, requested: &mod_api::TouchPlacement) {
+    placement.center = requested.center;
+    placement.size = requested.size;
+    placement.opacity = requested.opacity;
     // The same range the player's saved placements are brought into. The
     // registration check refuses anything outside it; this is the merge's
     // backstop for the size and centre.
     placement.sanitize();
-    placement
 }
 
 /// The aspect for a renderer surface, mirroring `TouchControls::viewport`
@@ -258,11 +246,13 @@ mod tests {
     use super::*;
 
     fn player_button(key: &str) -> CustomButton {
-        CustomButton {
-            key: key.to_owned(),
-            layouts: [Placement::new(0.5, 0.5, 0.1); 3],
-            label: None,
-        }
+        placed_button(key, Placement::new(0.5, 0.5, 0.1))
+    }
+
+    fn placed_button(key: &str, placement: Placement) -> CustomButton {
+        let mut button = CustomButton::new(key.to_owned(), 0);
+        button.layouts = [placement; 3];
+        button
     }
 
     fn owned_with(buttons: Vec<CustomButton>) -> TouchSettings {
@@ -412,8 +402,8 @@ mod tests {
             .map(|button| button.key.as_str())
             .collect();
         assert_eq!(keys, ["key.keyboard.p", "key.keyboard.x"]);
-        assert_eq!(settings.custom_buttons[0].label, None);
-        assert_eq!(settings.custom_buttons[1].label.as_deref(), Some("Zoom"));
+        assert_eq!(settings.custom_buttons[0].custom_label, "");
+        assert_eq!(settings.custom_buttons[1].custom_label, "Zoom");
         assert_eq!(settings.left_handed, owned.left_handed);
     }
 
@@ -515,11 +505,7 @@ mod tests {
             button_scale: 1.0,
             ..Default::default()
         };
-        let button = CustomButton {
-            key: "key.keyboard.z".to_owned(),
-            layouts: [Placement::new(0.8, 0.6, 0.2); 3],
-            label: None,
-        };
+        let button = placed_button("key.keyboard.z", Placement::new(0.8, 0.6, 0.2));
         let placement =
             effective_touch_placement(&button, &owned, LayoutMode::Crosshair, 16.0 / 9.0);
         assert!((placement.center[0] - 0.2).abs() < 1e-6);
@@ -527,11 +513,7 @@ mod tests {
         assert_eq!(placement.size, 0.2);
         assert_eq!(placement.opacity, 0.65);
 
-        let wide = CustomButton {
-            key: "key.keyboard.z".to_owned(),
-            layouts: [Placement::new(0.99, 0.5, 0.4); 3],
-            label: None,
-        };
+        let wide = placed_button("key.keyboard.z", Placement::new(0.99, 0.5, 0.4));
         let placement = effective_touch_placement(&wide, &owned, LayoutMode::Crosshair, 16.0 / 9.0);
         // Mirrored to 0.01, then clamped to half the button's width from the edge.
         assert!((placement.center[0] - 0.1125).abs() < 1e-6);
@@ -585,11 +567,7 @@ mod tests {
         assert_eq!(touch_aspect_for(0, 0), 1.0);
 
         let owned = TouchSettings::default();
-        let button = CustomButton {
-            key: "key.keyboard.z".to_owned(),
-            layouts: [Placement::new(0.8, 0.6, 0.2); 3],
-            label: None,
-        };
+        let button = placed_button("key.keyboard.z", Placement::new(0.8, 0.6, 0.2));
         let placement = effective_touch_placement(
             &button,
             &owned,
