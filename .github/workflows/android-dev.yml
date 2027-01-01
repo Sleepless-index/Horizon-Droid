@@ -33,7 +33,7 @@ concurrency:
 jobs:
   touch-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -47,11 +47,17 @@ jobs:
           toolchain=$(cat tools/ci/rust-version)
           rustup toolchain install "$toolchain" --profile minimal
           rustup default "$toolchain"
+      - name: Add swap for the game's test build
+        run: |
+          sudo fallocate -l 24G /mnt/touch-tests.swap
+          sudo chmod 600 /mnt/touch-tests.swap
+          sudo mkswap /mnt/touch-tests.swap
+          sudo swapon /mnt/touch-tests.swap
       - name: Test the touch controls and the on-screen keyboard
         run: |
           cargo test -p horizon-client-render --no-default-features --lib touch::
           cargo test -p horizon-client-lib --no-default-features --lib osk::
-          cargo test -p horizon-client --no-default-features --lib touch_
+          CARGO_BUILD_JOBS=1 cargo test -p horizon-client --no-default-features --lib touch_
   build:
     # Never expose a signing secret to pull requests or arbitrary dispatch refs.
     if: github.ref == 'refs/heads/android' || github.ref == 'refs/heads/android-26.4' || github.ref == 'refs/heads/controls-overhaul-zip'
