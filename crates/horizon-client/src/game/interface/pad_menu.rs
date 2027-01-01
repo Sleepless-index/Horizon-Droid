@@ -2378,6 +2378,7 @@ impl Game<'_> {
             Output::Complete => self.text_entry(TextEntry::Complete),
             Output::Previous => self.text_entry(TextEntry::Previous),
             Output::Next => self.text_entry(TextEntry::Next),
+            Output::Key(_) => return,
         };
         // Enter ends the typing, but for a new line; a field that closed with it closes the
         // keyboard.

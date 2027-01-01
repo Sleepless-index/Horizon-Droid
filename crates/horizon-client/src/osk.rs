@@ -34,6 +34,9 @@ pub enum Output {
     Next,
     /// The keyboard closes; the field keeps its text.
     Close,
+    /// A hardware key press, kept for editors that accept more than
+    /// Backspace, Enter and Close (the control editor's key bindings).
+    Key(winit::keyboard::KeyCode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,20 +441,55 @@ impl Keyboard {
         })
     }
 
+    const UNIT: f32 = 50.0;
+    const GAP: f32 = 6.0;
+    const KEY_H: f32 = 38.0;
+    const WIDTH: f32 = 10.0 * Self::UNIT + 9.0 * Self::GAP;
+    const KEYS_H: f32 = 5.0 * Self::KEY_H + 4.0 * Self::GAP;
+
+    /// The key grid's top left corner and the panel's height, as `draw` and `touch` place it.
+    fn panel(&self, ui: &Ui, at_top: bool, hint_count: usize) -> (f32, f32, f32) {
+        let line_h = HINT_LINE * ui_theme::small();
+        let height = PANEL_PAD + Self::KEYS_H + HINT_GAP + hint_count as f32 * line_h + PANEL_PAD;
+        let x0 = ((ui.w - Self::WIDTH) / 2.0).round();
+        let y0 = if at_top { 16.0 } else { ui.h - height - 16.0 };
+        (x0, y0, height)
+    }
+
+    /// A finger on the keyboard drawn by `draw`: `point` in the UI's own units.
+    pub fn touch(
+        &mut self,
+        ui: &Ui,
+        at_top: bool,
+        glyphs: Glyphs,
+        point: [f32; 2],
+    ) -> Option<Output> {
+        let hints = self.hint_lines(ui, glyphs, Self::WIDTH);
+        let (x0, y0, _) = self.panel(ui, at_top, hints.len());
+        for (r, row) in self.rows().iter().enumerate() {
+            let y = y0 + r as f32 * (Self::KEY_H + Self::GAP);
+            for (i, (_, units)) in row.iter().enumerate() {
+                let (left, _) = Self::span(row, i);
+                let x = x0 + left * (Self::UNIT + Self::GAP);
+                let w = units * Self::UNIT + (units - 1.0) * Self::GAP;
+                if (x..x + w).contains(&point[0]) && (y..y + Self::KEY_H).contains(&point[1]) {
+                    self.row = r;
+                    self.col = i;
+                    return self.press();
+                }
+            }
+        }
+        None
+    }
+
     /// Draw the keyboard across the bottom of the screen, or the top when
     /// the field it types into is in the lower half.
     pub fn draw(&self, ui: &mut Ui, at_top: bool, glyphs: Glyphs) {
-        const UNIT: f32 = 50.0;
-        const GAP: f32 = 6.0;
-        const KEY_H: f32 = 38.0;
         const LABEL_PAD: f32 = 4.0;
-        let width = 10.0 * UNIT + 9.0 * GAP;
+        let (unit, gap, key_h, width) = (Self::UNIT, Self::GAP, Self::KEY_H, Self::WIDTH);
         let hints = self.hint_lines(ui, glyphs, width);
         let line_h = HINT_LINE * ui_theme::small();
-        let keys_h = 5.0 * KEY_H + 4.0 * GAP;
-        let height = PANEL_PAD + keys_h + HINT_GAP + hints.len() as f32 * line_h + PANEL_PAD;
-        let x0 = ((ui.w - width) / 2.0).round();
-        let y0 = if at_top { 16.0 } else { ui.h - height - 16.0 };
+        let (x0, y0, height) = self.panel(ui, at_top, hints.len());
         ui.rounded(
             x0 - PANEL_PAD,
             y0 - PANEL_PAD,
@@ -469,11 +507,11 @@ impl Keyboard {
             color::border(),
         );
         for (r, row) in self.rows().iter().enumerate() {
-            let y = y0 + r as f32 * (KEY_H + GAP);
+            let y = y0 + r as f32 * (key_h + gap);
             for (i, (key, units)) in row.iter().enumerate() {
                 let (left, _) = Self::span(row, i);
-                let x = x0 + left * (UNIT + GAP);
-                let w = units * UNIT + (units - 1.0) * GAP;
+                let x = x0 + left * (unit + gap);
+                let w = units * unit + (units - 1.0) * gap;
                 let focused = r == self.row && i == self.col;
                 let lit = matches!(key, Key::Shift) && (self.shift || self.caps)
                     || matches!(key, Key::Layer) && self.symbols;
@@ -484,7 +522,7 @@ impl Keyboard {
                 } else {
                     (color::raised(), color::text())
                 };
-                ui.rounded(x, y, w, KEY_H, ui_theme::radius(), plate);
+                ui.rounded(x, y, w, key_h, ui_theme::radius(), plate);
                 let label = match key {
                     Key::Char(ch) => self.letter(*ch),
                     Key::Shift if self.caps => tr("horizon.osk.caps", "CAPS"),
@@ -503,7 +541,7 @@ impl Keyboard {
                 ui.text_line(
                     Face::Medium,
                     size,
-                    KEY_H,
+                    key_h,
                     x + ((w - lw) / 2.0).round(),
                     y,
                     ink,
@@ -511,7 +549,7 @@ impl Keyboard {
                 );
             }
         }
-        let top = y0 + keys_h + HINT_GAP;
+        let top = y0 + Self::KEYS_H + HINT_GAP;
         for (i, line) in hints.iter().enumerate() {
             // Only a line of one word wider than the panel is still too wide: smaller, to fit.
             let size = ui.fit(Face::Regular, ui_theme::small(), line, width);
@@ -530,6 +568,30 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finger_presses_the_key_drawn_under_it() {
+        let atlas = crate::hud::HudAtlas::boot();
+        let mut batch = crate::hud::HudBatch::scratch([1040, 700]);
+        let ui = Ui::new(&atlas, &mut batch, (0.0, 0.0));
+        let glyphs = Glyphs::unheld(
+            &crate::gamepad::PadSettings::default(),
+            crate::gamepad::GlyphStyle::Xbox,
+        );
+        let mut k = Keyboard::default();
+        let hints = k.hint_lines(&ui, glyphs, Keyboard::WIDTH).len();
+        let (x0, y0, _) = k.panel(&ui, false, hints);
+        let row = y0 + Keyboard::KEY_H + Keyboard::GAP;
+        let second_key = [
+            x0 + Keyboard::UNIT + Keyboard::GAP + Keyboard::UNIT / 2.0,
+            row + Keyboard::KEY_H / 2.0,
+        ];
+        assert_eq!(
+            k.touch(&ui, false, glyphs, second_key),
+            Some(Output::Text("w".into()))
+        );
+        assert_eq!(k.touch(&ui, false, glyphs, [x0 - 1.0, row]), None);
+    }
 
     #[test]
     fn rows_are_ten_units_wide() {

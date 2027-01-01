@@ -31,6 +31,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  touch-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          toolchain=$(cat tools/ci/rust-version)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+      - name: Test the touch controls and the on-screen keyboard
+        run: |
+          cargo test -p horizon-client-render --no-default-features --lib touch::
+          cargo test -p horizon-client-lib --no-default-features --lib osk::
   build:
     # Never expose a signing secret to pull requests or arbitrary dispatch refs.
     if: github.ref == 'refs/heads/android' || github.ref == 'refs/heads/android-26.4' || github.ref == 'refs/heads/controls-overhaul-zip'

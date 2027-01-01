@@ -41,14 +41,22 @@ pub struct Chip {
 }
 
 fn chip(label: impl Into<String>, tone: Tone, tap: Tap) -> Chip {
-    Chip { label: label.into(), tone, tap }
+    Chip {
+        label: label.into(),
+        tone,
+        tap,
+    }
 }
 
 /// The chip for `s`, or `None` when no native mod needs a build (nothing to show).
 pub fn chip_for(s: &Snapshot) -> Option<Chip> {
     if let Some(p) = s.compiling {
         let pct = (p.clamp(0.0, 1.0) * 100.0).round() as u32;
-        return Some(chip(format!("Compiling {pct}%"), Tone::Neutral, Tap::Nothing));
+        return Some(chip(
+            format!("Compiling {pct}%"),
+            Tone::Neutral,
+            Tap::Nothing,
+        ));
     }
     if s.needed.is_empty() {
         return None;
@@ -60,16 +68,30 @@ pub fn chip_for(s: &Snapshot) -> Option<Chip> {
     let n = s.needed.len();
     let word = if n == 1 { "mod" } else { "mods" };
     match &s.built {
-        None => Some(chip(format!("{n} {word} not compiled - tap to compile"), Tone::Warn, Tap::Compile)),
-        Some(_) if !s.build_fits_apk => {
-            Some(chip("Build is for an older install - tap to recompile", Tone::Warn, Tap::Compile))
-        }
+        None => Some(chip(
+            format!("{n} {word} not compiled - tap to compile"),
+            Tone::Warn,
+            Tap::Compile,
+        )),
+        Some(_) if !s.build_fits_apk => Some(chip(
+            "Build is for an older install - tap to recompile",
+            Tone::Warn,
+            Tap::Compile,
+        )),
         Some(built) => {
             let missing = s.needed.iter().filter(|m| !built.contains(*m)).count();
             if missing == 0 {
-                Some(chip(format!("{n} {word} compiled"), Tone::Good, Tap::Nothing))
+                Some(chip(
+                    format!("{n} {word} compiled"),
+                    Tone::Good,
+                    Tap::Nothing,
+                ))
             } else {
-                Some(chip(format!("{missing} new - tap to recompile"), Tone::Warn, Tap::Compile))
+                Some(chip(
+                    format!("{missing} new - tap to recompile"),
+                    Tone::Warn,
+                    Tap::Compile,
+                ))
             }
         }
     }
@@ -101,7 +123,11 @@ mod tests {
 
     #[test]
     fn uncompiled_mod_offers_compile() {
-        let c = chip_for(&Snapshot { needed: set(&["wrench"]), ..Default::default() }).unwrap();
+        let c = chip_for(&Snapshot {
+            needed: set(&["wrench"]),
+            ..Default::default()
+        })
+        .unwrap();
         assert_eq!(c.tap, Tap::Compile);
         assert!(c.label.contains("1 mod not compiled"));
     }
@@ -134,9 +160,17 @@ mod tests {
 
     #[test]
     fn compiling_and_failure_win() {
-        let s = Snapshot { needed: set(&["a"]), compiling: Some(0.456), ..Default::default() };
+        let s = Snapshot {
+            needed: set(&["a"]),
+            compiling: Some(0.456),
+            ..Default::default()
+        };
         assert_eq!(chip_for(&s).unwrap().label, "Compiling 46%");
-        let s = Snapshot { needed: set(&["a"]), failed: Some("x".into()), ..Default::default() };
+        let s = Snapshot {
+            needed: set(&["a"]),
+            failed: Some("x".into()),
+            ..Default::default()
+        };
         assert_eq!(chip_for(&s).unwrap().tap, Tap::Retry);
     }
 
