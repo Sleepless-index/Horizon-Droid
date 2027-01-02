@@ -474,7 +474,7 @@ impl Game<'_> {
             // A mod hook or a signal requested the normal closing save.
             if let Err(error) = self.begin_closing_save(true) {
                 self.error = Some(error.into());
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
                 return;
             }
         }
@@ -491,7 +491,7 @@ impl Game<'_> {
                 self.poll_control_requests(event_loop);
             }
             match self.poll_closing_save() {
-                Ok(true) => event_loop.exit(),
+                Ok(true) => crate::game::exit_app(event_loop),
                 Ok(false) => {
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -519,13 +519,13 @@ impl Game<'_> {
             && let Err(error) = self.open_world(&folder, None, None, false, None)
         {
             self.error = Some(error.into());
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         // A native mod's own title page asked for a button's work (`request_title`).
         if let Err(error) = self.drain_native_title_request(event_loop) {
             self.error = Some(error.into());
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         // A Realm's address came back (GetServerDetailsTask hands over to ConnectScreen).
@@ -533,7 +533,7 @@ impl Game<'_> {
             && let Err(error) = self.title_action(event_loop, action)
         {
             self.error = Some(error.into());
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         horizon_client::spans::time("server_packs", || self.tick_server_packs());
@@ -558,7 +558,7 @@ impl Game<'_> {
             && self.started.elapsed() > limit
         {
             self.error = Some(format!("run timed out after {} s", limit.as_secs()).into());
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         if self.export_held() {
@@ -649,7 +649,7 @@ impl ApplicationHandler for Game<'_> {
             Ok(w) => Arc::new(w),
             Err(e) => {
                 self.error = Some(e.to_string().into());
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
                 return;
             }
         };
@@ -668,7 +668,7 @@ impl ApplicationHandler for Game<'_> {
             }
             Err(e) => {
                 self.error = Some(e.into());
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
                 return;
             }
         }

@@ -21,6 +21,19 @@ use winit::event::{DeviceEvent, ElementState};
 use winit::event_loop::EventLoop;
 use winit::keyboard::KeyCode;
 
+#[path = "graphics_startup.rs"]
+pub mod graphics_startup;
+pub use crate::clipboard::{ClipboardHooks, install_clipboard};
+#[cfg(target_os = "android")]
+static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+pub fn configure_cache_dir(path: std::path::PathBuf) {
+    let _ = CACHE_DIR.set(path);
+}
+#[cfg(target_os = "android")]
+pub(crate) fn cache_dir() -> Option<&'static std::path::Path> {
+    CACHE_DIR.get().map(std::path::PathBuf::as_path)
+}
 static SELECTION: LazyLock<Mutex<Selection>> = LazyLock::new(Mutex::default);
 static GAMEPADS: LazyLock<Mutex<Devices>> = LazyLock::new(Mutex::default);
 static KEYPAD: LazyLock<Mutex<Keypad>> = LazyLock::new(Mutex::default);
@@ -184,6 +197,108 @@ pub fn keypad_state() -> PadState {
 /// what the game's controller path reads on Android.
 pub fn pad_state() -> PadState {
     keypad_state().merge(&gamepad_state())
+}
+
+// Zero preserves the engine's automatic/manual worker selection.
+static WORKER_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn configure_worker_limit(limit: u32) {
+    WORKER_LIMIT.store(limit.min(64), Ordering::Relaxed);
+}
+pub fn limit_workers(requested: usize) -> usize {
+    let configured = WORKER_LIMIT.load(Ordering::Relaxed);
+    // 32-bit Android has a tighter address space; keep its automatic chunk
+    // worker pool small while respecting an explicit user setting.
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    let limit = if configured == 0 { 2 } else { configured };
+    #[cfg(not(all(target_os = "android", target_pointer_width = "32")))]
+    let limit = configured;
+    worker_limit(requested, limit)
+}
+fn worker_limit(requested: usize, limit: u32) -> usize {
+    if limit == 0 {
+        requested.max(1)
+    } else {
+        requested.max(1).min(limit as usize)
+    }
+}
+#[cfg(test)]
+mod worker_limit_tests {
+    #[test]
+    fn ceiling_never_increases_the_existing_pool() {
+        assert_eq!(super::worker_limit(6, 0), 6);
+        assert_eq!(super::worker_limit(6, 2), 2);
+        assert_eq!(super::worker_limit(2, 6), 2);
+        assert_eq!(super::worker_limit(0, 0), 1);
+    }
+}
+static OPEN_GL: AtomicBool = AtomicBool::new(false);
+static PREFER_VULKAN: AtomicBool = AtomicBool::new(false);
+pub fn configure_graphics(open_gl: bool) {
+    OPEN_GL.store(open_gl, Ordering::Relaxed);
+    PREFER_VULKAN.store(!open_gl, Ordering::Relaxed);
+}
+pub fn set_prefer_vulkan(prefer: bool) {
+    PREFER_VULKAN.store(prefer, Ordering::Relaxed);
+    if prefer {
+        OPEN_GL.store(false, Ordering::Relaxed);
+    }
+}
+pub fn graphics_api() -> crate::graphics::GraphicsApi {
+    if OPEN_GL.load(Ordering::Relaxed) {
+        crate::graphics::GraphicsApi::OpenGl
+    } else if PREFER_VULKAN.load(Ordering::Relaxed) {
+        crate::graphics::GraphicsApi::Vulkan
+    } else {
+        // Prefer Vulkan, but preserve the same GLES fallback as the launcher
+        // when the device has no Vulkan adapter (notably older ARMv7 GPUs).
+        crate::graphics::GraphicsApi::Auto
+    }
+}
+static RETURN_TO_LAUNCHER: AtomicBool = AtomicBool::new(false);
+pub fn return_to_launcher() {
+    RETURN_TO_LAUNCHER.store(true, Ordering::Release);
+}
+pub fn take_launcher_return() -> bool {
+    RETURN_TO_LAUNCHER.swap(false, Ordering::AcqRel)
+}
+
+// Disposable decoded-audio and empty mesh buffers only, not total RAM/VRAM.
+static CACHE_BUDGET_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn configure_cache_budget(mib: u32) {
+    CACHE_BUDGET_MIB.store(mib.min(1024), Ordering::Relaxed);
+}
+pub fn cache_budget_overridden() -> bool {
+    CACHE_BUDGET_MIB.load(Ordering::Relaxed) != 0
+}
+pub fn mesh_cache_budget() -> usize {
+    cache_budgets(CACHE_BUDGET_MIB.load(Ordering::Relaxed)).0
+}
+pub fn sound_cache_budget() -> usize {
+    cache_budgets(CACHE_BUDGET_MIB.load(Ordering::Relaxed)).1
+}
+fn cache_budgets(mib: u32) -> (usize, usize) {
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    let automatic_mib = 48;
+    #[cfg(not(all(target_os = "android", target_pointer_width = "32")))]
+    let automatic_mib = 80;
+    let bytes = if mib == 0 {
+        automatic_mib
+    } else {
+        mib.min(1024)
+    } as usize
+        * (1 << 20);
+    (bytes / 5, bytes - bytes / 5)
+}
+#[cfg(test)]
+mod cache_budget_tests {
+    #[test]
+    fn default_preserves_existing_sizes_and_custom_total_is_bounded() {
+        assert_eq!(super::cache_budgets(0), (16 << 20, 64 << 20));
+        for mib in [1, 16, 32, 64, 128, 1024] {
+            let (mesh, sound) = super::cache_budgets(mib);
+            assert_eq!(mesh + sound, mib as usize * (1 << 20));
+        }
+    }
 }
 
 #[cfg(test)]

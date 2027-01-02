@@ -18,6 +18,15 @@ pub(super) struct SoundCache {
 pub(super) const CACHE_BYTES: usize = 64 << 20;
 
 impl SoundCache {
+    fn budget() -> (usize, bool) {
+        #[cfg(target_os = "android")]
+        return (
+            crate::android_runtime::sound_cache_budget(),
+            crate::android_runtime::cache_budget_overridden(),
+        );
+        #[cfg(not(target_os = "android"))]
+        (CACHE_BYTES, false)
+    }
     pub(super) fn get(&mut self, key: &str) -> Option<Samples> {
         self.clock += 1;
         let entry = self.entries.get_mut(key)?;
@@ -30,7 +39,8 @@ impl SoundCache {
         if let Some((old, _)) = self.entries.insert(key, (samples, self.clock)) {
             self.bytes -= Self::size(&old);
         }
-        while self.bytes > CACHE_BYTES && self.entries.len() > 1 {
+        let (budget, strict) = Self::budget();
+        while self.bytes > budget && self.entries.len() > usize::from(!strict) {
             let Some(oldest) = self
                 .entries
                 .iter()

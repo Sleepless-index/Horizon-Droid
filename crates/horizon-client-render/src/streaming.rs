@@ -467,6 +467,12 @@ struct MeshPool {
 impl MeshPool {
     const BYTES: usize = 16 << 20;
     const COUNT: usize = 128;
+    fn budget() -> usize {
+        #[cfg(target_os = "android")]
+        return crate::android_runtime::mesh_cache_budget();
+        #[cfg(not(target_os = "android"))]
+        Self::BYTES
+    }
     fn take(&mut self) -> SectionMesh {
         let mesh = self.meshes.pop().unwrap_or_default();
         self.bytes -= mesh.capacity_bytes();
@@ -475,7 +481,10 @@ impl MeshPool {
     /// A rejected mesh is dropped by the caller, after releasing the lock.
     fn put(&mut self, mut mesh: SectionMesh) -> Option<SectionMesh> {
         let bytes = mesh.capacity_bytes();
-        if bytes == 0 || self.meshes.len() == Self::COUNT || bytes > Self::BYTES - self.bytes {
+        if bytes == 0
+            || self.meshes.len() == Self::COUNT
+            || bytes > Self::budget().saturating_sub(self.bytes)
+        {
             return Some(mesh);
         }
         mesh.clear();
@@ -492,7 +501,7 @@ fn free_meshes(pool: &Mutex<MeshPool>, meshes: Vec<((i32, i32, i32), SectionMesh
     let mut rejected = Vec::new();
     {
         let mut guard = pool.lock().unwrap();
-        while guard.meshes.len() < MeshPool::COUNT && guard.bytes < MeshPool::BYTES {
+        while guard.meshes.len() < MeshPool::COUNT && guard.bytes < MeshPool::budget() {
             let Some((_, mesh)) = iter.next() else {
                 break;
             };

@@ -108,9 +108,8 @@ use event_loop::EventLoopCtl;
 use hand::interact_location;
 pub(crate) use hit::Hit;
 use horizon_client::random_source;
-use loading_window::{
-    build_renderer, loading_frame, loading_renderer, prepare_renderer_textures, start_game,
-};
+use loading_window::{build_renderer, prepare_renderer_textures, start_game};
+pub use loading_window::{loading_frame, loading_renderer};
 use resource_loader::{
     EntityModels, GameCpuResources, Loaded, LoaderMsg, PendingWorldEntry, WorldRestLoader,
     run_loading, write_report,
@@ -11817,7 +11816,7 @@ impl Game<'_> {
                                 .is_some_and(|f| self.world_frames >= f)
                         {
                             self.client_quit.set(ClientQuit::ShuttingDown);
-                            event_loop.exit();
+                            crate::game::exit_app(event_loop);
                         }
                     }
                 }
@@ -12798,11 +12797,20 @@ pub fn show_missing_resources(resources: &std::path::Path) -> Result<()> {
     no_resources::show(resources, &settings)
 }
 
-pub(crate) fn run_with(
+struct Boot {
+    options: Options,
+    early_settings: Settings,
+    vanilla_root: PathBuf,
+    started: Instant,
+}
+
+static MODS_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn boot(
     options: Options,
     native: horizon_mod_package::runtime::Runtime,
     packages: horizon_mod_package::selection::StartupPackages,
-) -> Result<()> {
+) -> Result<Option<Boot>> {
     let mut options = Options::read(options)?;
     options.mods.native = Arc::new(native);
     options.mods.startup_packages = Some(Arc::new(packages));
@@ -12812,7 +12820,7 @@ pub(crate) fn run_with(
         && options.convert.is_none()
         && !dedicated::preflight(&mut options)?
     {
-        return Ok(());
+        return Ok(None);
     }
     native_hooks::install_block_contact_hooks();
     // Before any worker starts: on Linux they go behind the server thread
@@ -12868,10 +12876,11 @@ pub(crate) fn run_with(
         // The game build started by hand (the release's zip), not by the
         // launcher: a window says where to get it. Scripts and servers get
         // the error.
-        if !options.offscreen && !synchronous_startup(&options) {
+        if !cfg!(target_os = "android") && !options.offscreen && !synchronous_startup(&options) {
             log::error!("Horizon: {error}");
             let settings = Settings::load(&Game::options_path());
-            return no_resources::show(&vanilla_root, &settings);
+            no_resources::show(&vanilla_root, &settings)?;
+            return Ok(None);
         }
         return Err(error.into());
     }
@@ -12906,6 +12915,71 @@ pub(crate) fn run_with(
     options
         .mods
         .select(&std::env::current_dir()?, &early_settings.mods.enabled);
+    if !MODS_REGISTERED.load(std::sync::atomic::Ordering::Acquire) {
+        register_mods(&options, &vanilla_root)?;
+        MODS_REGISTERED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(convert) = options.convert.as_ref() {
+        world_convert::run(&vanilla_root, &options, convert)?;
+        return Ok(None);
+    }
+    // Only the caches: before the start's own marks in options.txt, so the player's first
+    // launch still is one.
+    if options.prepare_caches {
+        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+        horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+        Behaviours::set_cache_dir(cache_dir);
+        let settings = Settings::load(&Game::options_path());
+        resource_load::prepare_caches(&options, &settings, vanilla_root, started)?;
+        return Ok(None);
+    }
+    // Minecraft.<init>: read the last start's flag, then mark this one as not
+    // finished until onGameLoadFinished. A dedicated server has no options.txt.
+    if options.execution_role.is_client() {
+        if !Game::options_path().exists() {
+            FIRST_LAUNCH.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if unclean_start_recovery(&mut early_settings) {
+            log::warn!(
+                "Detected unexpected shutdown during last game startup: resetting fullscreen mode and MSAA"
+            );
+        }
+        early_settings.file.set(
+            "startedCleanly",
+            horizon_client::options_file::V::Bool(false),
+        );
+        early_settings.save(&Game::options_path());
+    }
+    // Minecraft's constructor opens the narrator; a server has none.
+    if options.execution_role.is_client() {
+        narrator::start(&early_settings);
+    }
+    // Someone is playing: the anonymous ping behind the launcher's "N playing now", and the
+    // official server in their list (servers.dat in the game folder, the working directory). Not
+    // for a server, a benchmark, a run that quits by itself, a harness's fixture or a run that
+    // horizon-ctl drives: those start in a source checkout and wrote the list there.
+    if !options.offscreen && !synchronous_startup(&options) {
+        let version = horizon_client::telemetry::version();
+        let game_dir = horizon_client::logging::player_dir();
+        horizon_hooks::engine::started(&horizon_hooks::Started::new(&version, &game_dir));
+    }
+    // A game window's hooks (Discord's presence): never for a server.
+    activity::client_started(&options);
+    // Snapshots of derived tables live in the game folder, never beside the
+    // shared resources.
+    let cache_dir = std::env::current_dir()?.join(".horizon-cache");
+    horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+    horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
+    Behaviours::set_cache_dir(cache_dir);
+    Ok(Some(Boot {
+        options,
+        early_settings,
+        vanilla_root,
+        started,
+    }))
+}
+
+fn register_mods(options: &Options, vanilla_root: &std::path::Path) -> Result<()> {
     let mod_phase = mod_api::__private::PhaseOwner::new(mod_api::__private::ModPhase::Packages);
     horizon_client::spans::startup::tick("mods.packages");
     api_values::install_packages(options.mods.native.packages(), &options.mods.selected)?;
@@ -12961,56 +13035,64 @@ pub(crate) fn run_with(
     horizon_client::spans::startup::tick("mods.freeze");
     mods::freeze_declarations()?;
     mod_phase.advance(mod_api::__private::ModPhase::Setup)?;
-    if let Some(convert) = options.convert.as_ref() {
-        return world_convert::run(&vanilla_root, &options, convert);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_app(options: Options) -> Result<Box<dyn ApplicationHandler>> {
+    horizon_client::auth::clear_current();
+    ensure_factory_touch_layout();
+    let packages = horizon_mod_package::selection::StartupPackages::read(&[]);
+    let boot =
+        boot(options, Default::default(), packages)?.ok_or("these options do not start a game")?;
+    let app = resource_loader::loading_app(
+        boot.options,
+        boot.early_settings,
+        boot.vanilla_root,
+        None,
+        boot.started,
+    )?;
+    Ok(Box::new(app))
+}
+
+#[cfg(target_os = "android")]
+fn ensure_factory_touch_layout() {
+    use horizon_client::touch::{ControlStyle, Settings};
+    let home = std::path::Path::new(".");
+    Settings::ensure_system_storage(home, ControlStyle::Mcpe);
+    Settings::ensure_system_storage(home, ControlStyle::GoyControl);
+    let path = std::path::Path::new("horizon-touch.json");
+    if !path.exists()
+        && let Err(error) = Settings::default_mcpe().save_to(path)
+    {
+        log::warn!("Cannot write the default touch layout: {error}");
     }
-    // Only the caches: before the start's own marks in options.txt, so the player's first
-    // launch still is one.
-    if options.prepare_caches {
-        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
-        horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
-        Behaviours::set_cache_dir(cache_dir);
-        let settings = Settings::load(&Game::options_path());
-        return resource_load::prepare_caches(&options, &settings, vanilla_root, started);
+}
+
+fn exit_app(events: &(impl event_loop::EventLoopCtl + ?Sized)) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = events;
+        horizon_client::android_runtime::return_to_launcher();
     }
-    // Minecraft.<init>: read the last start's flag, then mark this one as not
-    // finished until onGameLoadFinished. A dedicated server has no options.txt.
-    if options.execution_role.is_client() {
-        if !Game::options_path().exists() {
-            FIRST_LAUNCH.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if unclean_start_recovery(&mut early_settings) {
-            log::warn!(
-                "Detected unexpected shutdown during last game startup: resetting fullscreen mode and MSAA"
-            );
-        }
-        early_settings.file.set(
-            "startedCleanly",
-            horizon_client::options_file::V::Bool(false),
-        );
-        early_settings.save(&Game::options_path());
-    }
-    // Minecraft's constructor opens the narrator; a server has none.
-    if options.execution_role.is_client() {
-        narrator::start(&early_settings);
-    }
-    // Someone is playing: the anonymous ping behind the launcher's "N playing now", and the
-    // official server in their list (servers.dat in the game folder, the working directory). Not
-    // for a server, a benchmark, a run that quits by itself, a harness's fixture or a run that
-    // horizon-ctl drives: those start in a source checkout and wrote the list there.
-    if !options.offscreen && !synchronous_startup(&options) {
-        let version = horizon_client::telemetry::version();
-        let game_dir = horizon_client::logging::player_dir();
-        horizon_hooks::engine::started(&horizon_hooks::Started::new(&version, &game_dir));
-    }
-    // A game window's hooks (Discord's presence): never for a server.
-    activity::client_started(&options);
-    // Snapshots of derived tables live in the game folder, never beside the
-    // shared resources.
-    let cache_dir = std::env::current_dir()?.join(".horizon-cache");
-    horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
-    horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
-    Behaviours::set_cache_dir(cache_dir);
+    #[cfg(not(target_os = "android"))]
+    events.exit();
+}
+
+pub(crate) fn run_with(
+    options: Options,
+    native: horizon_mod_package::runtime::Runtime,
+    packages: horizon_mod_package::selection::StartupPackages,
+) -> Result<()> {
+    let Some(Boot {
+        mut options,
+        early_settings,
+        vanilla_root,
+        started,
+    }) = boot(options, native, packages)?
+    else {
+        return Ok(());
+    };
     if !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
     }

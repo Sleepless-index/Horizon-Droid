@@ -280,7 +280,6 @@ impl Launcher {
             game.exiting(events);
             drop(game);
         }
-        crate::game::android_reset_bundled_mods();
         crate::document_store::set_game_active(false);
         crate::performance::stop();
         let _ = crate::platform::capture_mouse(false);
@@ -341,7 +340,6 @@ impl Launcher {
         horizon_client::launcher_theme::set_android_dpi(crate::platform::display_density());
         horizon_client::launcher_theme::set_ui_scale_percent(self.catalog.config.ui_scale_percent);
         crate::display::set_scale(self.catalog.config.render_scale);
-        horizon_client::android_runtime::configure_gpu(false);
         if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
             if let Some(size) = crate::display::prepare(window)? {
                 renderer.resize(size[0], size[1]);
@@ -364,30 +362,27 @@ impl Launcher {
         } else {
             self.home.join("installer")
         };
-        // Discover the adapter limit before packing any shared sprites.
+        let gui = game::UiResources {
+            atlas: HudAtlas::build(
+                &horizon_client::resource_source::ResourceSource::directory(atlas_root),
+            )?,
+            panorama: Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])),
+            splashes: Arc::from(""),
+        };
         let mut renderer = game::loading_renderer(
-            window.clone(),
+            window.clone().into(),
             false,
-            None,
-            None,
+            Some(&gui.atlas),
+            Some(&gui.panorama),
             None,
             if self.catalog.config.renderer == crate::catalog::RendererMode::OpenGl {
                 horizon_client::graphics::GraphicsApi::OpenGl
             } else {
                 horizon_client::graphics::GraphicsApi::Auto
             },
+            false,
+            Default::default(),
         )?;
-        let gui = game::UiResources {
-            atlas: HudAtlas::build(&atlas_root)?,
-            panorama: Arc::new(horizon_client::gfx::panorama::Faces {
-                size: 1,
-                pixels: [0u8; 4].repeat(6),
-            }),
-            sounds: Some(horizon_client::sound_events::SoundRegistry::load(
-                &atlas_root,
-            )),
-        };
-        renderer.set_loading_ui(&gui.atlas, gui.panorama.as_ref())?;
         let uncapped = self.catalog.config.max_fps_mode && !self.catalog.config.battery_perf_mode;
         renderer.set_present_mode(
             !uncapped,
@@ -643,7 +638,6 @@ impl Launcher {
                 control_socket: (!crate::PUBLIC_BUILD).then(|| self.home.join("control.json")),
                 extra_arguments,
                 open_gl: self.catalog.config.renderer == crate::catalog::RendererMode::OpenGl,
-                gpu_batching: self.catalog.config.renderer == crate::catalog::RendererMode::Vulkan,
             };
             crate::document_store::set_game_active(true);
             let game = match crate::game_launch::start(request) {
@@ -727,7 +721,7 @@ impl ApplicationHandler for Launcher {
         }
         self.drag = None;
         if let Some(renderer) = &mut self.renderer {
-            renderer.suspend_surface();
+            renderer.release_surface();
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

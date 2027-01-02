@@ -114,6 +114,17 @@ pub fn helper_clipboard_contents(clipboard: &str) -> String {
     strip_formatting(&clipboard.replace('\r', ""))
 }
 
+pub struct ClipboardHooks {
+    pub get: fn() -> Option<String>,
+    pub set: fn(&str),
+}
+
+static HOOKS: std::sync::OnceLock<ClipboardHooks> = std::sync::OnceLock::new();
+
+pub fn install_clipboard(hooks: ClipboardHooks) {
+    let _ = HOOKS.set(hooks);
+}
+
 /// A clipboard: the system's, or an in-memory one in tests.
 pub trait Clipboard {
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
@@ -153,7 +164,10 @@ impl SystemClipboard {
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
     pub fn text(&self) -> String {
         #[cfg(target_os = "android")]
-        return self.copied().unwrap_or_default();
+        return HOOKS
+            .get()
+            .and_then(|hooks| (hooks.get)())
+            .unwrap_or_else(|| self.copied().unwrap_or_default());
         #[cfg(not(target_os = "android"))]
         {
             let mut system = self.system();
@@ -177,6 +191,10 @@ impl SystemClipboard {
             return;
         }
         *self.copied.borrow_mut() = Some(text.to_owned());
+        #[cfg(target_os = "android")]
+        if let Some(hooks) = HOOKS.get() {
+            (hooks.set)(text);
+        }
         #[cfg(not(target_os = "android"))]
         {
             let mut system = self.system();

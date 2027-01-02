@@ -395,6 +395,41 @@ pub(super) fn run_loading(
     pack_error: Option<String>,
     started: Instant,
 ) -> Result<()> {
+    let mut app = loading_app(options, settings, vanilla_root, pack_error, started)?;
+    // As in `run_event_loop`, which only automated runs go through: before AppKit's loop runs.
+    #[cfg(target_os = "macos")]
+    app_nap::keep_away();
+    let result = horizon_client::android_runtime::event_loop()?.run_app(&mut app);
+    narrator::stop();
+    match &mut app {
+        // Ready: splitscreen around P1's game.
+        App::Ready(split) => leave_fullscreen_after(&result, &mut split.game().settings),
+        App::Loading(loading) => leave_fullscreen_after(&result, &mut loading.settings),
+    }
+    result?;
+    match app {
+        App::Ready(mut split) => {
+            write_report(split.game())?;
+            if let Some(e) = split.game().error.take() {
+                return Err(e.boxed());
+            }
+        }
+        App::Loading(loading) => {
+            if let Some(e) = loading.error {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn loading_app(
+    options: Options,
+    settings: Settings,
+    vanilla_root: PathBuf,
+    pack_error: Option<String>,
+    started: Instant,
+) -> Result<App> {
     let progress = Progress::new();
     // The loading screen's renderer opens beside the loader: its block textures are planned
     // for that GPU's sprite arrays.
@@ -433,30 +468,5 @@ pub(super) fn run_loading(
         device_recoveries: 0,
         error: None,
     };
-    // As in `run_event_loop`, which only automated runs go through: before AppKit's loop runs.
-    #[cfg(target_os = "macos")]
-    app_nap::keep_away();
-    let mut app = App::Loading(Box::new(loading));
-    let result = horizon_client::android_runtime::event_loop()?.run_app(&mut app);
-    narrator::stop();
-    match &mut app {
-        // Ready: splitscreen around P1's game.
-        App::Ready(split) => leave_fullscreen_after(&result, &mut split.game().settings),
-        App::Loading(loading) => leave_fullscreen_after(&result, &mut loading.settings),
-    }
-    result?;
-    match app {
-        App::Ready(mut split) => {
-            write_report(split.game())?;
-            if let Some(e) = split.game().error.take() {
-                return Err(e.boxed());
-            }
-        }
-        App::Loading(loading) => {
-            if let Some(e) = loading.error {
-                return Err(e);
-            }
-        }
-    }
-    Ok(())
+    Ok(App::Loading(Box::new(loading)))
 }

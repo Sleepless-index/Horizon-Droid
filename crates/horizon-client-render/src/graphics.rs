@@ -1292,6 +1292,12 @@ impl Graphics {
     /// The graphics API to start the renderer with: any active watchdog step-down hold
     /// ([`Graphics::watchdog_api`]), else the player's configured [`Graphics::api`].
     pub fn effective_api(&self) -> GraphicsApi {
+        #[cfg(target_os = "android")]
+        if self.watchdog_api.is_none()
+            && crate::android_runtime::graphics_api() != GraphicsApi::Auto
+        {
+            return crate::android_runtime::graphics_api();
+        }
         self.watchdog_api.unwrap_or(self.api)
     }
     pub fn parse(text: &str) -> Self {
@@ -1605,6 +1611,13 @@ impl Graphics {
     /// the automatic one, which Battery Mode halves (`horizon_threads::sizing`). The
     /// pools take their size when they start.
     pub fn worker_threads(&self) -> usize {
+        let requested = self.requested_worker_threads();
+        #[cfg(target_os = "android")]
+        return crate::android_runtime::limit_workers(requested);
+        #[cfg(not(target_os = "android"))]
+        requested
+    }
+    fn requested_worker_threads(&self) -> usize {
         if self.workers > 0 {
             return self.workers as usize;
         }

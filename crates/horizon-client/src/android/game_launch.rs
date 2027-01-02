@@ -11,7 +11,6 @@ pub(crate) struct LaunchRequest {
     pub control_socket: Option<PathBuf>,
     pub extra_arguments: Vec<String>,
     pub open_gl: bool,
-    pub gpu_batching: bool,
 }
 impl LaunchRequest {
     pub fn arguments(&self) -> Vec<String> {
@@ -58,9 +57,7 @@ pub(crate) fn start(
         horizon_client::android_runtime::configure_graphics(false);
         horizon_client::android_runtime::set_prefer_vulkan(true);
     }
-    horizon_client::android_runtime::configure_gpu(request.gpu_batching);
-    crate::game::android_reset_bundled_mods();
-    let result = crate::game::android_game(request.arguments());
+    let result = horizon_client::entry::android_game(request.arguments());
     if result.is_err() {
         let _ = std::env::set_current_dir(previous);
     }
@@ -79,7 +76,6 @@ mod tests {
             control_socket: None,
             extra_arguments: vec![],
             open_gl: false,
-            gpu_batching: false,
         }
     }
     #[test]

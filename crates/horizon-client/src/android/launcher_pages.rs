@@ -3,7 +3,7 @@ use crate::catalog::SettingsCategory;
 use horizon_client::{
     gfx::Renderer,
     osk::Output,
-    launcher_theme as launcher_theme::{Icon, color},
+    launcher_theme::{Icon, color},
 };
 use std::sync::atomic::Ordering;
 use winit::{

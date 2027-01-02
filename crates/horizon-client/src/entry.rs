@@ -113,33 +113,7 @@ pub fn start<G>(
         options,
         _capture,
     } = startup;
-    runtime_environment::capture(&launch);
-    horizon_threads::configure_allocator();
-    // The controller glyphs' provider: Horizon's own, until a platform crate registers its own.
-    horizon_client::pad_glyph::install();
-    // Splitscreen's app, until its crate registers it (spec #14206).
-    game::split::register();
-    // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
-    if !cfg!(feature = "horizon-extras") {
-        horizon_client::options_ui::HORIZON_EXTRAS
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-    horizon_client::telemetry::mark_start();
-    // Opt-in telemetry keeps each crash report (docs/telemetry.md), whatever the mode.
-    crash::on_report(horizon_client::telemetry::keep_crash);
-    // Crates above the engine registered their hooks before this (horizon-official's `main`),
-    // then the Horizon parts still in this crate; none registers after this point.
-    game::player_hooks::register();
-    // `horizon-controller.txt` (platform, still in this crate's input until the controllers move
-    // out, layer plan M6), one player's side per seat.
-    if let Err(e) = horizon_hooks::settings::register(&horizon_client::gamepad::store::STORE) {
-        log::error!("Controllers: their settings came too late: {e}");
-    }
-    horizon_hooks::engine::seal();
-    // The text crates ship (`horizon_hooks::lang`), loaded with the game's own languages.
-    horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());
-    horizon_client::spans::startup::init(started);
-    logging::set_game_home(launch.context.home.clone());
+    register_parts(&launch, started);
     let is_convert = launch
         .rest
         .iter()
@@ -186,6 +160,74 @@ pub fn start<G>(
     if !is_convert {
         crash::install(home.clone(), side);
     }
+    install_engine_hooks();
+    if let Err(error) = game::run_with(options, native, packages) {
+        // A bad command line is the caller's mistake, not a crash: no report.
+        let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
+        let usage = error.is::<game::UsageError>() || missing_mods;
+        if is_convert {
+            eprintln!("Horizon: {error}");
+        } else if !missing_mods {
+            log::error!("Horizon: {error}");
+        }
+        logging::flush();
+        // The report's path is the last line on stderr (crash::SAVED_LINE).
+        if !usage && !is_convert {
+            crash::report_error(&home, side, &*error);
+        }
+        // Started from Explorer, the console window closes with the game:
+        // keep the message on screen until it is read.
+        #[cfg(windows)]
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("Press Enter to close.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(if usage {
+            game::exit_code::USAGE
+        } else {
+            game::exit_code::ERROR
+        });
+    }
+    horizon_hooks::engine::shutdown();
+    logging::flush();
+    horizon_client::spans::startup::mark("stop.exit");
+    // `/restart`: the world is saved; the supervisor reads this code as "start the game again".
+    if game::exit_code::restart_requested() {
+        std::process::exit(game::exit_code::RESTART);
+    }
+}
+
+fn register_parts(launch: &LaunchArguments, started: std::time::Instant) {
+    runtime_environment::capture(launch);
+    horizon_threads::configure_allocator();
+    // The controller glyphs' provider: Horizon's own, until a platform crate registers its own.
+    horizon_client::pad_glyph::install();
+    // Splitscreen's app, until its crate registers it (spec #14206).
+    game::split::register();
+    // horizon-extras (docs/forking.md): without the feature, no Horizon Settings or Mods page.
+    if !cfg!(feature = "horizon-extras") {
+        horizon_client::options_ui::HORIZON_EXTRAS
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    horizon_client::telemetry::mark_start();
+    // Opt-in telemetry keeps each crash report (docs/telemetry.md), whatever the mode.
+    crash::on_report(horizon_client::telemetry::keep_crash);
+    // Crates above the engine registered their hooks before this (horizon-official's `main`),
+    // then the Horizon parts still in this crate; none registers after this point.
+    game::player_hooks::register();
+    // `horizon-controller.txt` (platform, still in this crate's input until the controllers move
+    // out, layer plan M6), one player's side per seat.
+    if let Err(e) = horizon_hooks::settings::register(&horizon_client::gamepad::store::STORE) {
+        log::error!("Controllers: their settings came too late: {e}");
+    }
+    horizon_hooks::engine::seal();
+    // The text crates ship (`horizon_hooks::lang`), loaded with the game's own languages.
+    horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());
+    horizon_client::spans::startup::init(started);
+    logging::set_game_home(launch.context.home.clone());
+}
+
+fn install_engine_hooks() {
     if horizon_world::native_load_hooks::install(
         horizon_world::native_load_hooks::NativeLoadHooks {
             item_ability_default: horizon_items::item_abilities::vanilla_can_perform,
@@ -249,40 +291,26 @@ pub fn start<G>(
     horizon_world::tag_layers::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
-    if let Err(error) = game::run_with(options, native, packages) {
-        // A bad command line is the caller's mistake, not a crash: no report.
-        let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
-        let usage = error.is::<game::UsageError>() || missing_mods;
-        if is_convert {
-            eprintln!("Horizon: {error}");
-        } else if !missing_mods {
-            log::error!("Horizon: {error}");
-        }
-        logging::flush();
-        // The report's path is the last line on stderr (crash::SAVED_LINE).
-        if !usage && !is_convert {
-            crash::report_error(&home, side, &*error);
-        }
-        // Started from Explorer, the console window closes with the game:
-        // keep the message on screen until it is read.
-        #[cfg(windows)]
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            eprintln!("Press Enter to close.");
-            let _ = std::io::stdin().read_line(&mut String::new());
-        }
-        std::process::exit(if usage {
-            game::exit_code::USAGE
-        } else {
-            game::exit_code::ERROR
-        });
-    }
-    horizon_hooks::engine::shutdown();
-    logging::flush();
-    horizon_client::spans::startup::mark("stop.exit");
-    // `/restart`: the world is saved; the supervisor reads this code as "start the game again".
-    if game::exit_code::restart_requested() {
-        std::process::exit(game::exit_code::RESTART);
-    }
+}
+
+#[cfg(target_os = "android")]
+pub fn android_game(
+    arguments: Vec<String>,
+) -> crate::Result<Box<dyn winit::application::ApplicationHandler>> {
+    let started = std::time::Instant::now();
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(arguments);
+    let launch = LaunchArguments::for_command(&command)?;
+    let options =
+        game::Options::validate(launch.clone())?.ok_or("these options do not start a game")?;
+    static ENGINE: std::sync::Once = std::sync::Once::new();
+    ENGINE.call_once(|| {
+        register_parts(&launch, started);
+        logging::init(&launch.context.home, "Render thread");
+        game::startup_progress::install(false);
+        install_engine_hooks();
+    });
+    game::android_app(options)
 }
 
 pub(crate) fn install_client_hooks() {

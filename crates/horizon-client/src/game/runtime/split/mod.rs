@@ -80,7 +80,7 @@ impl Game<'_> {
     /// that player drops out (`Split::drop_out`), the others play on.
     pub(in crate::game) fn exit_on_error(&self, event_loop: &dyn super::event_loop::EventLoopCtl) {
         if !self.options.split_guest {
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
         }
     }
 }

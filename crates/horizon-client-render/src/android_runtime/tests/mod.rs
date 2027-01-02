@@ -155,3 +155,21 @@ fn switching_modes_lets_go_of_held_input() {
     configure_input(InputMode::Controller);
     assert_eq!(active_gamepad_id(), Some(4));
 }
+
+#[test]
+fn a_worker_ceiling_never_grows_the_pool() {
+    assert_eq!(worker_limit(6, 0), 6);
+    assert_eq!(worker_limit(6, 2), 2);
+    assert_eq!(worker_limit(2, 6), 2);
+    assert_eq!(worker_limit(0, 0), 1);
+}
+
+#[test]
+fn the_cache_budget_keeps_the_automatic_sizes_and_bounds_a_custom_total() {
+    assert_eq!(cache_budgets(0), (16 << 20, 64 << 20));
+    for mib in [1, 16, 32, 64, 128, 1024] {
+        let (mesh, sound) = cache_budgets(mib);
+        assert_eq!(mesh + sound, mib as usize * (1 << 20));
+    }
+    assert_eq!(cache_budgets(4096), cache_budgets(1024));
+}

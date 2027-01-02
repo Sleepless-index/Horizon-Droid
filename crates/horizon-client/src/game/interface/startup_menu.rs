@@ -941,7 +941,7 @@ impl Loading {
 
     fn menu_action(&mut self, event_loop: &dyn EventLoopCtl, action: Action) {
         match action {
-            Action::Quit => event_loop.exit(),
+            Action::Quit => crate::game::exit_app(event_loop),
             Action::Options => self.open_menu_options(Page::Main),
             Action::Accessibility => self.open_menu_options(Page::Accessibility),
             Action::Language => self.open_menu_options(Page::Language),
@@ -1264,7 +1264,7 @@ impl Loading {
                     return Ok(());
                 }
                 self.save_menu_settings();
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
             }
             WindowEvent::Resized(size) => {
                 if let Some(r) = &mut self.renderer {

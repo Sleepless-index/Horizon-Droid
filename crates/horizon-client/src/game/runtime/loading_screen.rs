@@ -203,7 +203,7 @@ impl Loading {
             Ok(w) => w,
             Err(e) => {
                 self.error = Some(e);
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
                 return;
             }
         };
@@ -275,7 +275,7 @@ impl Loading {
             }
             Err(e) => {
                 self.error = Some(e);
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
             }
         }
         drop(boot_step);
@@ -292,7 +292,7 @@ impl Loading {
         follow_keymap(&mut event);
         if let Err(error) = self.menu_event(event_loop, event) {
             self.error = Some(error);
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
         }
     }
     /// Rebuilds the renderer on a new device after its own was lost, as `Game::recover_device`
@@ -440,12 +440,12 @@ impl Loading {
         // The loop may run once more after exit(): keep the first error, the
         // one that ended loading.
         if self.error.is_some() {
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         if horizon_threads::stop_requests() > 0 {
             // No world is open yet: nothing to save.
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         if let Err(error) = self
@@ -453,7 +453,7 @@ impl Loading {
             .and_then(|()| self.recover_device(event_loop))
         {
             self.error = Some(error);
-            event_loop.exit();
+            crate::game::exit_app(event_loop);
             return;
         }
         self.poll_menu_realms(event_loop);
@@ -714,7 +714,7 @@ impl ApplicationHandler for App {
             App::Loading(loading) => {
                 loading.about_to_wait(event_loop);
                 if loading.error.is_some() {
-                    event_loop.exit();
+                    crate::game::exit_app(event_loop);
                     return;
                 }
                 match if loading.menu.reload_packs
@@ -738,12 +738,12 @@ impl ApplicationHandler for App {
         match step {
             Step::Waiting => {}
             Step::Ready(game) => *self = App::Ready(game),
-            Step::Done => event_loop.exit(),
+            Step::Done => crate::game::exit_app(event_loop),
             Step::Failed(e) => {
                 if let App::Loading(loading) = self {
                     loading.error = Some(e);
                 }
-                event_loop.exit();
+                crate::game::exit_app(event_loop);
             }
         }
     }

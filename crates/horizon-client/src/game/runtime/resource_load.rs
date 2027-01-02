@@ -60,6 +60,9 @@ impl Progress {
 /// Harness and dedicated runs keep the fully-synchronous startup so their
 /// output stays byte-identical; only an ordinary launch shows the window first.
 pub(super) fn synchronous_startup(options: &Options) -> bool {
+    if cfg!(target_os = "android") {
+        return false;
+    }
     // A headless game has no window for the loading screen.
     options.headless
         || options.frames.is_some()
