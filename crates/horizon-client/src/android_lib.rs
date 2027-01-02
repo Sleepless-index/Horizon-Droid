@@ -2,15 +2,7 @@
 //! `NativeActivity` / `HorizonActivity` and `horizon-client`.
 #![cfg(target_os = "android")]
 
-include!("android_shell.rs");
-
-unsafe extern "C" {
-    fn ANativeActivity_onCreate(
-        activity: *mut std::ffi::c_void,
-        saved: *mut std::ffi::c_void,
-        saved_size: usize,
-    );
-}
+include!("android_main.rs");
 
 /// `AndroidManifest.xml`'s `android.app.func_name`.
 ///
@@ -23,5 +15,5 @@ pub unsafe extern "C" fn horizon_on_create(
     saved: *mut std::ffi::c_void,
     saved_size: usize,
 ) {
-    unsafe { ANativeActivity_onCreate(activity, saved, saved_size) }
+    unsafe { crate::android::on_create(activity, saved, saved_size) }
 }
